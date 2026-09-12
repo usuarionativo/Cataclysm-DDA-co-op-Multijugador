@@ -1,0 +1,161 @@
+================================================================================
+  CATACLYSM-DDA CO-OP MULTIJUGADOR — GUÍA DE USO
+  Fase 2: Free-running + sincronización de posición
+================================================================================
+
+REQUISITOS
+----------
+- Ubuntu (servidor): build compilado en /opt/Cataclysm-DDA-master/build-server/src/
+- Windows (cliente): build compilado en build-client/src/ dentro del proyecto
+- Ambas máquinas en la misma red LAN
+- Puerto 7777 UDP abierto en el firewall de Ubuntu (ya configurado con ufw)
+- Regla de firewall en Windows para cataclysm.exe (ver sección Windows)
+
+
+================================================================================
+  SERVIDOR — UBUNTU
+================================================================================
+
+1. INICIAR EL SERVIDOR
+----------------------
+Abrí una terminal en Ubuntu y ejecutá:
+
+    cd /opt/Cataclysm-DDA-master/build-server/src
+    ./cataclysm-server --port 7777 --players 4
+
+Parámetros:
+  --port     Puerto UDP donde escucha (default: 7777)
+  --players  Máximo de jugadores simultáneos (default: 4)
+
+Salida esperada:
+    === Cataclysm-DDA Co-op Server (Phase 1) ===
+    Protocol version: 1
+    [server] Listening on port 7777  (max 4 players)
+    Server ready — press Ctrl+C to stop
+
+2. CUANDO CONECTA UN CLIENTE
+-----------------------------
+El servidor mostrará automáticamente:
+    [server] Client 0 connected from 192.168.0.X
+    [server] Client 0 authenticated as 'Pepe'
+
+Y cuando relay posiciones entre jugadores (cada ~10 turnos):
+    (sin output — el relay es silencioso)
+
+3. DETENER EL SERVIDOR
+-----------------------
+    Ctrl+C
+
+4. VERIFICAR QUE ESTÁ ESCUCHANDO
+----------------------------------
+    ss -ulnp | grep 7777
+
+Debe mostrar algo como:
+    UNCONN 0  0  0.0.0.0:7777  0.0.0.0:*  users:(("cataclysm-serve",pid=XXXXX,fd=3))
+
+5. OBTENER LA IP DE UBUNTU (para dar a los clientes)
+-----------------------------------------------------
+    ip addr show | grep "inet " | grep -v 127
+
+Ejemplo de salida: inet 192.168.0.185/24 — la IP es 192.168.0.185
+
+
+================================================================================
+  CLIENTE — WINDOWS (MSYS2 UCRT64)
+================================================================================
+
+CONFIGURACIÓN INICIAL DEL FIREWALL (solo la primera vez)
+----------------------------------------------------------
+Abrí cmd como Administrador y ejecutá:
+
+    netsh advfirewall firewall add rule name="CataclysmCoopUDP" protocol=UDP dir=in action=allow program="C:\Users\yo\Desktop\CONTENEDORES\Cataclysm-DDA-master\build-client\src\cataclysm.exe"
+
+Esto permite que el servidor responda al cliente sin que Windows bloquee el UDP entrante.
+Solo hay que hacerlo una vez.
+
+1. INICIAR EL CLIENTE
+----------------------
+Abrí MSYS2 UCRT64 y ejecutá:
+
+    cd /c/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master
+    ./build-client/src/cataclysm.exe --connect 192.168.0.185:7777 --name TuNombre
+
+Reemplazá:
+  192.168.0.185  →  IP del servidor Ubuntu (obtenida con el comando del paso 5 arriba)
+  TuNombre       →  El nombre con el que aparecerás para los otros jugadores
+
+Parámetros:
+  --connect  HOST:PORT del servidor co-op
+  --name     Nombre del jugador (máx 31 caracteres)
+
+Salida esperada en la consola de MSYS2:
+    [coop] Configured — server=192.168.0.185:7777  name=TuNombre
+
+2. CONECTAR AL SERVIDOR
+------------------------
+La conexión al servidor NO ocurre al abrir el juego — ocurre cuando el jugador
+toma su primera acción dentro del mapa (moverse, esperar con ".", etc.).
+
+Al tomar la primera acción verás en MSYS2:
+    [client] Connected to 192.168.0.185:7777
+    [client] Authenticated — player_id=0
+    [coop] Connected to server — player_id=0
+
+Y en Ubuntu verás:
+    [server] Client 0 connected from 192.168.0.X
+    [server] Client 0 authenticated as 'TuNombre'
+
+3. VER A OTROS JUGADORES
+--------------------------
+Los demás jugadores co-op aparecen como @ en color CYAN en el mapa del terreno.
+La posición se actualiza cada 10 turnos (~1 segundo a velocidad normal).
+Solo aparecen si están dentro del rango visible del viewport actual.
+
+4. ADVERTENCIA DE UNICODE (inofensiva)
+----------------------------------------
+Al iniciar, MSYS2 puede mostrar este mensaje — ignorarlo:
+    You don't seem to have a valid Unicode locale. You may see some weird characters.
+
+
+================================================================================
+  FLUJO COMPLETO DE SESIÓN CO-OP
+================================================================================
+
+1. Ubuntu: iniciar cataclysm-server --port 7777 --players 4
+2. Windows Jugador 1: iniciar cataclysm.exe --connect 192.168.0.185:7777 --name Pepe
+3. Windows Jugador 2: iniciar cataclysm.exe --connect 192.168.0.185:7777 --name Juan
+   (cada cliente carga/crea su propio personaje)
+4. Al tomar la primera acción en el mapa → conexión automática al servidor
+5. Los jugadores aparecen como @ cyan en el mapa de los demás
+6. Para terminar: salir del juego normalmente → el cliente se desconecta solo
+7. Para bajar el servidor: Ctrl+C en Ubuntu
+
+
+================================================================================
+  SOLUCIÓN DE PROBLEMAS
+================================================================================
+
+PROBLEMA: "Connection timed out"
+  → Verificar que el servidor esté corriendo (ss -ulnp | grep 7777 en Ubuntu)
+  → Verificar que la regla de firewall de Windows esté aplicada
+  → Verificar que la IP del servidor sea correcta
+  → Probar ping 192.168.0.185 desde Windows (debe responder)
+
+PROBLEMA: "Can't find data directory data/"
+  → No ejecutar el .exe desde build-client/src/ directamente
+  → Siempre hacer cd a la raíz del proyecto primero:
+      cd /c/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master
+
+PROBLEMA: "zlib1.dll not found" (solo al ejecutar desde cmd.exe)
+  → Ejecutar desde MSYS2 UCRT64, no desde cmd.exe
+  → O copiar la DLL: cp /ucrt64/bin/zlib1.dll build-client/src/
+
+PROBLEMA: El @ cyan de otros jugadores no aparece
+  → Los jugadores deben estar dentro del rango visible del mapa
+  → La posición se actualiza cada 10 turnos — moverse para forzar sync
+  → Verificar en la consola de MSYS2 que dice "Authenticated"
+
+PROBLEMA: Caracteres raros (Â», â, etc.) en el menú
+  → Es el locale de MSYS2, no afecta la jugabilidad — ignorar
+
+================================================================================

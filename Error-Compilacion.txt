@@ -1,0 +1,29 @@
+[326/493] Building CXX object src/CMakeFiles/cataclysm-common.dir/npctalk.cpp.obj
+FAILED: [code=1] src/CMakeFiles/cataclysm-common.dir/npctalk.cpp.obj
+C:\msys64\ucrt64\bin\c++.exe -DBACKTRACE -DCMAKE -DGIT_VERSION -DIMTUI -DLOCALIZE -DMSYS2 -DNCURSES_INTERNALS -DNET_ENABLED -DRELEASE -DUSE_HOME_DIR -DZSTD_DISABLE_ASM -DZSTD_STATIC_LINKING_ONLY -IC:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src -isystem C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/third-party -isystem C:/msys64/ucrt64/include/ncursesw -isystem C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/build-client/_deps/enet-src/include -mcx16 -Werror -Wall -Wextra -Wformat-signedness -Wlogical-op -Wmissing-declarations -Wmissing-noreturn -Wnon-virtual-dtor -Wold-style-cast -Woverloaded-virtual -Wpedantic -Wsuggest-override -Wunused-macros -Wzero-as-null-pointer-constant -Wno-dangling-reference -Wno-c++20-compat -Wno-unknown-warning  -fsigned-char -g1 -DNCURSES_STATIC -O3 -DNDEBUG -std=c++17 -pthread -MD -MT src/CMakeFiles/cataclysm-common.dir/npctalk.cpp.obj -MF src\CMakeFiles\cataclysm-common.dir\npctalk.cpp.obj.d -o src/CMakeFiles/cataclysm-common.dir/npctalk.cpp.obj -c C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/npctalk.cpp
+In file included from C:/msys64/ucrt64/include/c++/15.2.0/functional:61,
+                 from C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/achievement.h:6,
+                 from C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/npctalk.cpp:24:
+In destructor 'std::_Function_base::~_Function_base()',
+    inlined from 'std::function<bool(dialogue&)>::~function()' at C:/msys64/ucrt64/include/c++/15.2.0/bits/std_function.h:336:11,
+    inlined from 'constexpr void std::_Optional_payload_base<_Tp>::_M_destroy() [with _Tp = std::function<bool(dialogue&)>]' at C:/msys64/ucrt64/include/c++/15.2.0/optional:307:35,
+    inlined from 'constexpr void std::_Optional_payload_base<_Tp>::_M_reset() [with _Tp = std::function<bool(dialogue&)>]' at C:/msys64/ucrt64/include/c++/15.2.0/optional:338:14,
+    inlined from 'constexpr void std::_Optional_payload_base<_Tp>::_M_reset() [with _Tp = std::function<bool(dialogue&)>]' at C:/msys64/ucrt64/include/c++/15.2.0/optional:335:7,
+    inlined from 'std::_Optional_payload<_Tp, false, _Copy, _Move>::~_Optional_payload() [with _Tp = std::function<bool(dialogue&)>; bool _Copy = false; bool _Move = false]' at C:/msys64/ucrt64/include/c++/15.2.0/optional:461:65,
+    inlined from 'std::_Optional_base<std::function<bool(dialogue&)>, false, false>::~_Optional_base()' at C:/msys64/ucrt64/include/c++/15.2.0/optional:485:12,
+    inlined from 'constexpr std::optional<_Tp>::optional(const std::optional<_From>&) [with _Up = std::function<bool(const const_dialogue&)>; typename std::enable_if<__and_v<std::__not_<std::is_same<_T1, _U1> >, std::is_constructible<_T1, const _U1&>, std::is_convertible<const _Rep2&, _Rep>, __construct_from_contained_value<_Up, typename std::remove_cv< <template-parameter-1-1> >::type> >, bool>::type <anonymous> = true; _Tp = std::function<bool(dialogue&)>]' at C:/msys64/ucrt64/include/c++/15.2.0/optional:950:2,
+    inlined from 'talk_effect_fun::{anonymous}::f_run_eocs(const JsonObject&, std::string_view, std::string_view)::<lambda(dialogue&)>' at C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/npctalk.cpp:6567:55:
+C:/msys64/ucrt64/include/c++/15.2.0/bits/std_function.h:245:11: error: '*(std::_Function_base*)((char*)&<unnamed> + offsetof(const std::optional<std::function<bool(dialogue&)> >,std::optional<std::function<bool(dialogue&)> >::<unnamed>.std::_Optional_base<std::function<bool(dialogue&)>, false, false>::_M_payload.std::_Optional_payload<std::function<bool(dialogue&)>, false, false, false>::<unnamed>.std::_Optional_payload<std::function<bool(dialogue&)>, true, false, false>::<unnamed>.std::_Optional_payload_base<std::function<bool(dialogue&)> >::_M_payload)).std::_Function_base::_M_manager' may be used uninitialized [-Werror=maybe-uninitialized]
+  245 |       if (_M_manager)
+      |           ^~~~~~~~~~
+C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/npctalk.cpp: In lambda function:
+C:/Users/yo/Desktop/CONTENEDORES/Cataclysm-DDA-master/src/npctalk.cpp:6567:55: note: '<anonymous>' declared here
+ 6567 |             run_eocs( eocs, d, newDialog, iterations, cond );
+      |                                                       ^~~~
+At global scope:
+cc1plus.exe: note: unrecognized command-line option '-Wno-unknown-warning' may have been intended to silence earlier diagnostics
+cc1plus.exe: all warnings being treated as errors
+[327/493] Building CXX object src/CMakeFiles/cataclysm-common.dir/overmap.cpp.obj
+[328/493] Building CXX object src/CMakeFiles/cataclysm-common.dir/overmap_highway.cpp.obj
+[329/493] Building CXX object src/CMakeFiles/cataclysm-common.dir/overmap_location.cpp.obj
+ninja: build stopped: subcommand failed.
