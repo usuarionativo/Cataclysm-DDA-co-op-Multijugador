@@ -1,4 +1,5 @@
 !src/chkjson
+/.worktrees/
 *.7z
 *.a
 *.d
