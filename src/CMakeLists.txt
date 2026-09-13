@@ -290,14 +290,31 @@ if (CURSES)
 endif ()
 
 # Dedicated co-op server (requires -DNET=ON)
+# The server links the full engine object library so it can own a real
+# map/overmapbuffer/calendar. net_server.cpp and net_client.cpp are ALREADY
+# part of CATACLYSM_DDA_SOURCES when NET=ON (see the list(APPEND ...) above),
+# so they must NOT be listed here again or we get duplicate symbols.
+# messages.cpp is excluded from the object library, so every executable that
+# links it has to compile it itself - same as cataclysm and cataclysm-tiles.
 if (NET)
+    if (TARGET cataclysm-common)
+        set(SERVER_ENGINE_LIB cataclysm-common)
+    elseif (TARGET cataclysm-tiles-common)
+        set(SERVER_ENGINE_LIB cataclysm-tiles-common)
+    else ()
+        message(FATAL_ERROR
+            "NET=ON requires CURSES=ON or TILES=ON: cataclysm-server links the full engine")
+    endif ()
+
     add_executable(cataclysm-server
         ${SERVER_MAIN_CPP}
-        ${NET_SERVER_SOURCES})
+        ${MESSAGES_CPP})
 
     target_include_directories(cataclysm-server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(cataclysm-server PRIVATE cxx_std_17)
-    target_compile_definitions(cataclysm-server PRIVATE NET_ENABLED)
+    target_compile_definitions(cataclysm-server PRIVATE NET_ENABLED SDL_MAIN_HANDLED)
+    add_dependencies(cataclysm-server get_version)
+    target_link_libraries(cataclysm-server PRIVATE ${SERVER_ENGINE_LIB})
     target_link_libraries(cataclysm-server PRIVATE enet)
 
     if (CMAKE_THREAD_LIBS_INIT)
@@ -312,7 +329,7 @@ if (NET)
         install(TARGETS cataclysm-server RUNTIME)
     endif ()
 
-    message(STATUS "Co-op networking: ENABLED — building cataclysm-server")
+    message(STATUS "Co-op networking: ENABLED — cataclysm-server links ${SERVER_ENGINE_LIB}")
 endif ()
 
 if (MINGW AND NOT RELEASE)

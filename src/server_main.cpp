@@ -1,11 +1,13 @@
 #include "net_server.h"
 #include "net_protocol.h"
+#include "server_headless.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
 #include <chrono>
 #include <thread>
+#include <string>
 
 static volatile bool g_running = true;
 
@@ -14,26 +16,44 @@ static void handle_sigint( int ) {
 }
 
 static void print_usage( const char *prog ) {
-    printf( "Usage: %s [--port PORT] [--players MAX]\n", prog );
-    printf( "  --port     UDP port to listen on   (default: %u)\n", NET_DEFAULT_PORT );
-    printf( "  --players  Max simultaneous players (default: %d)\n", NET_MAX_CLIENTS );
+    printf( "Usage: %s [--port PORT] [--players MAX] [--user-dir DIR]\n", prog );
+    printf( "       %s --headless-selftest [--user-dir DIR]\n", prog );
+    printf( "  --port              UDP port to listen on   (default: %u)\n", NET_DEFAULT_PORT );
+    printf( "  --players           Max simultaneous players (default: %d)\n", NET_MAX_CLIENTS );
+    printf( "  --user-dir          Server data directory   (default: ./server_user_dir/)\n" );
+    printf( "  --headless-selftest Boot the engine with no window, generate a map,\n" );
+    printf( "                      advance the calendar, save, then exit\n" );
     printf( "\nExample:\n  %s --port 7777 --players 4\n", prog );
 }
 
 int main( int argc, char *argv[] ) {
     uint16_t port       = NET_DEFAULT_PORT;
     int      max_players = NET_MAX_CLIENTS;
+    std::string user_dir       = "./server_user_dir/";
+    bool        headless_selftest = false;
 
     for( int i = 1; i < argc; ++i ) {
         if( std::strcmp( argv[i], "--port" ) == 0 && i + 1 < argc ) {
             port = static_cast<uint16_t>( std::atoi( argv[++i] ) );
         } else if( std::strcmp( argv[i], "--players" ) == 0 && i + 1 < argc ) {
             max_players = std::atoi( argv[++i] );
+        } else if( std::strcmp( argv[i], "--user-dir" ) == 0 && i + 1 < argc ) {
+            user_dir = argv[++i];
+            if( user_dir.empty() || user_dir.back() != '/' ) {
+                user_dir += '/';
+            }
+        } else if( std::strcmp( argv[i], "--headless-selftest" ) == 0 ) {
+            headless_selftest = true;
         } else if( std::strcmp( argv[i], "--help" ) == 0 ||
                    std::strcmp( argv[i], "-h" ) == 0 ) {
             print_usage( argv[0] );
             return 0;
         }
+    }
+
+    if( headless_selftest ) {
+        printf( "=== Cataclysm-DDA headless engine selftest ===\n" );
+        return server_headless::run_selftest( user_dir );
     }
 
     std::signal( SIGINT,  handle_sigint );
