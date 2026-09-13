@@ -59,6 +59,9 @@ cataclysm
 cataclysm-vcpkg
 cataclysmdda-*
 chkjson*
+!src/chkjson/
+!src/chkjson/chkjson.cpp
+!src/chkjson/CMakeLists.txt
 debug.log
 logg.txt
 json_formatter
