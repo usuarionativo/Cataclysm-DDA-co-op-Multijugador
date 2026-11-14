@@ -289,16 +289,28 @@ if (CURSES)
     endif()
 endif ()
 
-# Dedicated co-op server (requires -DNET=ON)
+# Dedicated co-op server (requires -DNET=ON). Runs the full engine headless,
+# so it links the engine object library; net_*.cpp and server_headless.cpp
+# come in through CATACLYSM_DDA_SOURCES.
 if (NET)
+    if (TARGET cataclysm-common)
+        set(SERVER_ENGINE_TARGET cataclysm-common)
+    elseif (TARGET cataclysm-tiles-common)
+        set(SERVER_ENGINE_TARGET cataclysm-tiles-common)
+    else ()
+        message(FATAL_ERROR
+            "NET=ON requires an engine target: enable CURSES or TILES to build cataclysm-server")
+    endif ()
+
     add_executable(cataclysm-server
         ${SERVER_MAIN_CPP}
-        ${NET_SERVER_SOURCES})
+        ${MESSAGES_CPP})
 
+    add_dependencies(cataclysm-server get_version)
     target_include_directories(cataclysm-server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(cataclysm-server PRIVATE cxx_std_17)
     target_compile_definitions(cataclysm-server PRIVATE NET_ENABLED)
-    target_link_libraries(cataclysm-server PRIVATE enet)
+    target_link_libraries(cataclysm-server PRIVATE ${SERVER_ENGINE_TARGET} enet)
 
     if (CMAKE_THREAD_LIBS_INIT)
         target_link_libraries(cataclysm-server PRIVATE ${CMAKE_THREAD_LIBS_INIT})

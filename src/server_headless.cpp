@@ -1,0 +1,382 @@
+#include "server_headless.h"
+
+#include <cstdio>
+#include <exception>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "avatar.h"
+#include "cached_options.h"
+#include "calendar.h"
+#include "cata_allocator.h"
+#include "clzones.h"
+#include "color.h"
+#include "compatibility.h"
+#include "coordinates.h"
+#include "crash.h"
+#include "debug.h"
+#include "filesystem.h"
+#include "game.h"
+#include "map.h"
+#include "map_scale_constants.h"
+#include "mapbuffer.h"
+#include "mapdata.h"
+#include "options.h"
+#include "overmap.h"
+#include "overmapbuffer.h"
+#include "path_info.h"
+#include "point.h"
+#include "type_id.h"
+#include "weather.h"
+#include "worldfactory.h"
+
+static const mod_id MOD_INFORMATION_dda( "dda" );
+
+namespace server_headless
+{
+
+const char *const placeholder_avatar_name = "__server_placeholder__";
+
+namespace
+{
+
+bool paths_ready = false;
+bool options_ready = false;
+bool debug_ready = false;
+bool engine_booted = false;
+
+// PATH_INFO + directories. Does not need data/.
+bool init_paths( const std::string &user_dir, std::string &err )
+{
+    if( !assure_dir_exist( user_dir ) ) {
+        err = "no se puede crear el directorio de usuario '" + user_dir + "'";
+        return false;
+    }
+    PATH_INFO::init_base_path( "" );
+    PATH_INFO::init_user_dir( user_dir );
+    PATH_INFO::set_standard_filenames();
+    paths_ready = true;
+
+    if( !assure_dir_exist( PATH_INFO::config_dir() ) ) {
+        err = "no se puede crear el directorio de configuración '" + PATH_INFO::config_dir() + "'";
+        return false;
+    }
+    if( !assure_dir_exist( PATH_INFO::savedir() ) ) {
+        err = "no se puede crear el directorio de guardado '" + PATH_INFO::savedir() + "'";
+        return false;
+    }
+    if( !assure_dir_exist( PATH_INFO::templatedir() ) ) {
+        err = "no se puede crear el directorio de plantillas '" + PATH_INFO::templatedir() + "'";
+        return false;
+    }
+    return true;
+}
+
+void init_options_once()
+{
+    if( options_ready ) {
+        return;
+    }
+    get_options().init();
+    get_options().load();
+    options_ready = true;
+}
+
+std::string join_names( const std::vector<std::string> &names )
+{
+    if( names.empty() ) {
+        return "(ninguno)";
+    }
+    std::string ret;
+    for( const std::string &n : names ) {
+        if( !ret.empty() ) {
+            ret += ", ";
+        }
+        ret += n;
+    }
+    return ret;
+}
+
+bool has_placeholder_save( const WORLD &world )
+{
+    for( const save_t &s : world.world_saves ) {
+        if( s.decoded_name() == placeholder_avatar_name ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fresh engine state on the active world, as tests/test_main.cpp does.
+void start_fresh_state()
+{
+    get_avatar() = avatar();
+    get_avatar().create( character_type::NOW );
+    get_avatar().setID( g->assign_npc_id(), false );
+    get_avatar().name = placeholder_avatar_name;
+
+    get_map() = map();
+
+    overmap_special_batch empty_specials( point_abs_om{} );
+    overmap_buffer.create_custom_overmap( point_abs_om{}, empty_specials );
+
+    map &here = get_map();
+    here.load( tripoint_abs_sm( here.get_abs_sub() ), false );
+    get_avatar().move_to( tripoint_abs_ms::zero );
+
+    get_weather().update_weather();
+}
+
+bool boot_impl( const std::string &world_name, const std::string &user_dir,
+                bool create_if_missing, std::string &err )
+{
+    test_mode = true;
+
+    if( engine_booted ) {
+        err = "el motor ya está arrancado";
+        return false;
+    }
+
+    if( !dir_exist( std::string( "data" ) ) ) {
+        err = "no se encuentra el directorio data/ (ejecutar desde la raíz del repo)";
+        return false;
+    }
+
+    cata::init_allocator();
+    init_crash_handlers();
+    reset_floating_point_mode();
+
+    if( !init_paths( user_dir, err ) ) {
+        return false;
+    }
+
+    if( !debug_ready ) {
+        setupDebug( DebugOutput::file );
+        debug_ready = true;
+    }
+
+    init_options_once();
+    init_colors();
+
+    g = std::make_unique<game>();
+    g->new_game = true;
+    g->load_static_data();
+
+    world_generator->set_active_world( nullptr );
+    world_generator->init();
+
+    WORLD *world = nullptr;
+    bool is_new_world = false;
+    if( world_generator->has_world( world_name ) ) {
+        world = world_generator->get_world( world_name );
+    } else if( create_if_missing ) {
+        world = world_generator->make_new_world( world_name, { MOD_INFORMATION_dda } );
+        is_new_world = true;
+    } else {
+        err = "el mundo '" + world_name + "' no existe; mundos disponibles: " +
+              join_names( world_generator->all_worldnames() );
+        return false;
+    }
+    if( world == nullptr ) {
+        err = "no se pudo abrir ni crear el mundo '" + world_name + "'";
+        return false;
+    }
+
+    if( !is_new_world && has_placeholder_save( *world ) ) {
+        // Existing world with saved server state: let the engine load it
+        // (core data, mods, calendar, overmap state, map and avatar).
+        if( world->world_saves.front().decoded_name() != placeholder_avatar_name ) {
+            err = "el mundo '" + world_name +
+                  "' contiene partidas de un jugador local; no soportado todavía";
+            return false;
+        }
+        if( !g->load( world_name ) ) {
+            err = "el motor no pudo cargar el mundo '" + world_name + "' (ver " +
+                  PATH_INFO::debug().generic_u8string() + ")";
+            return false;
+        }
+        engine_booted = true;
+        return true;
+    }
+
+    world_generator->set_active_world( world );
+
+    calendar::set_eternal_season( get_option<bool>( "ETERNAL_SEASON" ) );
+    calendar::set_season_length( get_option<int>( "SEASON_LENGTH" ) );
+
+    g->load_core_data();
+    g->load_world_modfiles();
+
+    start_fresh_state();
+    engine_booted = true;
+    return true;
+}
+
+} // namespace
+
+bool boot( const std::string &world_name, const std::string &user_dir, bool create_if_missing,
+           std::string &err )
+{
+    try {
+        return boot_impl( world_name, user_dir, create_if_missing, err );
+    } catch( const std::exception &e ) {
+        err = std::string( "excepción al arrancar el motor: " ) + e.what();
+        return false;
+    }
+}
+
+bool save_world( std::string &err )
+{
+    if( !engine_booted || !g ) {
+        err = "el motor no está arrancado";
+        return false;
+    }
+    try {
+        // game::save() writes the avatar save (which carries the calendar),
+        // master and dimension data, and game::save_maps():
+        // here.save(); overmap_buffer.save(); MAPBUFFER.save();
+        if( !g->save() ) {
+            err = "game::save() falló (ver " + PATH_INFO::debug().generic_u8string() + ")";
+            return false;
+        }
+    } catch( const std::exception &e ) {
+        err = std::string( "excepción al guardar: " ) + e.what();
+        return false;
+    }
+    return true;
+}
+
+void shutdown()
+{
+    engine_booted = false;
+    if( g ) {
+        // Same teardown as turn_handler::cleanup_at_end(): release submaps and
+        // overmaps while the game still exists, not during static destruction.
+        zone_manager::get_manager().clear();
+        MAPBUFFER.clear();
+        overmap_buffer.clear();
+    }
+    g.reset();
+    if( debug_ready ) {
+        deinitDebug();
+        debug_ready = false;
+    }
+}
+
+std::vector<std::string> list_worlds( const std::string &user_dir )
+{
+    try {
+        std::string err;
+        if( !init_paths( user_dir, err ) ) {
+            return {};
+        }
+        init_options_once();
+        if( !world_generator ) {
+            world_generator = std::make_unique<worldfactory>();
+        }
+        world_generator->init();
+        return world_generator->all_worldnames();
+    } catch( const std::exception & ) {
+        return {};
+    }
+}
+
+namespace
+{
+
+int selftest_fail( int step, const std::string &reason )
+{
+    std::printf( "[selftest] FAIL step %d: %s\n", step, reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+int run_selftest_impl( const std::string &user_dir, int &step )
+{
+    std::string err;
+
+    // 1. Boot + terrain data loaded.
+    step = 1;
+    if( !boot( "ServerSelfTest", user_dir, true, err ) ) {
+        return selftest_fail( 1, err );
+    }
+    const size_t terrain_types = ter_t::count();
+    if( terrain_types <= 1 ) {
+        return selftest_fail( 1, "solo hay " + std::to_string( terrain_types ) +
+                              " tipos de terreno" );
+    }
+    std::printf( "[selftest] step 1/5 OK terrain_types=%zu\n", terrain_types );
+    std::fflush( stdout );
+
+    // 2. Generate/load the map far from the origin and sample terrain.
+    step = 2;
+    const tripoint_abs_sm target( 180, 180, 0 );
+    map &here = get_map();
+    const tripoint_abs_sm avatar_sub = here.get_abs_sub();
+    here.load( target, false );
+    const int size_ms = here.getmapsize() * SEEX;
+    int non_null = 0;
+    for( int x = 0; x < size_ms; x += 4 ) {
+        for( int y = 0; y < size_ms; y += 4 ) {
+            if( here.ter( tripoint_bub_ms( x, y, 0 ) ) != ter_str_id::NULL_ID().id() ) {
+                ++non_null;
+            }
+        }
+    }
+    if( non_null <= 0 ) {
+        return selftest_fail( 2, "todos los tiles muestreados son t_null" );
+    }
+    std::printf( "[selftest] step 2/5 OK sampled_non_null_tiles=%d\n", non_null );
+    std::fflush( stdout );
+
+    // 3. The submap is registered in MAPBUFFER.
+    step = 3;
+    if( !MAPBUFFER.submap_exists( target ) ) {
+        return selftest_fail( 3, "el submap (180,180,0) no está en MAPBUFFER" );
+    }
+    std::printf( "[selftest] step 3/5 OK\n" );
+    std::fflush( stdout );
+
+    // Put the reality bubble back around the avatar so the saved state is
+    // consistent (otherwise the next load finds the avatar outside the map).
+    here.load( avatar_sub, false );
+
+    // 4. The calendar advances.
+    step = 4;
+    const time_point before = calendar::turn;
+    calendar::turn += 1_hours;
+    const int delta = to_turns<int>( calendar::turn - before );
+    if( delta != 3600 ) {
+        return selftest_fail( 4, "diferencia de turnos " + std::to_string( delta ) +
+                              ", se esperaba 3600" );
+    }
+    std::printf( "[selftest] step 4/5 OK turn_delta=%d\n", delta );
+    std::fflush( stdout );
+
+    // 5. Save, shut down.
+    step = 5;
+    if( !save_world( err ) ) {
+        return selftest_fail( 5, err );
+    }
+    shutdown();
+    std::printf( "[selftest] step 5/5 OK\n" );
+    std::printf( "RESULT: PASS\n" );
+    std::fflush( stdout );
+    return 0;
+}
+
+} // namespace
+
+int run_selftest( const std::string &user_dir )
+{
+    int step = 0;
+    try {
+        return run_selftest_impl( user_dir, step );
+    } catch( const std::exception &e ) {
+        return selftest_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
+
+} // namespace server_headless
