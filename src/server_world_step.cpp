@@ -67,8 +67,12 @@ namespace server_world
 namespace
 {
 
-// Copy of monmove() from src/do_turn.cpp (anonymous namespace there, so it
-// cannot be called from here, and do_turn.cpp must stay untouched).
+// SYNC: verbatim copy of monmove() from src/do_turn.cpp:279-415 @ commit 81309a5
+// (anonymous namespace there, so it cannot be called from here, and
+// do_turn.cpp must stay untouched).
+// MANTENER EN SINCRONÍA con do_turn.cpp: si esa función cambia, actualizar esta copia.
+// TODO: merge both into one shared function once do_turn.cpp may be modified
+// (Step 2 of the co-op project or later).
 void monmove()
 {
     g->cleanup_dead();
@@ -207,7 +211,11 @@ void monmove()
     g->cleanup_dead();
 }
 
-// Copy of overmap_npc_move() from src/do_turn.cpp (same reason as monmove()).
+// SYNC: verbatim copy of overmap_npc_move() from src/do_turn.cpp:417-462 @ commit
+// 81309a5 (same reason as monmove()).
+// MANTENER EN SINCRONÍA con do_turn.cpp: si esa función cambia, actualizar esta copia.
+// TODO: merge both into one shared function once do_turn.cpp may be modified
+// (Step 2 of the co-op project or later).
 void overmap_npc_move()
 {
     avatar &u = get_avatar();
@@ -257,6 +265,11 @@ void overmap_npc_move()
 
 } // namespace
 
+// SYNC: mirror of do_turn() from src/do_turn.cpp:468-797 @ commit 81309a5, same
+// order, with the input/UI/sound/autosave/screenshot parts left out.
+// MANTENER EN SINCRONÍA con do_turn.cpp: si esa función cambia, actualizar esta copia.
+// TODO: merge both into one shared function once do_turn.cpp may be modified
+// (Step 2 of the co-op project or later).
 bool step()
 {
     avatar &u = get_avatar();
@@ -268,6 +281,9 @@ bool step()
     // death path - bury_screen(), DEATHCAM query, game over - is never reached)
     // and make it pass its turn (no input, so its moves would otherwise grow
     // without bound).
+    // The placeholder CAN still die inside a step (e.g. a zombie hit in
+    // monmove()); that is not undone: its killer, time_died and any missions
+    // failed by Character::die() remain. The next step only heals it back.
     if( u.name == server_headless::placeholder_avatar_name ) {
         for( const bodypart_id &bp : u.get_all_body_parts() ) {
             u.set_part_hp_cur( bp, u.get_part_hp_max( bp ) );

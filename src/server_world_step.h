@@ -12,6 +12,7 @@ namespace server_world
 // plays sound/music, autosaves or takes screenshots.
 // Returns false only when the engine reports game over (game::is_game_over());
 // true otherwise. Requires server_headless::boot() to have succeeded.
+// May throw: the caller must catch exceptions.
 bool step();
 
 } // namespace server_world
