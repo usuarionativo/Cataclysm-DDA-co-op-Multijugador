@@ -53,7 +53,7 @@ static void log_line( const std::string &line ) {
     std::fflush( stdout );
 }
 
-// The only way out once boot() has been attempted (after the data/ check).
+// The only way out once boot() has been attempted (after the world lock).
 // Order: save (once) -> NetServer::stop -> unlock -> engine shutdown -> flush
 // -> _Exit. Returning from main would run the engine's static destructors,
 // which segfault after a full data load on this platform (Ruling 9).
@@ -191,17 +191,21 @@ int main( int argc, char *argv[] ) {
 
     log_line( "=== Cataclysm-DDA Co-op Server ===" );
     log_line( "Protocol version: " + std::to_string( NET_PROTOCOL_VERSION ) );
-    log_line( "[server] booting engine, world '" + world_name + "'..." );
-
+    // Lock before boot() so a second server is refused before it touches any
+    // shared state (see lock_world). The engine is not booted yet, so these
+    // failures return normally; nothing to save (the world may belong to
+    // another running server) and no lock is held.
     std::string err;
-    if( !server_headless::boot( world_name, user_dir, create_world, err ) ) {
-        std::fprintf( stderr, "[server] boot failed: %s\n", err.c_str() );
-        finish( 1, false, nullptr );
+    if( !server_headless::lock_world( user_dir, world_name, create_world, err ) ) {
+        std::fprintf( stderr, "[server] %s\n", err.c_str() );
+        std::fflush( stderr );
+        return 1;
     }
 
-    if( !server_headless::lock_world( user_dir, world_name, err ) ) {
-        std::fprintf( stderr, "[server] %s\n", err.c_str() );
-        // Do not save: the world may belong to another running server.
+    log_line( "[server] world locked; booting engine, world '" + world_name + "'..." );
+
+    if( !server_headless::boot( world_name, user_dir, create_world, err ) ) {
+        std::fprintf( stderr, "[server] boot failed: %s\n", err.c_str() );
         finish( 1, false, nullptr );
     }
 

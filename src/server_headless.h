@@ -37,8 +37,12 @@ std::vector<std::string> list_worlds( const std::string &user_dir );
 // Single-server guard for a world: creates `<user_dir>save/<world_name>/server.lock`
 // with exclusive creation. Returns false and fills `err` if the lock already
 // exists (another server, or a stale lock left by an unclean exit) or cannot be
-// created. Call after boot() (the world folder must exist).
-bool lock_world( const std::string &user_dir, const std::string &world_name, std::string &err );
+// created. Call BEFORE boot(): it needs no engine state. If the world folder
+// does not exist it fails without writing anything (err lists the available
+// worlds), unless `create_folder` is true, in which case the folder is created
+// and locked so that boot() can create the world inside it.
+bool lock_world( const std::string &user_dir, const std::string &world_name, bool create_folder,
+                 std::string &err );
 
 // Removes the lock taken by lock_world(). Safe to call if no lock is held.
 void unlock_world();

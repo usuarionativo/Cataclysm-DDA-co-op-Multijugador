@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -285,16 +286,41 @@ namespace
 std::string held_lock_path;
 } // namespace
 
-bool lock_world( const std::string &user_dir, const std::string &world_name, std::string &err )
+// Taken BEFORE boot(), so a second server never touches the world (debug log,
+// worldfactory::init(), make_new_world, start_fresh_state) and is refused in
+// seconds. When the world has to be created, its folder is created first and
+// locked: make_new_world() -> WORLD::save() uses assure_dir_exist(), so it
+// accepts the already existing folder, and worldfactory::init() does not see a
+// folder holding only server.lock as a world (no worldoptions.json or
+// master.gsav), so boot() still takes the "create" path. Exclusion comes from
+// the exclusive creation of server.lock, not from the mkdir.
+bool lock_world( const std::string &user_dir, const std::string &world_name,
+                 bool create_folder, std::string &err )
 {
     if( !held_lock_path.empty() ) {
         err = "este proceso ya tiene un mundo bloqueado (" + held_lock_path + ")";
         return false;
     }
+    // The name becomes a folder before the engine validates it: reject path
+    // separators, reserved characters and "."/"..".
+    if( world_name.empty() || world_name == "." || world_name == ".." ||
+        ensure_valid_file_name( world_name ) != world_name ||
+        !is_lexically_valid( std::filesystem::u8path( world_name ) ) ) {
+        err = "nombre de mundo no válido: '" + world_name + "'";
+        return false;
+    }
     const std::string world_dir = user_dir + "save/" + world_name;
     if( !dir_exist( world_dir ) ) {
-        err = "no existe la carpeta del mundo '" + world_dir + "'";
-        return false;
+        if( !create_folder ) {
+            // Nothing is written in this case.
+            err = "el mundo '" + world_name + "' no existe; mundos disponibles: " +
+                  join_names( list_worlds( user_dir ) );
+            return false;
+        }
+        if( !assure_dir_exist( world_dir ) ) {
+            err = "no se puede crear la carpeta del mundo '" + world_dir + "'";
+            return false;
+        }
     }
     const std::string path = world_dir + "/server.lock";
     // "x": exclusive creation, fails if the file already exists (C11).
