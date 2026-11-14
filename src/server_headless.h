@@ -27,11 +27,22 @@ bool save_world( std::string &err );
 // Releases the engine. Safe to call even if boot() was never called.
 void shutdown();
 
-// Names of the worlds found under `user_dir`.
+// Names of the worlds found under `user_dir`. Meant to be called only before
+// boot(): it initialises paths and rescans the save directory. If the engine is
+// already booted it does not rescan; it returns the worlds known at boot time
+// and ignores `user_dir`.
 std::vector<std::string> list_worlds( const std::string &user_dir );
 
 // Runs the headless boot gate. Returns 0 on PASS, non-zero otherwise.
-int run_selftest( const std::string &user_dir );
+// Phase 1 boots, generates, advances the calendar and saves; then it relaunches
+// `self_exe` with --headless-selftest-phase2 to reload the world in a fresh
+// process and verify that the saved state round-trips.
+int run_selftest( const std::string &user_dir, const std::string &self_exe );
+
+// Phase 2 of the gate (run in a child process): reloads the world saved by
+// phase 1 and checks calendar::turn == expected_turn and that the placeholder
+// avatar is inside the loaded map.
+int run_selftest_phase2( const std::string &user_dir, int expected_turn );
 
 } // namespace server_headless
 

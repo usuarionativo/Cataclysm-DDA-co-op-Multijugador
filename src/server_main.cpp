@@ -30,6 +30,8 @@ int main( int argc, char *argv[] ) {
     int      max_players = NET_MAX_CLIENTS;
     std::string user_dir = "./server_user_dir/";
     bool headless_selftest = false;
+    bool selftest_phase2 = false;
+    int expect_turn = 0;
 
     for( int i = 1; i < argc; ++i ) {
         if( std::strcmp( argv[i], "--port" ) == 0 && i + 1 < argc ) {
@@ -40,6 +42,11 @@ int main( int argc, char *argv[] ) {
             user_dir = argv[++i];
         } else if( std::strcmp( argv[i], "--headless-selftest" ) == 0 ) {
             headless_selftest = true;
+        } else if( std::strcmp( argv[i], "--headless-selftest-phase2" ) == 0 ) {
+            // Internal: launched by --headless-selftest itself.
+            selftest_phase2 = true;
+        } else if( std::strcmp( argv[i], "--expect-turn" ) == 0 && i + 1 < argc ) {
+            expect_turn = std::atoi( argv[++i] );
         } else if( std::strcmp( argv[i], "--help" ) == 0 ||
                    std::strcmp( argv[i], "-h" ) == 0 ) {
             print_usage( argv[0] );
@@ -47,13 +54,18 @@ int main( int argc, char *argv[] ) {
         }
     }
 
-    if( user_dir.empty() || ( user_dir.back() != '/' && user_dir.back() != '\\' ) ) {
+    if( !user_dir.empty() && user_dir.back() == '\\' ) {
+        user_dir.back() = '/';
+    }
+    if( user_dir.empty() || user_dir.back() != '/' ) {
         user_dir += '/';
     }
 
-    if( headless_selftest ) {
-        const int rc = server_headless::run_selftest( user_dir );
-        // run_selftest() already saved and shut the engine down. Skip static
+    if( headless_selftest || selftest_phase2 ) {
+        const int rc = selftest_phase2
+                       ? server_headless::run_selftest_phase2( user_dir, expect_turn )
+                       : server_headless::run_selftest( user_dir, argv[0] );
+        // The selftest already shut the engine down. Skip static
         // destructors: after a full data load the engine's static teardown
         // segfaults on this platform (see task-1 report).
         std::fflush( nullptr );

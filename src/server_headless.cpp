@@ -1,6 +1,8 @@
 #include "server_headless.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <string>
@@ -98,14 +100,16 @@ std::string join_names( const std::vector<std::string> &names )
     return ret;
 }
 
-bool has_placeholder_save( const WORLD &world )
+// Saves in `world` that were not written by the server (single-player characters).
+std::vector<std::string> foreign_saves( const WORLD &world )
 {
+    std::vector<std::string> ret;
     for( const save_t &s : world.world_saves ) {
-        if( s.decoded_name() == placeholder_avatar_name ) {
-            return true;
+        if( s.decoded_name() != placeholder_avatar_name ) {
+            ret.push_back( s.decoded_name() );
         }
     }
-    return false;
+    return ret;
 }
 
 // Fresh engine state on the active world, as tests/test_main.cpp does.
@@ -183,14 +187,20 @@ bool boot_impl( const std::string &world_name, const std::string &user_dir,
         return false;
     }
 
-    if( !is_new_world && has_placeholder_save( *world ) ) {
-        // Existing world with saved server state: let the engine load it
-        // (core data, mods, calendar, overmap state, map and avatar).
-        if( world->world_saves.front().decoded_name() != placeholder_avatar_name ) {
-            err = "el mundo '" + world_name +
-                  "' contiene partidas de un jugador local; no soportado todavía";
-            return false;
-        }
+    // Never touch a single-player world: the server would write its placeholder
+    // avatar into it. Only worlds with no saves, or with the placeholder save
+    // alone, are accepted.
+    const std::vector<std::string> foreign = foreign_saves( *world );
+    if( !foreign.empty() ) {
+        err = "el mundo '" + world_name + "' contiene partidas de un jugador local (" +
+              join_names( foreign ) + "); el servidor no lo usa";
+        return false;
+    }
+
+    if( !is_new_world && !world->world_saves.empty() ) {
+        // Existing world with saved server state (only the placeholder save):
+        // let the engine load it (core data, mods, calendar, overmap state,
+        // map and avatar).
         if( !g->load( world_name ) ) {
             err = "el motor no pudo cargar el mundo '" + world_name + "' (ver " +
                   PATH_INFO::debug().generic_u8string() + ")";
@@ -267,6 +277,11 @@ void shutdown()
 std::vector<std::string> list_worlds( const std::string &user_dir )
 {
     try {
+        if( engine_booted ) {
+            // Re-running init_paths()/world_generator->init() would invalidate
+            // the active world; report what the booted engine already knows.
+            return world_generator->all_worldnames();
+        }
         std::string err;
         if( !init_paths( user_dir, err ) ) {
             return {};
@@ -293,7 +308,15 @@ int selftest_fail( int step, const std::string &reason )
     return 1;
 }
 
-int run_selftest_impl( const std::string &user_dir, int &step )
+int reload_fail( const std::string &reason )
+{
+    std::printf( "[selftest] FAIL reload: %s\n", reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+int run_selftest_impl( const std::string &user_dir, const std::string &self_exe, int &step )
 {
     std::string err;
 
@@ -357,25 +380,90 @@ int run_selftest_impl( const std::string &user_dir, int &step )
 
     // 5. Save, shut down.
     step = 5;
+    const int saved_turn = to_turn<int>( calendar::turn );
     if( !save_world( err ) ) {
         return selftest_fail( 5, err );
     }
     shutdown();
-    std::printf( "[selftest] step 5/5 OK\n" );
+    std::printf( "[selftest] step 5/5 OK saved_turn=%d\n", saved_turn );
+    std::fflush( stdout );
+
+    // Reload phase: a fresh process must load the saved world and see the
+    // same calendar; this fails if the save/load drops state.
+    step = 6;
+    if( self_exe.empty() ) {
+        return selftest_fail( 6, "falta la ruta del ejecutable para la fase de recarga" );
+    }
+    const std::string args = " --headless-selftest-phase2 --user-dir \"" + user_dir +
+                             "\" --expect-turn " + std::to_string( saved_turn );
+#if defined(_WIN32)
+    // cmd.exe strips the outermost pair of quotes.
+    const std::string cmd = "\"\"" + self_exe + "\"" + args + "\"";
+#else
+    const std::string cmd = "\"" + self_exe + "\"" + args;
+#endif
+    std::printf( "[selftest] reload phase: relaunching to reload the world\n" );
+    std::fflush( stdout );
+    const int child_rc = std::system( cmd.c_str() );
+    if( child_rc != 0 ) {
+        return selftest_fail( 6, "la fase de recarga falló (código " +
+                              std::to_string( child_rc ) + ")" );
+    }
     std::printf( "RESULT: PASS\n" );
     std::fflush( stdout );
     return 0;
 }
 
+int run_phase2_impl( const std::string &user_dir, int expected_turn )
+{
+    std::string err;
+    const std::vector<std::string> worlds = list_worlds( user_dir );
+    if( std::find( worlds.begin(), worlds.end(), "ServerSelfTest" ) == worlds.end() ) {
+        return reload_fail( "list_worlds no encuentra ServerSelfTest (mundos: " +
+                            join_names( worlds ) + ")" );
+    }
+    std::printf( "[selftest] reload list_worlds=%s\n", join_names( worlds ).c_str() );
+    std::fflush( stdout );
+
+    if( !boot( "ServerSelfTest", user_dir, false, err ) ) {
+        return reload_fail( err );
+    }
+    const int loaded_turn = to_turn<int>( calendar::turn );
+    if( loaded_turn != expected_turn ) {
+        return reload_fail( "calendar::turn cargado " + std::to_string( loaded_turn ) +
+                            " != guardado " + std::to_string( expected_turn ) );
+    }
+    const avatar &u = get_avatar();
+    if( u.name != placeholder_avatar_name ) {
+        return reload_fail( "el avatar cargado se llama '" + u.name + "'" );
+    }
+    if( !get_map().inbounds( u.pos_abs() ) ) {
+        return reload_fail( "el avatar provisional está fuera del mapa cargado" );
+    }
+    std::printf( "[selftest] reload OK turn=%d avatar_in_map=yes\n", loaded_turn );
+    std::fflush( stdout );
+    shutdown();
+    return 0;
+}
+
 } // namespace
 
-int run_selftest( const std::string &user_dir )
+int run_selftest( const std::string &user_dir, const std::string &self_exe )
 {
     int step = 0;
     try {
-        return run_selftest_impl( user_dir, step );
+        return run_selftest_impl( user_dir, self_exe, step );
     } catch( const std::exception &e ) {
         return selftest_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
+
+int run_selftest_phase2( const std::string &user_dir, int expected_turn )
+{
+    try {
+        return run_phase2_impl( user_dir, expected_turn );
+    } catch( const std::exception &e ) {
+        return reload_fail( std::string( "excepción: " ) + e.what() );
     }
 }
 
