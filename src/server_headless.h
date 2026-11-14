@@ -27,11 +27,21 @@ bool save_world( std::string &err );
 // Releases the engine. Safe to call even if boot() was never called.
 void shutdown();
 
-// Names of the worlds found under `user_dir`. Meant to be called only before
-// boot(): it initialises paths and rescans the save directory. If the engine is
-// already booted it does not rescan; it returns the worlds known at boot time
-// and ignores `user_dir`.
+// Names of the worlds found under `user_dir`, sorted. Before boot() it is a
+// plain directory scan of `<user_dir>save/` (no engine state is created, no
+// directory or file is written), so main() may return normally afterwards.
+// If the engine is already booted it does not rescan; it returns the worlds
+// known at boot time and ignores `user_dir`.
 std::vector<std::string> list_worlds( const std::string &user_dir );
+
+// Single-server guard for a world: creates `<user_dir>save/<world_name>/server.lock`
+// with exclusive creation. Returns false and fills `err` if the lock already
+// exists (another server, or a stale lock left by an unclean exit) or cannot be
+// created. Call after boot() (the world folder must exist).
+bool lock_world( const std::string &user_dir, const std::string &world_name, std::string &err );
+
+// Removes the lock taken by lock_world(). Safe to call if no lock is held.
+void unlock_world();
 
 // Runs the headless boot gate. Returns 0 on PASS, non-zero otherwise.
 // Phase 1 boots, generates, advances the calendar and saves; then it relaunches

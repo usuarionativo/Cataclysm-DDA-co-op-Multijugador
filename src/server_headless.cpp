@@ -279,6 +279,50 @@ void shutdown()
     }
 }
 
+namespace
+{
+// Path of the lock held by this process; empty when none is held.
+std::string held_lock_path;
+} // namespace
+
+bool lock_world( const std::string &user_dir, const std::string &world_name, std::string &err )
+{
+    if( !held_lock_path.empty() ) {
+        err = "este proceso ya tiene un mundo bloqueado (" + held_lock_path + ")";
+        return false;
+    }
+    const std::string world_dir = user_dir + "save/" + world_name;
+    if( !dir_exist( world_dir ) ) {
+        err = "no existe la carpeta del mundo '" + world_dir + "'";
+        return false;
+    }
+    const std::string path = world_dir + "/server.lock";
+    // "x": exclusive creation, fails if the file already exists (C11).
+    FILE *f = std::fopen( path.c_str(), "wx" );
+    if( f == nullptr ) {
+        if( file_exist( path ) ) {
+            err = "el mundo ya está en uso por otro servidor (o quedó un server.lock de un cierre "
+                  "sucio: bórralo si estás seguro)";
+        } else {
+            err = "no se pudo crear '" + path + "'";
+        }
+        return false;
+    }
+    std::fprintf( f, "cataclysm-server\n" );
+    std::fclose( f );
+    held_lock_path = path;
+    return true;
+}
+
+void unlock_world()
+{
+    if( held_lock_path.empty() ) {
+        return;
+    }
+    std::remove( held_lock_path.c_str() );
+    held_lock_path.clear();
+}
+
 std::vector<std::string> list_worlds( const std::string &user_dir )
 {
     try {
@@ -287,16 +331,26 @@ std::vector<std::string> list_worlds( const std::string &user_dir )
             // the active world; report what the booted engine already knows.
             return world_generator->all_worldnames();
         }
-        std::string err;
-        if( !init_paths( user_dir, err ) ) {
-            return {};
+        // Plain directory scan with the same validity rule as
+        // worldfactory::init() (a world folder holds worldoptions.json or
+        // master.gsav). Deliberately does not use the engine: initialising
+        // the options makes static destruction segfault when main() returns
+        // normally, and worldfactory::init() may rewrite world files.
+        const std::string save_dir = user_dir + "save/";
+        std::vector<std::string> names;
+        if( !dir_exist( save_dir ) ) {
+            return names;
         }
-        init_options_once();
-        if( !world_generator ) {
-            world_generator = std::make_unique<worldfactory>();
+        for( const std::string &dir : get_files_from_path( "", save_dir, false ) ) {
+            if( !file_exist( dir + "/" + PATH_INFO::worldoptions() ) &&
+                !file_exist( dir + "/" + SAVE_MASTER ) ) {
+                continue;
+            }
+            const size_t name_index = dir.find_last_of( "/\\" );
+            names.push_back( name_index == std::string::npos ? dir : dir.substr( name_index + 1 ) );
         }
-        world_generator->init();
-        return world_generator->all_worldnames();
+        std::sort( names.begin(), names.end() );
+        return names;
     } catch( const std::exception & ) {
         return {};
     }
