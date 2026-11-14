@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,16 +23,22 @@
 #include "debug.h"
 #include "filesystem.h"
 #include "game.h"
+#include "json.h"
+#include "json_loader.h"
+#include "line.h"
 #include "map.h"
 #include "map_scale_constants.h"
 #include "mapbuffer.h"
 #include "mapdata.h"
 #include "monster.h"
+#include "mtype.h"
+#include "npc.h"
 #include "options.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
 #include "path_info.h"
 #include "point.h"
+#include "rng.h"
 #include "server_world_step.h"
 #include "type_id.h"
 #include "weather.h"
@@ -40,6 +47,9 @@
 static const mod_id MOD_INFORMATION_dda( "dda" );
 
 static const mtype_id mon_zombie( "mon_zombie" );
+
+static const ter_str_id ter_t_metal_floor( "t_metal_floor" );
+static const ter_str_id ter_t_rock_floor( "t_rock_floor" );
 
 namespace server_headless
 {
@@ -118,22 +128,90 @@ std::vector<std::string> foreign_saves( const WORLD &world )
     return ret;
 }
 
-// Fresh engine state on the active world, as tests/test_main.cpp does.
+// Whether the placeholder avatar may stand on `p` when a new world starts.
+bool good_start_tile( map &here, const tripoint_bub_ms &p )
+{
+    return here.inbounds( p ) && here.passable( p ) &&
+           !here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, p ) && g->is_empty( p );
+}
+
+// Passable free tile closest to the middle of the central submap of the
+// reality bubble (where game::update_map() keeps the avatar). Falls back to
+// the whole bubble, then to the middle tile itself.
+tripoint_bub_ms pick_start_tile( map &here )
+{
+    const int z = here.get_abs_sub().z();
+    const tripoint_bub_ms middle( HALF_MAPSIZE_X + SEEX / 2, HALF_MAPSIZE_Y + SEEY / 2, z );
+    std::optional<tripoint_bub_ms> best;
+    for( int x = HALF_MAPSIZE_X; x < HALF_MAPSIZE_X + SEEX; ++x ) {
+        for( int y = HALF_MAPSIZE_Y; y < HALF_MAPSIZE_Y + SEEY; ++y ) {
+            const tripoint_bub_ms p( x, y, z );
+            if( good_start_tile( here, p ) &&
+                ( !best || rl_dist( p, middle ) < rl_dist( *best, middle ) ) ) {
+                best = p;
+            }
+        }
+    }
+    if( best ) {
+        return *best;
+    }
+    for( const tripoint_bub_ms &p : closest_points_first( middle, HALF_MAPSIZE_X ) ) {
+        if( good_start_tile( here, p ) ) {
+            return p;
+        }
+    }
+    return middle;
+}
+
+// Fresh engine state on a NEW world. Follows game::start_game() for the parts
+// that do not need a scenario start location or UI: random world seed,
+// scenario calendar, normally generated overmap (with its specials), reality
+// bubble centred on the placeholder avatar (on a passable tile near the
+// closest city, or the overmap centre) and the bubble's static monsters.
 void start_fresh_state()
 {
     get_avatar() = avatar();
+    // create() also selects the generic scenario, which start_calendar() reads.
     get_avatar().create( character_type::NOW );
     get_avatar().setID( g->assign_npc_id(), false );
     get_avatar().name = placeholder_avatar_name;
 
+    // game::seed is private; the public master-data reader is the only way
+    // to set it without touching game.h. Saved with the world (master.gsav).
+    const JsonValue seed_json = json_loader::from_string( "{\"seed\":" + std::to_string(
+                                    rng_bits() ) + "}" );
+    g->unserialize_master( seed_json );
+    g->start_calendar();
+    overmap_buffer.current_region_type = "default";
+
     get_map() = map();
 
-    overmap_special_batch empty_specials( point_abs_om{} );
-    overmap_buffer.create_custom_overmap( point_abs_om{}, empty_specials );
+    // Regular generation (specials included), unlike the custom overmap with
+    // an empty special batch that tests/test_main.cpp uses.
+    overmap_buffer.get( point_abs_om::zero );
+    const tripoint_abs_sm om_centre = project_to<coords::sm>( tripoint_abs_omt( OMAPX / 2,
+                                      OMAPY / 2, 0 ) );
+    const city_reference city = overmap_buffer.closest_city( om_centre );
+    tripoint_abs_sm lev = city ? tripoint_abs_sm( city.abs_sm_pos.xy(), 0 ) : om_centre;
+    // As in game::start_game(): the avatar's submap is the centre of the
+    // bubble, `lev` is its top-left submap.
+    lev -= point( HALF_MAPSIZE, HALF_MAPSIZE );
+    g->load_map( lev );
 
     map &here = get_map();
-    here.load( tripoint_abs_sm( here.get_abs_sub() ), false );
-    get_avatar().move_to( tripoint_abs_ms::zero );
+    get_avatar().setpos( here, pick_start_tile( here ) );
+
+    const int level = here.get_abs_sub().z();
+    here.invalidate_map_cache( level );
+    here.build_map_cache( level );
+    g->load_npcs();
+    here.spawn_monsters( true ); // Static monsters, as game::start_game() does.
+    // game::start_game() also clears monsters close to a new player.
+    for( monster &critter : g->all_monsters() ) {
+        if( rl_dist( critter.pos_bub(), get_avatar().pos_bub() ) <= 5 ) {
+            g->remove_zombie( critter );
+        }
+    }
 
     get_weather().update_weather();
 }
@@ -280,11 +358,55 @@ void shutdown()
     }
 }
 
+int bubble_monster_count()
+{
+    if( !engine_booted || !g ) {
+        return 0;
+    }
+    int n = 0;
+    for( const monster &critter : g->all_monsters() ) {
+        static_cast<void>( critter );
+        ++n;
+    }
+    return n;
+}
+
+int bubble_npc_count()
+{
+    if( !engine_booted || !g ) {
+        return 0;
+    }
+    int n = 0;
+    for( const npc &guy : g->all_npcs() ) {
+        static_cast<void>( guy );
+        ++n;
+    }
+    return n;
+}
+
 namespace
 {
 // Path of the lock held by this process; empty when none is held.
 std::string held_lock_path;
+
+bool lock_world_impl( const std::string &user_dir, const std::string &world_name,
+                      bool create_folder, std::string &err );
 } // namespace
+
+bool lock_world( const std::string &user_dir, const std::string &world_name,
+                 bool create_folder, std::string &err )
+{
+    // dir_exist()/assure_dir_exist()/u8path() may throw filesystem_error.
+    try {
+        return lock_world_impl( user_dir, world_name, create_folder, err );
+    } catch( const std::exception &e ) {
+        err = std::string( "excepción al bloquear el mundo: " ) + e.what();
+        return false;
+    }
+}
+
+namespace
+{
 
 // Taken BEFORE boot(), so a second server never touches the world (debug log,
 // worldfactory::init(), make_new_world, start_fresh_state) and is refused in
@@ -294,8 +416,8 @@ std::string held_lock_path;
 // folder holding only server.lock as a world (no worldoptions.json or
 // master.gsav), so boot() still takes the "create" path. Exclusion comes from
 // the exclusive creation of server.lock, not from the mkdir.
-bool lock_world( const std::string &user_dir, const std::string &world_name,
-                 bool create_folder, std::string &err )
+bool lock_world_impl( const std::string &user_dir, const std::string &world_name,
+                      bool create_folder, std::string &err )
 {
     if( !held_lock_path.empty() ) {
         err = "este proceso ya tiene un mundo bloqueado (" + held_lock_path + ")";
@@ -339,6 +461,8 @@ bool lock_world( const std::string &user_dir, const std::string &world_name,
     held_lock_path = path;
     return true;
 }
+
+} // namespace
 
 void unlock_world()
 {
@@ -384,6 +508,12 @@ std::vector<std::string> list_worlds( const std::string &user_dir )
 
 namespace
 {
+
+std::string pos_str( const tripoint_abs_ms &p )
+{
+    return "(" + std::to_string( p.x() ) + "," + std::to_string( p.y() ) + "," +
+           std::to_string( p.z() ) + ")";
+}
 
 int selftest_fail( int step, const std::string &reason )
 {
@@ -451,6 +581,33 @@ int run_selftest_impl( const std::string &user_dir, const std::string &self_exe,
     // consistent (otherwise the next load finds the avatar outside the map).
     here.load( avatar_sub, false );
 
+    // Persistence marker, checked by the reload phase: a tile near the avatar
+    // gets a terrain it did not have and a zombie on top of it.
+    const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+    std::optional<tripoint_bub_ms> marker_tile;
+    for( const tripoint_bub_ms &p : closest_points_first( u_pos, 8 ) ) {
+        if( rl_dist( p, u_pos ) >= 3 && p.z() == u_pos.z() && good_start_tile( here, p ) ) {
+            marker_tile = p;
+            break;
+        }
+    }
+    if( !marker_tile ) {
+        return selftest_fail( 3, "no hay casilla libre cerca del avatar para el marcador" );
+    }
+    const ter_str_id marker_ter = here.ter( *marker_tile ) == ter_t_metal_floor.id() ?
+                                  ter_t_rock_floor : ter_t_metal_floor;
+    if( !here.ter_set( *marker_tile, marker_ter.id() ) ||
+        g->place_critter_at( mon_zombie, *marker_tile ) == nullptr ) {
+        return selftest_fail( 3, "no se pudo colocar el marcador de persistencia" );
+    }
+    const tripoint_abs_ms marker_abs = here.get_abs( *marker_tile );
+    const std::string marker_spec = std::to_string( marker_abs.x() ) + "," +
+                                    std::to_string( marker_abs.y() ) + "," +
+                                    std::to_string( marker_abs.z() ) + "," + marker_ter.str();
+    std::printf( "[selftest] persistence marker placed: mon_zombie + %s at %s\n",
+                 marker_ter.c_str(), pos_str( marker_abs ).c_str() );
+    std::fflush( stdout );
+
     // 4. The calendar advances.
     step = 4;
     const time_point before = calendar::turn;
@@ -480,7 +637,8 @@ int run_selftest_impl( const std::string &user_dir, const std::string &self_exe,
         return selftest_fail( 6, "falta la ruta del ejecutable para la fase de recarga" );
     }
     const std::string args = " --headless-selftest-phase2 --user-dir \"" + user_dir +
-                             "\" --expect-turn " + std::to_string( saved_turn );
+                             "\" --expect-turn " + std::to_string( saved_turn ) +
+                             " --expect-marker " + marker_spec;
 #if defined(_WIN32)
     // cmd.exe strips the outermost pair of quotes.
     const std::string cmd = "\"\"" + self_exe + "\"" + args + "\"";
@@ -499,9 +657,19 @@ int run_selftest_impl( const std::string &user_dir, const std::string &self_exe,
     return 0;
 }
 
-int run_phase2_impl( const std::string &user_dir, int expected_turn )
+int run_phase2_impl( const std::string &user_dir, int expected_turn,
+                     const std::string &marker_spec )
 {
     std::string err;
+    int mx = 0;
+    int my = 0;
+    int mz = 0;
+    char ter_buf[128] = {};
+    if( std::sscanf( marker_spec.c_str(), "%d,%d,%d,%127s", &mx, &my, &mz, ter_buf ) != 4 ) {
+        return reload_fail( "--expect-marker no válido: '" + marker_spec + "'" );
+    }
+    const tripoint_abs_ms marker_abs( mx, my, mz );
+    const ter_str_id marker_ter( ter_buf );
     const std::vector<std::string> worlds = list_worlds( user_dir );
     if( std::find( worlds.begin(), worlds.end(), "ServerSelfTest" ) == worlds.end() ) {
         return reload_fail( "list_worlds no encuentra ServerSelfTest (mundos: " +
@@ -526,6 +694,32 @@ int run_phase2_impl( const std::string &user_dir, int expected_turn )
         return reload_fail( "el avatar provisional está fuera del mapa cargado" );
     }
     std::printf( "[selftest] reload OK turn=%d avatar_in_map=yes\n", loaded_turn );
+    std::fflush( stdout );
+
+    // Persistence marker placed by phase 1: the terrain change (map/submap
+    // data) and the zombie (active monsters) must both survive the reload.
+    map &here = get_map();
+    if( !here.inbounds( marker_abs ) ) {
+        return reload_fail( "el marcador " + pos_str( marker_abs ) + " está fuera del mapa cargado" );
+    }
+    const tripoint_bub_ms marker_bub = here.get_bub( marker_abs );
+    const ter_id loaded_ter = here.ter( marker_bub );
+    if( !marker_ter.is_valid() || loaded_ter != marker_ter.id() ) {
+        return reload_fail( "el terreno del marcador en " + pos_str( marker_abs ) + " es '" +
+                            loaded_ter.id().str() + "', se esperaba '" + marker_ter.str() + "'" );
+    }
+    bool zombie_found = false;
+    for( const monster &critter : g->all_monsters() ) {
+        if( critter.pos_abs() == marker_abs && critter.type->id == mon_zombie ) {
+            zombie_found = true;
+            break;
+        }
+    }
+    if( !zombie_found ) {
+        return reload_fail( "no hay ningún mon_zombie en el marcador " + pos_str( marker_abs ) );
+    }
+    std::printf( "[selftest] reload OK persistence_marker=%s ter=%s monster=mon_zombie\n",
+                 pos_str( marker_abs ).c_str(), marker_ter.c_str() );
     std::fflush( stdout );
     shutdown();
     return 0;
@@ -562,12 +756,6 @@ int avatar_hp_deficit()
     return deficit;
 }
 
-std::string pos_str( const tripoint_abs_ms &p )
-{
-    return "(" + std::to_string( p.x() ) + "," + std::to_string( p.y() ) + "," +
-           std::to_string( p.z() ) + ")";
-}
-
 int run_world_selftest_impl( const std::string &user_dir, int &step )
 {
     std::string err;
@@ -577,7 +765,12 @@ int run_world_selftest_impl( const std::string &user_dir, int &step )
     if( !boot( "ServerWorldTest", user_dir, true, err ) ) {
         return world_fail( 1, err );
     }
-    std::printf( "[world-selftest] step 1/5 OK\n" );
+    // A new world spawns the bubble's own monsters (see start_fresh_state());
+    // remove them so this test controls the only monster near the avatar.
+    const int spawned_monsters = bubble_monster_count();
+    g->clear_zombies();
+    std::printf( "[world-selftest] step 1/5 OK spawned_monsters=%d (cleared for this test)\n",
+                 spawned_monsters );
     std::fflush( stdout );
 
     // 2. A zombie 8 tiles away from the placeholder avatar.
@@ -710,10 +903,11 @@ int run_selftest( const std::string &user_dir, const std::string &self_exe )
     }
 }
 
-int run_selftest_phase2( const std::string &user_dir, int expected_turn )
+int run_selftest_phase2( const std::string &user_dir, int expected_turn,
+                         const std::string &marker_spec )
 {
     try {
-        return run_phase2_impl( user_dir, expected_turn );
+        return run_phase2_impl( user_dir, expected_turn, marker_spec );
     } catch( const std::exception &e ) {
         return reload_fail( std::string( "excepción: " ) + e.what() );
     }

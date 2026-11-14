@@ -5,6 +5,9 @@
 #include "server_headless.h"
 #include "server_world_step.h"
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,15 +22,104 @@
 #include "platform_win.h"
 #endif
 
-// Set to 0 by the signal handler; the main loop checks it between steps.
-static volatile std::sig_atomic_t g_running = 1;
+// Why the server was asked to stop (logged by the main loop).
+enum stop_reason : int {
+    stop_none = 0,
+    stop_sigint,
+    stop_sigterm,
+    stop_sigbreak,
+    stop_sighup,
+    stop_console_close,
+    stop_logoff,
+    stop_system_shutdown,
+};
 
-// Async-signal-safe: only stores to a sig_atomic_t and re-arms the handler
+// Lock-free atomics are async-signal-safe (C++17), and also visible to the
+// Windows console-control thread.
+static std::atomic<int> g_running{ 1 };
+static std::atomic<int> g_stop_reason{ stop_none };
+// Set by finish() right before _Exit; the console handler waits for it.
+static std::atomic<int> g_exit_ready{ 0 };
+static_assert( std::atomic<int>::is_always_lock_free, "signal handlers need lock-free atomics" );
+
+static void request_stop( int reason ) {
+    int expected = stop_none;
+    g_stop_reason.compare_exchange_strong( expected, reason );
+    g_running.store( 0 );
+}
+
+// Async-signal-safe: only stores to lock-free atomics and re-arms the handler
 // (the Windows CRT resets it to SIG_DFL before calling it).
 static void handle_sigint( int sig ) {
-    g_running = 0;
+    int reason = stop_sigint;
+    if( sig == SIGTERM ) {
+        reason = stop_sigterm;
+    }
+#if defined(SIGBREAK)
+    if( sig == SIGBREAK ) {
+        reason = stop_sigbreak;
+    }
+#endif
+#if defined(SIGHUP)
+    if( sig == SIGHUP ) {
+        reason = stop_sighup;
+    }
+#endif
+    request_stop( reason );
     std::signal( sig, handle_sigint );
 }
+
+static const char *stop_reason_name( int reason ) {
+    switch( reason ) {
+        case stop_sigint:
+            return "SIGINT / Ctrl+C";
+        case stop_sigterm:
+            return "SIGTERM";
+        case stop_sigbreak:
+            return "Ctrl+Break";
+        case stop_sighup:
+            return "SIGHUP";
+        case stop_console_close:
+            return "console window closed";
+        case stop_logoff:
+            return "user logoff";
+        case stop_system_shutdown:
+            return "system shutdown";
+        default:
+            return "unknown";
+    }
+}
+
+#if defined(_WIN32)
+// Runs on a thread Windows creates for each console event. The CRT maps only
+// Ctrl+C / Ctrl+Break to signals; closing the console window, logging off and
+// shutting down would otherwise terminate the process without saving. For
+// those three, Windows kills the process as soon as this routine returns (or
+// after its own timeout, about 5 s), so it waits for finish() to save and
+// release the lock first.
+static BOOL WINAPI console_ctrl_handler( DWORD event ) {
+    switch( event ) {
+        case CTRL_C_EVENT:
+            request_stop( stop_sigint );
+            return TRUE;
+        case CTRL_BREAK_EVENT:
+            request_stop( stop_sigbreak );
+            return TRUE;
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT: {
+            request_stop( event == CTRL_CLOSE_EVENT ? stop_console_close :
+                          event == CTRL_LOGOFF_EVENT ? stop_logoff : stop_system_shutdown );
+            for( int waited_ms = 0; waited_ms < 5000 && g_exit_ready.load() == 0; waited_ms += 50 ) {
+                Sleep( 50 );
+            }
+            return TRUE;
+        }
+        default:
+            return FALSE;
+    }
+}
+#endif
 
 static void print_usage( const char *prog ) {
     printf( "Usage: %s --world NAME [--create-world] [--autosave-minutes N] [--port PORT]"
@@ -76,7 +168,14 @@ static void log_line( const std::string &line ) {
     log_line( "[server] exit code " + std::to_string( rc ) );
     std::fflush( stdout );
     std::fflush( stderr );
+    g_exit_ready.store( 1 );
     std::_Exit( rc );
+}
+
+// Logs why the server is stopping, once the main thread sees the request.
+static void log_stop_request() {
+    log_line( std::string( "[server] shutdown requested (" ) +
+              stop_reason_name( g_stop_reason.load() ) + ")" );
 }
 
 int main( int argc, char *argv[] ) {
@@ -91,6 +190,7 @@ int main( int argc, char *argv[] ) {
     bool selftest_phase2 = false;
     bool world_selftest = false;
     int expect_turn = 0;
+    std::string expect_marker;
 
     for( int i = 1; i < argc; ++i ) {
         if( std::strcmp( argv[i], "--port" ) == 0 && i + 1 < argc ) {
@@ -106,7 +206,20 @@ int main( int argc, char *argv[] ) {
         } else if( std::strcmp( argv[i], "--list-worlds" ) == 0 ) {
             list_worlds = true;
         } else if( std::strcmp( argv[i], "--autosave-minutes" ) == 0 && i + 1 < argc ) {
-            autosave_minutes = std::max( 0, std::atoi( argv[++i] ) );
+            // Whole number >= 0; 0 explicitly disables autosave. Anything else
+            // is an argument error (atoi used to turn "abc" into 0 = off).
+            const char *value = argv[++i];
+            char *end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol( value, &end, 10 );
+            if( end == value || *end != '\0' || errno == ERANGE || parsed < 0 ||
+                parsed > INT_MAX / 60 ) {
+                std::fprintf( stderr, "Invalid --autosave-minutes value: '%s' (expected a whole "
+                              "number of minutes >= 0; 0 = no autosave)\n\n", value );
+                print_usage( argv[0] );
+                return 2;
+            }
+            autosave_minutes = static_cast<int>( parsed );
         } else if( std::strcmp( argv[i], "--headless-selftest" ) == 0 ) {
             headless_selftest = true;
         } else if( std::strcmp( argv[i], "--headless-selftest-phase2" ) == 0 ) {
@@ -116,6 +229,9 @@ int main( int argc, char *argv[] ) {
             world_selftest = true;
         } else if( std::strcmp( argv[i], "--expect-turn" ) == 0 && i + 1 < argc ) {
             expect_turn = std::atoi( argv[++i] );
+        } else if( std::strcmp( argv[i], "--expect-marker" ) == 0 && i + 1 < argc ) {
+            // Internal (phase 2 of --headless-selftest): "x,y,z,terrain_id".
+            expect_marker = argv[++i];
         } else if( std::strcmp( argv[i], "--help" ) == 0 ||
                    std::strcmp( argv[i], "-h" ) == 0 ) {
             print_usage( argv[0] );
@@ -137,7 +253,7 @@ int main( int argc, char *argv[] ) {
     if( headless_selftest || selftest_phase2 || world_selftest ) {
         int rc = 0;
         if( selftest_phase2 ) {
-            rc = server_headless::run_selftest_phase2( user_dir, expect_turn );
+            rc = server_headless::run_selftest_phase2( user_dir, expect_turn, expect_marker );
         } else if( headless_selftest ) {
             rc = server_headless::run_selftest( user_dir, argv[0] );
         } else {
@@ -188,6 +304,15 @@ int main( int argc, char *argv[] ) {
     // Windows: Ctrl+Break (CTRL_BREAK_EVENT) also stops the server cleanly.
     std::signal( SIGBREAK, handle_sigint );
 #endif
+#if defined(SIGHUP)
+    // POSIX: closing the terminal / SSH session sends SIGHUP.
+    std::signal( SIGHUP, handle_sigint );
+#endif
+#if defined(_WIN32)
+    // Registered after signal(), so it runs before the CRT's own handler:
+    // it also covers closing the console window, logoff and shutdown.
+    SetConsoleCtrlHandler( console_ctrl_handler, TRUE );
+#endif
 
     log_line( "=== Cataclysm-DDA Co-op Server ===" );
     log_line( "Protocol version: " + std::to_string( NET_PROTOCOL_VERSION ) );
@@ -196,6 +321,7 @@ int main( int argc, char *argv[] ) {
     // failures return normally; nothing to save (the world may belong to
     // another running server) and no lock is held.
     std::string err;
+    // lock_world() never throws (filesystem errors come back through err).
     if( !server_headless::lock_world( user_dir, world_name, create_world, err ) ) {
         std::fprintf( stderr, "[server] %s\n", err.c_str() );
         std::fflush( stderr );
@@ -207,6 +333,14 @@ int main( int argc, char *argv[] ) {
     if( !server_headless::boot( world_name, user_dir, create_world, err ) ) {
         std::fprintf( stderr, "[server] boot failed: %s\n", err.c_str() );
         finish( 1, false, nullptr );
+    }
+    if( !g_running.load() ) {
+        // Stop requested while the engine was booting: do not save a world
+        // that was only just booted (a new one would be written half-made)
+        // and do not start the network.
+        log_stop_request();
+        log_line( "[server] stop requested during boot; exiting without saving" );
+        finish( 0, false, nullptr );
     }
 
     NetServer server;
@@ -248,13 +382,18 @@ int main( int argc, char *argv[] ) {
     clock.start( wall_clock::now() );
     wall_clock::time_point last_heartbeat = wall_clock::now();
     wall_clock::time_point last_autosave = last_heartbeat;
+    // Last successful save. Until the first one it is the moment the server
+    // became ready (a loaded world matches its save then; a NEW world has
+    // nothing on disk until the first autosave or the shutdown save).
+    wall_clock::time_point last_good_save = last_heartbeat;
     double window_step_ms_sum = 0.0;
     double window_step_ms_max = 0.0;
     int window_steps = 0;
     int consecutive_step_errors = 0;
     int rc = 0;
+    bool save_on_exit = true;
 
-    while( g_running ) {
+    while( g_running.load() ) {
         server.poll( 0 );
 
         wall_clock::time_point now = wall_clock::now();
@@ -283,9 +422,14 @@ int main( int argc, char *argv[] ) {
             } else {
                 log_line( "[server] step error: " + step_err );
                 if( ++consecutive_step_errors >= max_consecutive_step_errors ) {
+                    // Do NOT save: the engine state may be inconsistent, and
+                    // writing it over the last good save is worse than losing
+                    // at most one autosave interval.
                     log_line( "[server] " + std::to_string( consecutive_step_errors ) +
-                              " consecutive step errors; shutting down" );
+                              " consecutive step errors; shutting down WITHOUT saving "
+                              "(the last good save is kept)" );
                     rc = 1;
+                    save_on_exit = false;
                     break;
                 }
             }
@@ -294,11 +438,20 @@ int main( int argc, char *argv[] ) {
             if( autosave_minutes > 0 && now - last_autosave >= autosave_period ) {
                 last_autosave = now;
                 std::string save_err;
-                if( server_headless::save_world( save_err ) ) {
+                const wall_clock::time_point save_start = wall_clock::now();
+                const bool saved = server_headless::save_world( save_err );
+                const wall_clock::time_point save_end = wall_clock::now();
+                const long long save_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              save_end - save_start ).count();
+                if( saved ) {
+                    last_good_save = save_end;
                     log_line( "[server] autosave OK turn=" +
-                              std::to_string( to_turn<int>( calendar::turn ) ) );
+                              std::to_string( to_turn<int>( calendar::turn ) ) + " ms=" +
+                              std::to_string( save_ms ) );
                 } else {
-                    log_line( "[server] autosave failed: " + save_err );
+                    std::fprintf( stderr, "[server] autosave failed: %s (ms=%lld)\n",
+                                  save_err.c_str(), save_ms );
+                    std::fflush( stderr );
                 }
             }
         }
@@ -306,12 +459,17 @@ int main( int argc, char *argv[] ) {
         now = wall_clock::now();
         if( now - last_heartbeat >= heartbeat_period ) {
             last_heartbeat = now;
-            char line[160];
+            const long long save_age_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                             now - last_good_save ).count();
+            char line[256];
             std::snprintf( line, sizeof( line ),
-                           "[server] turn=%d clients=%d avg_step_ms=%.1f max_step_ms=%.1f",
+                           "[server] turn=%d clients=%d monsters=%d npcs=%d avg_step_ms=%.1f "
+                           "max_step_ms=%.1f last_save_age_s=%lld",
                            to_turn<int>( calendar::turn ), server.client_count(),
+                           server_headless::bubble_monster_count(),
+                           server_headless::bubble_npc_count(),
                            window_steps > 0 ? window_step_ms_sum / window_steps : 0.0,
-                           window_step_ms_max );
+                           window_step_ms_max, save_age_s );
             log_line( line );
             window_step_ms_sum = 0.0;
             window_step_ms_max = 0.0;
@@ -325,6 +483,9 @@ int main( int argc, char *argv[] ) {
         }
     }
 
+    if( !g_running.load() ) {
+        log_stop_request();
+    }
     log_line( "[server] shutting down..." );
-    finish( rc, true, &server );
+    finish( rc, save_on_exit, &server );
 }

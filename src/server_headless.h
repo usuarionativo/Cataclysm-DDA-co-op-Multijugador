@@ -16,8 +16,10 @@ namespace server_headless
 extern const char *const placeholder_avatar_name;
 
 // `user_dir` must end in '/'. On success the engine is ready with a
-// placeholder avatar on the map. On failure returns false and fills `err`;
-// never throws and never calls exit().
+// placeholder avatar on the map. A new world gets a random seed, the scenario
+// calendar, a normally generated overmap and a reality bubble centred on the
+// placeholder (near the closest city) with its static monsters spawned.
+// On failure returns false and fills `err`; never throws and never calls exit().
 bool boot( const std::string &world_name, const std::string &user_dir, bool create_if_missing,
            std::string &err );
 
@@ -26,6 +28,10 @@ bool save_world( std::string &err );
 
 // Releases the engine. Safe to call even if boot() was never called.
 void shutdown();
+
+// Monsters / NPCs currently tracked in the reality bubble (0 if not booted).
+int bubble_monster_count();
+int bubble_npc_count();
 
 // Names of the worlds found under `user_dir`, sorted. Before boot() it is a
 // plain directory scan of `<user_dir>save/` (no engine state is created, no
@@ -37,7 +43,8 @@ std::vector<std::string> list_worlds( const std::string &user_dir );
 // Single-server guard for a world: creates `<user_dir>save/<world_name>/server.lock`
 // with exclusive creation. Returns false and fills `err` if the lock already
 // exists (another server, or a stale lock left by an unclean exit) or cannot be
-// created. Call BEFORE boot(): it needs no engine state. If the world folder
+// created. Never throws (filesystem errors are reported through `err`).
+// Call BEFORE boot(): it needs no engine state. If the world folder
 // does not exist it fails without writing anything (err lists the available
 // worlds), unless `create_folder` is true, in which case the folder is created
 // and locked so that boot() can create the world inside it.
@@ -48,18 +55,23 @@ bool lock_world( const std::string &user_dir, const std::string &world_name, boo
 void unlock_world();
 
 // Runs the headless boot gate. Returns 0 on PASS, non-zero otherwise.
-// Phase 1 boots, generates, advances the calendar and saves; then it relaunches
-// `self_exe` with --headless-selftest-phase2 to reload the world in a fresh
-// process and verify that the saved state round-trips.
+// Phase 1 boots, generates, places a persistence marker (a terrain change and
+// a zombie on one tile near the avatar), advances the calendar and saves; then
+// it relaunches `self_exe` with --headless-selftest-phase2 to reload the world
+// in a fresh process and verify that the saved state round-trips.
 int run_selftest( const std::string &user_dir, const std::string &self_exe );
 
 // Phase 2 of the gate (run in a child process): reloads the world saved by
-// phase 1 and checks calendar::turn == expected_turn and that the placeholder
-// avatar is inside the loaded map.
-int run_selftest_phase2( const std::string &user_dir, int expected_turn );
+// phase 1 and checks calendar::turn == expected_turn, that the placeholder
+// avatar is inside the loaded map and that the marker described by
+// `marker_spec` ("x,y,z,terrain_id", absolute map-square coordinates) still has
+// that terrain and a mon_zombie on it.
+int run_selftest_phase2( const std::string &user_dir, int expected_turn,
+                         const std::string &marker_spec );
 
-// World-turn gate (--world-selftest): boots world "ServerWorldTest", places a
-// zombie near the placeholder avatar and runs server_world::step() 60 + 120
+// World-turn gate (--world-selftest): boots world "ServerWorldTest", removes
+// the monsters the new world spawned in the bubble, places a zombie near the
+// placeholder avatar and runs server_world::step() 60 + 120
 // times, checking the calendar delta, that the zombie moves on its own and that
 // step() keeps returning true with the zombie adjacent. Returns 0 on PASS.
 int run_world_selftest( const std::string &user_dir );
