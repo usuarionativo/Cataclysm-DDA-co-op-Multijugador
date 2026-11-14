@@ -7,7 +7,8 @@ AVISO IMPORTANTE — ALCANCE DE ESTE PASO
 ---------------------------------------
 ESTE PASO NO TIENE CUENTAS, NO TIENE PERSONAJES POR CLIENTE Y NO TIENE SEGURIDAD.
 - El servidor corre el motor real de Cataclysm sin interfaz, con un avatar
-  PROVISIONAL (invulnerable, solo sirve para que el motor simule el mundo).
+  PROVISIONAL (se cura en cada turno; solo sirve para que el motor simule el
+  mundo a su alrededor).
 - Los clientes siguen jugando su PROPIA simulación local; lo único que comparten
   es el relay de posiciones que ya existía (mensaje PLAYER_STATE).
 - Cualquiera que llegue al puerto puede conectarse. No hay contraseñas.
@@ -22,24 +23,35 @@ unos pasos, guardá y salí. Este paso no modificó el bucle de turnos del clien
 
 REQUISITOS
 ----------
-- Ubuntu (servidor): build compilado en /opt/Cataclysm-DDA-master/build-server/src/
+- Servidor (este paso): build/ejecución probados SOLO en Windows con MSYS2 UCRT64.
+  El ejecutable es build-client/src/cataclysm-server.exe y se compila con el motor
+  completo (el mismo árbol que el cliente), no con el antiguo build-server/src/
+  que solo tenía la red:
+      cmake --build build-client --target cataclysm cataclysm-server -j1
+  Necesita la carpeta data/ accesible desde el directorio de trabajo (ejecutar
+  desde la raíz del proyecto).
+- Linux/Ubuntu (servidor): NO VERIFICADO EN ESTE PASO (ver la sección del servidor).
 - Windows (cliente): build compilado en build-client/src/ dentro del proyecto
-- Ambas máquinas en la misma red LAN
-- Puerto 7777 UDP abierto en el firewall de Ubuntu (ya configurado con ufw)
+- Todas las máquinas en la misma red LAN
+- Puerto 7777 UDP abierto en el firewall de la máquina del servidor
 - Regla de firewall en Windows para cataclysm.exe (ver sección Windows)
 
 
 ================================================================================
-  SERVIDOR — UBUNTU
+  SERVIDOR — WINDOWS / MSYS2 (Linux: no verificado en este paso)
 ================================================================================
+
+Este paso solo se construyó y ejecutó en Windows con MSYS2 UCRT64. En Linux NO
+está verificado: el build necesita el motor completo y data/ accesible desde el
+directorio de trabajo, y game::setup() llama a refresh_display()/doupdate sin
+initscr en el build curses, algo que no se probó con ncurses en Linux. Los
+comandos de Linux de esta guía (ss, ip, rm) son orientativos.
 
 1. INICIAR EL SERVIDOR
 ----------------------
-Abrí una terminal en Ubuntu, parate en la RAÍZ del proyecto (donde está data/)
-y ejecutá:
+Abrí MSYS2 UCRT64, parate en la RAÍZ del proyecto (donde está data/) y ejecutá:
 
-    cd /opt/Cataclysm-DDA-master
-    ./build-server/src/cataclysm-server --world NOMBRE [--create-world] \
+    ./build-client/src/cataclysm-server.exe --world NOMBRE [--create-world] \
         [--user-dir DIR] [--autosave-minutes N] [--port P] [--players N]
 
 Parámetros:
@@ -49,15 +61,17 @@ Parámetros:
   --list-worlds         Imprime los mundos que hay en --user-dir y sale
   --user-dir DIR        Carpeta de usuario/guardado del motor
                         (default: ./server_user_dir/)
-  --autosave-minutes N  Minutos REALES entre autoguardados; 0 = desactivado
+  --autosave-minutes N  Minutos REALES entre autoguardados, número entero >= 0;
+                        0 explícito = sin autoguardado (solo se guarda al cerrar).
+                        Un valor no numérico o negativo se rechaza con código 2.
                         (default: 10)
   --port P              Puerto UDP donde escucha (default: 7777)
   --players N           Máximo de jugadores simultáneos (default: 8)
 
 Ejemplos:
-    ./build-server/src/cataclysm-server --world Coop --create-world --port 7777
-    ./build-server/src/cataclysm-server --world Coop
-    ./build-server/src/cataclysm-server --list-worlds
+    ./build-client/src/cataclysm-server.exe --world Coop --create-world --port 7777
+    ./build-client/src/cataclysm-server.exe --world Coop
+    ./build-client/src/cataclysm-server.exe --list-worlds
 
 IMPORTANTE:
 - El arranque del motor tarda unos 2 a 3,5 minutos antes de que aparezca la línea
@@ -73,31 +87,66 @@ Salida esperada:
     Protocol version: 1
     [server] world locked; booting engine, world 'Coop'...
     [server] Listening on port 7777  (max 8 players)
-    [server] world 'Coop' turn=0 autosave_minutes=10
+    [server] world 'Coop' turn=N autosave_minutes=10
     Server ready — press Ctrl+C to stop
+
+Un mundo NUEVO arranca como una partida nueva del juego normal, sin pantallas:
+semilla aleatoria, calendario del escenario genérico, mapa general generado con
+sus lugares especiales, y el avatar provisional en una casilla transitable cerca
+del centro de la ciudad más cercana (o del centro del primer mapa general si no
+hay ciudad), con los monstruos de la zona ya generados. Se comporta igual antes
+y después del primer reinicio.
 
 2. RELOJ REAL, LATIDOS Y AUTOGUARDADO
 -------------------------------------
 El mundo avanza a 1 TURNO POR SEGUNDO de reloj real, con o sin clientes
-conectados (con 0 clientes también: los monstruos y NPC siguen simulándose).
+conectados. Con 0 clientes también, pero OJO con el alcance: los monstruos y NPC
+solo se simulan de verdad (se mueven, atacan, actúan turno a turno) dentro de la
+"burbuja de realidad" que el motor carga alrededor del avatar provisional. Fuera
+de ella los grupos de monstruos solo se mueven de forma abstracta en el mapa
+general (hordas), como en el juego normal cuando el jugador está lejos.
 Si un turno tarda más de un segundo, el servidor NO acumula turnos atrasados.
 
-Cada 10 segundos imprime un latido:
-    [server] turn=N clients=K avg_step_ms=X max_step_ms=Y
-  turn          turno actual del mundo
-  clients       clientes conectados
-  avg_step_ms   tiempo medio de simular un turno en esa ventana de 10 s
-  max_step_ms   tiempo del turno más lento en esa ventana
-Valores sanos: max_step_ms por debajo de 1000 y avg_step_ms por debajo de 200
-(en la prueba de 11 minutos con 0 clientes dio avg 0,7 a 1,6 ms y max hasta 7,0 ms).
+Limitaciones conocidas de este paso:
+- UNA sola burbuja simulada por proceso (la del avatar provisional). Los
+  clientes conectados no generan burbujas propias en el servidor todavía.
+- Los mundos de este paso son DESECHABLES: los pasos siguientes (cuentas,
+  personajes por cliente) pueden cambiar el formato y no se garantiza migrarlos.
 
-Cada N minutos reales (default 10) guarda el mundo y escribe:
-    [server] autosave OK turn=600
+Cada 10 segundos imprime un latido:
+    [server] turn=N clients=K monsters=M npcs=P avg_step_ms=X max_step_ms=Y last_save_age_s=S
+  turn             turno actual del mundo
+  clients          clientes conectados
+  monsters         monstruos dentro de la burbuja de realidad cargada
+  npcs             NPC dentro de la burbuja de realidad cargada
+  avg_step_ms      tiempo medio de simular un turno en esa ventana de 10 s
+  max_step_ms      tiempo del turno más lento en esa ventana
+  last_save_age_s  segundos desde el último guardado CORRECTO. Hasta el primer
+                   guardado cuenta desde que el servidor quedó listo (un mundo
+                   NUEVO no está en disco hasta el primer autoguardado o el cierre).
+Referencia de carga: max_step_ms por debajo de 1000 y avg_step_ms por debajo de
+200. Las cifras medidas proceden de una línea base con 0 CLIENTES (ver abajo);
+con jugadores reales y más monstruos activos la carga será distinta.
+Línea base medida (Windows, 0 clientes, mundo nuevo reiniciado una vez, 5,5 min,
+38 latidos): monsters=38 npcs=0, avg_step_ms entre 3,1 y 7,3 (10,9 en la primera
+ventana tras arrancar), max_step_ms hasta 18,6 (40,1 en la primera ventana),
+autoguardado de 719 a 827 ms. La carga depende mucho de dónde cae el avatar: en
+otra prueba no limpia (otra semilla, más de 300 monstruos en la burbuja) el
+promedio subió a 39-97 ms por turno y el máximo a 210 ms.
+
+Cada N minutos reales (default 10) guarda el mundo y escribe cuánto tardó:
+    [server] autosave OK turn=N ms=M
+Si el autoguardado falla, lo escribe en la salida de errores (stderr):
+    [server] autosave failed: <motivo> (ms=M)
+y el servidor sigue corriendo; last_save_age_s seguirá creciendo hasta que un
+guardado salga bien. Vigilalo: si crece por encima del intervalo de autoguardado,
+algo va mal con el disco o la carpeta de guardado.
 
 3. DETENER EL SERVIDOR
 -----------------------
-    Ctrl+C
+    Ctrl+C   (o Ctrl+Break, o kill -INT / kill -TERM al proceso)
 Guarda el mundo y sale limpiamente:
+    [server] shutdown requested (SIGINT / Ctrl+C)
     [server] shutting down...
     [server] saving world...
     [server] world saved
@@ -105,11 +154,34 @@ Guarda el mundo y sale limpiamente:
     [server] exit code 0
 Al volver a arrancar con el mismo --world, el mundo continúa desde el turno guardado.
 
+Cerrar la ventana de la consola, cerrar sesión o apagar Windows también pide un
+cierre limpio (motivo "console window closed", "user logoff" o "system
+shutdown"), pero Windows solo concede unos 5 segundos antes de matar el proceso:
+si el guardado tarda más, se pierde lo que no se guardó y puede quedar el
+server.lock. Lo seguro es Ctrl+C y esperar a "exit code 0". En Linux, cerrar la
+terminal o la sesión SSH (SIGHUP) también guarda y sale limpiamente (no
+verificado en este paso).
+
+Si se pide el cierre MIENTRAS el motor arranca (antes de "Server ready"), el
+servidor termina el arranque, NO guarda nada, no abre la red y sale con código 0:
+    [server] shutdown requested (SIGINT / Ctrl+C)
+    [server] stop requested during boot; exiting without saving
+(Con --create-world la carpeta del mundo queda creada pero sin partida guardada;
+el próximo arranque lo inicia como mundo nuevo.)
+
+Si el motor falla 5 turnos SEGUIDOS (excepciones), el servidor sale con código 1
+SIN guardar, para no escribir un estado posiblemente roto encima del último
+guardado bueno (se pierde como mucho un intervalo de autoguardado):
+    [server] 5 consecutive step errors; shutting down WITHOUT saving (the last good save is kept)
+
 Códigos de salida:
-  0  salida normal (Ctrl+C) o --list-worlds
-  1  error: mundo en uso, mundo inexistente o de un solo jugador, nombre no
-     válido, fallo de arranque del motor, puerto ocupado, errores de turno repetidos
-  2  argumentos incorrectos
+  0  cierre normal (Ctrl+C, kill -INT/-TERM, cierre de ventana), --help,
+     --list-worlds, cierre pedido durante el arranque, o fin de partida del motor
+  1  error: mundo en uso (server.lock), mundo inexistente o de un solo jugador,
+     nombre no válido, fallo de arranque del motor, falta data/, puerto ocupado,
+     fallo del guardado al cerrar, o 5 errores de turno seguidos
+  2  argumentos incorrectos (opción desconocida o sin valor, --autosave-minutes
+     no válido) o falta --world
 
 4. server.lock (BLOQUEO DEL MUNDO)
 ----------------------------------
@@ -117,32 +189,41 @@ Mientras el servidor corre, crea el archivo
     <user-dir>/save/NOMBRE/server.lock
 para que NO haya dos servidores sobre el mismo mundo (el segundo se niega en
 milisegundos con "el mundo ya está en uso por otro servidor"). Se borra solo al
-salir limpiamente (Ctrl+C).
-Si el servidor se cae o se mata de golpe (kill -9, corte de luz), el archivo
-queda y el siguiente arranque se negará. Si estás SEGURO de que no hay otro
-servidor corriendo, borrá el archivo A MANO:
+salir limpiamente (Ctrl+C, o cierre de ventana si el guardado entra en los ~5 s).
+Si el servidor se cae o se mata de golpe (kill -9, taskkill /F, crash, corte de
+luz, ventana cerrada durante el arranque), el archivo queda HUÉRFANO y el
+siguiente arranque se negará. No se borra solo: si estás SEGURO de que no hay
+otro servidor corriendo, borrá el archivo A MANO:
     rm server_user_dir/save/NOMBRE/server.lock
 
 5. CUANDO CONECTA UN CLIENTE
 -----------------------------
 El servidor mostrará automáticamente:
+    [server] Client 0 connected from 192.168.0.X
     [event] New player slot 0 from 192.168.0.X  (total: waiting for handshake)
+    [server] Client 0 authenticated as 'TuNombre'
 y al irse:
+    [server] Client 0 disconnected
     [event] Player 0 left the game
 El relay de posiciones entre jugadores (cada ~10 turnos) es silencioso.
 
 6. VERIFICAR QUE ESTÁ ESCUCHANDO
 ----------------------------------
+Windows (cmd o MSYS2):
+    netstat -ano -p UDP | findstr 7777
+Linux (no verificado en este paso):
     ss -ulnp | grep 7777
 
-Debe mostrar algo como:
-    UNCONN 0  0  0.0.0.0:7777  0.0.0.0:*  users:(("cataclysm-serve",pid=XXXXX,fd=3))
+Debe mostrar una línea con 0.0.0.0:7777.
 
-7. OBTENER LA IP DE UBUNTU (para dar a los clientes)
------------------------------------------------------
+7. OBTENER LA IP DEL SERVIDOR (para dar a los clientes)
+--------------------------------------------------------
+Windows:
+    ipconfig            (línea "Dirección IPv4" / "IPv4 Address")
+Linux:
     ip addr show | grep "inet " | grep -v 127
 
-Ejemplo de salida: inet 192.168.0.185/24 — la IP es 192.168.0.185
+Ejemplo: 192.168.0.185
 
 
 ================================================================================
@@ -166,7 +247,7 @@ Abrí MSYS2 UCRT64 y ejecutá:
     ./build-client/src/cataclysm.exe --connect 192.168.0.185:7777 --name TuNombre
 
 Reemplazá:
-  192.168.0.185  →  IP del servidor Ubuntu (obtenida con el comando del paso 5 arriba)
+  192.168.0.185  →  IP de la máquina del servidor (ver paso 7 de la sección del servidor)
   TuNombre       →  El nombre con el que aparecerás para los otros jugadores
 
 Parámetros:
@@ -186,8 +267,10 @@ Al tomar la primera acción verás en MSYS2:
     [client] Authenticated — player_id=0
     [coop] Connected to server — player_id=0
 
-Y en Ubuntu verás:
-    [event] New player slot 0 from 192.168.0.X
+Y en la consola del servidor verás:
+    [server] Client 0 connected from 192.168.0.X
+    [event] New player slot 0 from 192.168.0.X  (total: waiting for handshake)
+    [server] Client 0 authenticated as 'TuNombre'
 
 3. VER A OTROS JUGADORES
 --------------------------
@@ -205,7 +288,7 @@ Al iniciar, MSYS2 puede mostrar este mensaje — ignorarlo:
   FLUJO COMPLETO DE SESIÓN CO-OP
 ================================================================================
 
-1. Ubuntu: iniciar cataclysm-server --world Coop --create-world --port 7777
+1. Máquina del servidor: iniciar cataclysm-server --world Coop --create-world --port 7777
    (esperar la línea "Server ready", unos 2 a 3,5 minutos)
 2. Windows Jugador 1: iniciar cataclysm.exe --connect 192.168.0.185:7777 --name Pepe
 3. Windows Jugador 2: iniciar cataclysm.exe --connect 192.168.0.185:7777 --name Juan
@@ -213,7 +296,7 @@ Al iniciar, MSYS2 puede mostrar este mensaje — ignorarlo:
 4. Al tomar la primera acción en el mapa → conexión automática al servidor
 5. Los jugadores aparecen como @ cyan en el mapa de los demás
 6. Para terminar: salir del juego normalmente → el cliente se desconecta solo
-7. Para bajar el servidor: Ctrl+C en Ubuntu
+7. Para bajar el servidor: Ctrl+C en su consola y esperar "exit code 0"
 
 
 ================================================================================
@@ -221,7 +304,7 @@ Al iniciar, MSYS2 puede mostrar este mensaje — ignorarlo:
 ================================================================================
 
 PROBLEMA: "Connection timed out"
-  → Verificar que el servidor esté corriendo (ss -ulnp | grep 7777 en Ubuntu)
+  → Verificar que el servidor esté corriendo (ver paso 6 de la sección del servidor)
   → Verificar que la regla de firewall de Windows esté aplicada
   → Verificar que la IP del servidor sea correcta
   → Probar ping 192.168.0.185 desde Windows (debe responder)
