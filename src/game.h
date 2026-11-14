@@ -166,6 +166,7 @@ namespace turn_handler
 {
 bool cleanup_at_end();
 } // namespace turn_handler
+namespace server_world { bool step(); } // dedicated co-op server (src/server_world_step.h)
 
 // There is only one game instance, so losing a few bytes of memory
 // due to padding is not much of a concern.
@@ -192,6 +193,7 @@ class game
         friend timed_event_manager &get_timed_events();
         friend memorial_logger &get_memorial();
         friend bool do_turn();
+        friend bool server_world::step();
         friend bool turn_handler::cleanup_at_end();
         friend global_variables &get_globals();
     public:

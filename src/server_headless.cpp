@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,16 +25,20 @@
 #include "map_scale_constants.h"
 #include "mapbuffer.h"
 #include "mapdata.h"
+#include "monster.h"
 #include "options.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
 #include "path_info.h"
 #include "point.h"
+#include "server_world_step.h"
 #include "type_id.h"
 #include "weather.h"
 #include "worldfactory.h"
 
 static const mod_id MOD_INFORMATION_dda( "dda" );
+
+static const mtype_id mon_zombie( "mon_zombie" );
 
 namespace server_headless
 {
@@ -446,7 +451,174 @@ int run_phase2_impl( const std::string &user_dir, int expected_turn )
     return 0;
 }
 
+int world_fail( int step, const std::string &reason )
+{
+    std::printf( "[world-selftest] FAIL step %d: %s\n", step, reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+// The monster at address `p` if it is still tracked by the game (alive and in
+// the reality bubble), nullptr otherwise. Never dereferences `p` itself.
+monster *find_tracked_monster( const monster *p )
+{
+    for( monster &critter : g->all_monsters() ) {
+        if( &critter == p ) {
+            return &critter;
+        }
+    }
+    return nullptr;
+}
+
+// HP the avatar is missing, summed over all body parts.
+int avatar_hp_deficit()
+{
+    const avatar &u = get_avatar();
+    int deficit = 0;
+    for( const bodypart_id &bp : u.get_all_body_parts() ) {
+        deficit += u.get_part_hp_max( bp ) - u.get_part_hp_cur( bp );
+    }
+    return deficit;
+}
+
+std::string pos_str( const tripoint_abs_ms &p )
+{
+    return "(" + std::to_string( p.x() ) + "," + std::to_string( p.y() ) + "," +
+           std::to_string( p.z() ) + ")";
+}
+
+int run_world_selftest_impl( const std::string &user_dir, int &step )
+{
+    std::string err;
+
+    // 1. Boot.
+    step = 1;
+    if( !boot( "ServerWorldTest", user_dir, true, err ) ) {
+        return world_fail( 1, err );
+    }
+    std::printf( "[world-selftest] step 1/5 OK\n" );
+    std::fflush( stdout );
+
+    // 2. A zombie 8 tiles away from the placeholder avatar.
+    step = 2;
+    map &here = get_map();
+    const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+    monster *zombie = nullptr;
+    for( const point_rel_ms &offset : {
+             point_rel_ms( 8, 0 ), point_rel_ms( 0, 8 ), point_rel_ms( 8, 8 ), point_rel_ms( -8, 0 ),
+             point_rel_ms( 0, -8 ), point_rel_ms( -8, -8 ), point_rel_ms( 8, -8 ), point_rel_ms( -8, 8 )
+         } ) {
+        const tripoint_bub_ms candidate = u_pos + offset;
+        if( !here.inbounds( candidate ) ) {
+            continue;
+        }
+        zombie = g->place_critter_at( mon_zombie, candidate );
+        if( zombie != nullptr ) {
+            break;
+        }
+    }
+    if( zombie == nullptr ) {
+        return world_fail( 2, "no se pudo colocar mon_zombie a 8 tiles del avatar" );
+    }
+    const tripoint_abs_ms zombie_start = zombie->pos_abs();
+    std::printf( "[world-selftest] step 2/5 OK zombie_at=%s avatar_at=%s distance=%d\n",
+                 pos_str( zombie_start ).c_str(), pos_str( get_avatar().pos_abs() ).c_str(),
+                 rl_dist( zombie_start, get_avatar().pos_abs() ) );
+    std::fflush( stdout );
+
+    // 3. 60 world turns, nobody acting.
+    step = 3;
+    const time_point turn_before = calendar::turn;
+    for( int i = 1; i <= 60; ++i ) {
+        if( !server_world::step() ) {
+            return world_fail( 3, "step() devolvió false en el paso " + std::to_string( i ) );
+        }
+    }
+    const int turn_delta = to_turns<int>( calendar::turn - turn_before );
+    if( turn_delta != 60 ) {
+        return world_fail( 3, "el calendario avanzó " + std::to_string( turn_delta ) +
+                           " turnos, se esperaban 60" );
+    }
+    std::printf( "[world-selftest] step 3/5 OK turn_delta=%d\n", turn_delta );
+    std::fflush( stdout );
+
+    // 4. The zombie moved on its own.
+    step = 4;
+    zombie = find_tracked_monster( zombie );
+    if( zombie == nullptr ) {
+        return world_fail( 4, "el zombi ya no está en el mapa" );
+    }
+    const tripoint_abs_ms zombie_after = zombie->pos_abs();
+    if( zombie_after == zombie_start ) {
+        return world_fail( 4, "el zombi no se movió de " + pos_str( zombie_start ) );
+    }
+    std::printf( "[world-selftest] step 4/5 OK zombie %s -> %s distance_to_avatar=%d\n",
+                 pos_str( zombie_start ).c_str(), pos_str( zombie_after ).c_str(),
+                 rl_dist( zombie_after, get_avatar().pos_abs() ) );
+    std::fflush( stdout );
+
+    // 5. 120 more turns with the zombie adjacent to the avatar: the process
+    // stays alive and step() keeps returning true. step() itself keeps the
+    // placeholder avatar alive (temporary, see server_world_step.cpp).
+    step = 5;
+    int hurt_turns = 0;
+    int moved_back = 0;
+    for( int i = 1; i <= 120; ++i ) {
+        // Before every step the zombie must be adjacent to the avatar; put it
+        // back next to it if it wandered off.
+        zombie = find_tracked_monster( zombie );
+        if( zombie == nullptr ) {
+            return world_fail( 5, "el zombi desapareció antes del paso " + std::to_string( i ) );
+        }
+        const tripoint_bub_ms avatar_pos = get_avatar().pos_bub();
+        if( rl_dist( zombie->pos_bub(), avatar_pos ) != 1 ) {
+            bool placed = false;
+            for( const tripoint_bub_ms &dest : here.points_in_radius( avatar_pos, 1 ) ) {
+                if( dest != avatar_pos && here.inbounds( dest ) && zombie->can_move_to( dest ) &&
+                    g->is_empty( dest ) ) {
+                    zombie->setpos( here, dest );
+                    placed = true;
+                    break;
+                }
+            }
+            if( !placed ) {
+                return world_fail( 5, "no hay casilla libre adyacente al avatar para el zombi" );
+            }
+            ++moved_back;
+        }
+        if( !server_world::step() ) {
+            return world_fail( 5, "step() devolvió false en el paso " + std::to_string( i ) +
+                               " con el zombi adyacente" );
+        }
+        // step() heals the placeholder at its start, so any HP missing now
+        // was lost during this turn.
+        if( avatar_hp_deficit() > 0 ) {
+            ++hurt_turns;
+        }
+    }
+    std::printf( "[world-selftest] step 5/5 OK steps=120 zombie_moved_back_adjacent=%d "
+                 "avatar_hurt_turns=%d turn=%d\n", moved_back, hurt_turns,
+                 to_turn<int>( calendar::turn ) );
+    std::fflush( stdout );
+
+    shutdown();
+    std::printf( "RESULT: PASS\n" );
+    std::fflush( stdout );
+    return 0;
+}
+
 } // namespace
+
+int run_world_selftest( const std::string &user_dir )
+{
+    int step = 0;
+    try {
+        return run_world_selftest_impl( user_dir, step );
+    } catch( const std::exception &e ) {
+        return world_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
 
 int run_selftest( const std::string &user_dir, const std::string &self_exe )
 {

@@ -16,12 +16,13 @@ static void handle_sigint( int ) {
 }
 
 static void print_usage( const char *prog ) {
-    printf( "Usage: %s [--port PORT] [--players MAX] [--user-dir DIR] [--headless-selftest]\n",
-            prog );
+    printf( "Usage: %s [--port PORT] [--players MAX] [--user-dir DIR] [--headless-selftest]"
+            " [--world-selftest]\n", prog );
     printf( "  --port              UDP port to listen on   (default: %u)\n", NET_DEFAULT_PORT );
     printf( "  --players           Max simultaneous players (default: %d)\n", NET_MAX_CLIENTS );
     printf( "  --user-dir          Engine user/save directory (default: ./server_user_dir/)\n" );
     printf( "  --headless-selftest Boot the engine headless, run the gate checks and exit\n" );
+    printf( "  --world-selftest    Boot headless, run 180 world turns (zombie test) and exit\n" );
     printf( "\nExample:\n  %s --port 7777 --players 4\n", prog );
 }
 
@@ -31,6 +32,7 @@ int main( int argc, char *argv[] ) {
     std::string user_dir = "./server_user_dir/";
     bool headless_selftest = false;
     bool selftest_phase2 = false;
+    bool world_selftest = false;
     int expect_turn = 0;
 
     for( int i = 1; i < argc; ++i ) {
@@ -45,6 +47,8 @@ int main( int argc, char *argv[] ) {
         } else if( std::strcmp( argv[i], "--headless-selftest-phase2" ) == 0 ) {
             // Internal: launched by --headless-selftest itself.
             selftest_phase2 = true;
+        } else if( std::strcmp( argv[i], "--world-selftest" ) == 0 ) {
+            world_selftest = true;
         } else if( std::strcmp( argv[i], "--expect-turn" ) == 0 && i + 1 < argc ) {
             expect_turn = std::atoi( argv[++i] );
         } else if( std::strcmp( argv[i], "--help" ) == 0 ||
@@ -61,10 +65,15 @@ int main( int argc, char *argv[] ) {
         user_dir += '/';
     }
 
-    if( headless_selftest || selftest_phase2 ) {
-        const int rc = selftest_phase2
-                       ? server_headless::run_selftest_phase2( user_dir, expect_turn )
-                       : server_headless::run_selftest( user_dir, argv[0] );
+    if( headless_selftest || selftest_phase2 || world_selftest ) {
+        int rc = 0;
+        if( selftest_phase2 ) {
+            rc = server_headless::run_selftest_phase2( user_dir, expect_turn );
+        } else if( headless_selftest ) {
+            rc = server_headless::run_selftest( user_dir, argv[0] );
+        } else {
+            rc = server_headless::run_world_selftest( user_dir );
+        }
         // The selftest already shut the engine down. Skip static
         // destructors: after a full data load the engine's static teardown
         // segfaults on this platform (see task-1 report).

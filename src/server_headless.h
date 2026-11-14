@@ -44,6 +44,12 @@ int run_selftest( const std::string &user_dir, const std::string &self_exe );
 // avatar is inside the loaded map.
 int run_selftest_phase2( const std::string &user_dir, int expected_turn );
 
+// World-turn gate (--world-selftest): boots world "ServerWorldTest", places a
+// zombie near the placeholder avatar and runs server_world::step() 60 + 120
+// times, checking the calendar delta, that the zombie moves on its own and that
+// step() keeps returning true with the zombie adjacent. Returns 0 on PASS.
+int run_world_selftest( const std::string &user_dir );
+
 } // namespace server_headless
 
 #endif // CATA_SRC_SERVER_HEADLESS_H
