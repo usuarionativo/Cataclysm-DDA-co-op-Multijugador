@@ -5,6 +5,10 @@
 #include <string>
 #include <vector>
 
+#include "coords_fwd.h"
+
+class map;
+
 // Boots the full CDDA engine without any window or terminal UI, for the
 // dedicated co-op server. Relies on the engine's existing `test_mode` guard
 // and follows the init sequence of tests/test_main.cpp.
@@ -75,6 +79,27 @@ int run_selftest_phase2( const std::string &user_dir, int expected_turn,
 // times, checking the calendar delta, that the zombie moves on its own and that
 // step() keeps returning true with the zombie adjacent. Returns 0 on PASS.
 int run_world_selftest( const std::string &user_dir );
+
+// Multi-zone gate (--zones-selftest): boots world "ZonesSelfTest", registers
+// the anchor game as zone 0 and checks that a second game instance (zone B)
+// can be created far away without losing the active world, that zone_scope
+// swaps `g` and restores it (also on exceptions), and that destroying and
+// recreating zone B returns its creatures exactly once. `self_exe` is for the
+// child-process reload phase (added by Task 4 of the delivery-1 plan).
+// Returns 0 on PASS.
+int run_zones_selftest( const std::string &user_dir, const std::string &self_exe );
+
+// Building blocks of the new-world bootstrap, shared with server_zone.
+// Need a booted engine; they use the current `g`.
+namespace internal
+{
+// Whether an avatar may stand on `p` when a world/zone starts: in bounds,
+// passable, not deep water and free of creatures.
+bool good_start_tile( map &here, const tripoint_bub_ms &p );
+// Passable free tile closest to the middle of the central submap of the
+// reality bubble (where game::update_map() keeps the avatar).
+tripoint_bub_ms pick_start_tile( map &here );
+} // namespace internal
 
 } // namespace server_headless
 

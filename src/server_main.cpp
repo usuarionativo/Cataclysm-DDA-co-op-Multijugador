@@ -125,7 +125,7 @@ static void print_usage( const char *prog ) {
     printf( "Usage: %s --world NAME [--create-world] [--autosave-minutes N] [--port PORT]"
             " [--players MAX] [--user-dir DIR]\n"
             "       %s --list-worlds [--user-dir DIR]\n"
-            "       %s --headless-selftest | --world-selftest [--user-dir DIR]\n",
+            "       %s --headless-selftest | --world-selftest | --zones-selftest [--user-dir DIR]\n",
             prog, prog, prog );
     printf( "  --world             World to run (required unless --list-worlds)\n" );
     printf( "  --create-world      Create the world if it does not exist\n" );
@@ -136,6 +136,7 @@ static void print_usage( const char *prog ) {
     printf( "  --user-dir          Engine user/save directory (default: ./server_user_dir/)\n" );
     printf( "  --headless-selftest Boot the engine headless, run the gate checks and exit\n" );
     printf( "  --world-selftest    Boot headless, run 180 world turns (zombie test) and exit\n" );
+    printf( "  --zones-selftest    Boot headless, run the multi-zone gate checks and exit\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -189,6 +190,7 @@ int main( int argc, char *argv[] ) {
     bool headless_selftest = false;
     bool selftest_phase2 = false;
     bool world_selftest = false;
+    bool zones_selftest = false;
     int expect_turn = 0;
     std::string expect_marker;
 
@@ -227,6 +229,8 @@ int main( int argc, char *argv[] ) {
             selftest_phase2 = true;
         } else if( std::strcmp( argv[i], "--world-selftest" ) == 0 ) {
             world_selftest = true;
+        } else if( std::strcmp( argv[i], "--zones-selftest" ) == 0 ) {
+            zones_selftest = true;
         } else if( std::strcmp( argv[i], "--expect-turn" ) == 0 && i + 1 < argc ) {
             expect_turn = std::atoi( argv[++i] );
         } else if( std::strcmp( argv[i], "--expect-marker" ) == 0 && i + 1 < argc ) {
@@ -250,12 +254,14 @@ int main( int argc, char *argv[] ) {
         user_dir += '/';
     }
 
-    if( headless_selftest || selftest_phase2 || world_selftest ) {
+    if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest ) {
         int rc = 0;
         if( selftest_phase2 ) {
             rc = server_headless::run_selftest_phase2( user_dir, expect_turn, expect_marker );
         } else if( headless_selftest ) {
             rc = server_headless::run_selftest( user_dir, argv[0] );
+        } else if( zones_selftest ) {
+            rc = server_headless::run_zones_selftest( user_dir, argv[0] );
         } else {
             rc = server_headless::run_world_selftest( user_dir );
         }

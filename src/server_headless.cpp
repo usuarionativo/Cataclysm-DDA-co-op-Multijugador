@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "point.h"
 #include "rng.h"
 #include "server_world_step.h"
+#include "server_zone.h"
 #include "type_id.h"
 #include "weather.h"
 #include "worldfactory.h"
@@ -128,6 +130,12 @@ std::vector<std::string> foreign_saves( const WORLD &world )
     return ret;
 }
 
+} // namespace
+
+// Shared with server_zone (declared in server_headless.h); unchanged from Step 1.
+namespace internal
+{
+
 // Whether the placeholder avatar may stand on `p` when a new world starts.
 bool good_start_tile( map &here, const tripoint_bub_ms &p )
 {
@@ -162,6 +170,14 @@ tripoint_bub_ms pick_start_tile( map &here )
     }
     return middle;
 }
+
+} // namespace internal
+
+namespace
+{
+
+using internal::good_start_tile;
+using internal::pick_start_tile;
 
 // Fresh engine state on a NEW world. Follows game::start_game() for the parts
 // that do not need a scenario start location or UI: random world seed,
@@ -344,6 +360,9 @@ bool save_world( std::string &err )
 void shutdown()
 {
     engine_booted = false;
+    // Extra zones go first (without saving), while MAPBUFFER and
+    // overmap_buffer still exist; this also puts the anchor back into `g`.
+    server_zone::release_all();
     if( g ) {
         // Same teardown as turn_handler::cleanup_at_end(): release submaps and
         // overmaps while the game still exists, not during static destruction.
@@ -881,7 +900,197 @@ int run_world_selftest_impl( const std::string &user_dir, int &step )
     return 0;
 }
 
+int zones_fail( int step, const std::string &reason )
+{
+    std::printf( "[zones-selftest] FAIL step %d: %s\n", step, reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+std::string sub_str( const tripoint_abs_sm &p )
+{
+    return "(" + std::to_string( p.x() ) + "," + std::to_string( p.y() ) + "," +
+           std::to_string( p.z() ) + ")";
+}
+
+int run_zones_selftest_impl( const std::string &user_dir, const std::string &self_exe,
+                             int &step )
+{
+    // The child-process reload phase is added by Task 4 of the delivery-1 plan.
+    static_cast<void>( self_exe );
+    std::string err;
+
+    // 1. Boot + the anchor game registered as zone 0.
+    step = 1;
+    if( !boot( "ZonesSelfTest", user_dir, true, err ) ) {
+        return zones_fail( 1, err );
+    }
+    if( !server_zone::init( err ) ) {
+        return zones_fail( 1, "server_zone::init: " + err );
+    }
+    if( server_zone::count() != 1 ) {
+        return zones_fail( 1, "count() = " + std::to_string( server_zone::count() ) +
+                           " tras init, se esperaba 1" );
+    }
+    std::printf( "[zones-selftest] step 1/4 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
+                 pos_str( get_avatar().pos_abs() ).c_str(), sub_str( get_map().get_abs_sub() ).c_str() );
+    std::fflush( stdout );
+
+    // 2. Create zone B far from the anchor; `g` and the active world survive
+    // (Review Focus 1: game::game() replaces the global world_generator).
+    step = 2;
+    game *const g0 = g.get();
+    avatar *const u0 = &get_avatar();
+    worldfactory *const wg = world_generator.get();
+    WORLD *const aw = world_generator->active_world;
+    const tripoint_abs_sm sub0 = get_map().get_abs_sub();
+    const tripoint_abs_ms zone_b_pos = u0->pos_abs() + tripoint_rel_ms( 480, 0, 0 );
+    const server_zone::zone_id zb = server_zone::create( "zoneB", zone_b_pos, err );
+    if( zb < 0 ) {
+        return zones_fail( 2, "create( zoneB ) falló: " + err );
+    }
+    if( server_zone::count() != 2 ) {
+        return zones_fail( 2, "count() = " + std::to_string( server_zone::count() ) +
+                           " tras create, se esperaba 2" );
+    }
+    if( g.get() != g0 ) {
+        return zones_fail( 2, "create() dejó g apuntando a otra instancia" );
+    }
+    if( !world_generator || aw == nullptr || world_generator->active_world != aw ) {
+        return zones_fail( 2, std::string( "el mundo activo cambió tras create(): " ) +
+                           ( !world_generator ? "world_generator nulo" :
+                             world_generator->active_world == nullptr ? "active_world nulo" :
+                             "active_world distinto" ) );
+    }
+    std::printf( "[zones-selftest] step 2/4 OK zones=2 zoneB=%d requested_at=%s "
+                 "world_generator_same_object=%s active_world=%s\n", zb, pos_str( zone_b_pos ).c_str(),
+                 world_generator.get() == wg ? "yes" : "no", aw->world_name.c_str() );
+    std::fflush( stdout );
+
+    // 3. zone_scope swaps `g` and restores it, also when leaving by exception
+    // (Review Focus 2). Failures are reported outside the scopes.
+    step = 3;
+    game *inside = nullptr;
+    std::string b_name;
+    tripoint_abs_sm sub_b;
+    tripoint_abs_ms b_avatar_pos;
+    {
+        server_zone::zone_scope s( zb );
+        inside = g.get();
+        b_name = get_avatar().name;
+        sub_b = get_map().get_abs_sub();
+        b_avatar_pos = get_avatar().pos_abs();
+    }
+    if( inside == nullptr || inside == g0 || inside != server_zone::get( zb ) ) {
+        return zones_fail( 3, "dentro de zone_scope( zoneB ) g no es la instancia de la zona B" );
+    }
+    if( b_name != "zoneB" ) {
+        return zones_fail( 3, "el avatar de la zona B se llama '" + b_name + "'" );
+    }
+    if( sub_b == sub0 ) {
+        return zones_fail( 3, "la zona B tiene el mismo get_abs_sub() que la zona 0 " +
+                           sub_str( sub0 ) );
+    }
+    if( g.get() != g0 || &get_avatar() != u0 || get_avatar().name != placeholder_avatar_name ) {
+        return zones_fail( 3, "al salir de zone_scope g/avatar no vuelven a la zona ancla" );
+    }
+    bool caught = false;
+    game *inside_throw = nullptr;
+    try {
+        server_zone::zone_scope s( zb );
+        inside_throw = g.get();
+        throw std::runtime_error( "zone_scope exception test" );
+    } catch( const std::runtime_error & ) {
+        caught = true;
+    }
+    if( !caught || inside_throw != server_zone::get( zb ) ) {
+        return zones_fail( 3, "la prueba de excepción no entró en la zona B" );
+    }
+    if( g.get() != g0 ) {
+        return zones_fail( 3, "tras una excepción dentro de zone_scope g no es la zona ancla" );
+    }
+    std::printf( "[zones-selftest] step 3/4 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
+                 "restored_after_exception=yes\n", b_name.c_str(), pos_str( b_avatar_pos ).c_str(),
+                 sub_str( sub_b ).c_str(), sub_str( sub0 ).c_str() );
+    std::fflush( stdout );
+
+    // 4. Unload round trip (Review Focus 5): a zombie placed in zone B comes
+    // back exactly once after destroy() + create() with the same avatar spot.
+    step = 4;
+    std::optional<tripoint_abs_ms> zombie_abs;
+    int monsters_in_b = 0;
+    {
+        server_zone::zone_scope s( zb );
+        map &here = get_map();
+        const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+        for( const tripoint_bub_ms &p : closest_points_first( u_pos, 12 ) ) {
+            if( rl_dist( p, u_pos ) >= 8 && p.z() == u_pos.z() && good_start_tile( here, p ) &&
+                g->place_critter_at( mon_zombie, p ) != nullptr ) {
+                zombie_abs = here.get_abs( p );
+                break;
+            }
+        }
+        monsters_in_b = bubble_monster_count();
+    }
+    if( !zombie_abs ) {
+        return zones_fail( 4, "no se pudo colocar mon_zombie en la zona B" );
+    }
+    if( !server_zone::destroy( zb, err ) ) {
+        return zones_fail( 4, "destroy( zoneB ) falló: " + err );
+    }
+    if( server_zone::count() != 1 || server_zone::get( zb ) != nullptr || g.get() != g0 ) {
+        return zones_fail( 4, "tras destroy() el registro o g no son los esperados" );
+    }
+    const server_zone::zone_id zb2 = server_zone::create( "zoneB", zone_b_pos, err );
+    if( zb2 < 0 ) {
+        return zones_fail( 4, "recrear zoneB falló: " + err );
+    }
+    int at_zombie_pos = 0;
+    int zombies_at_pos = 0;
+    int monsters_in_b2 = 0;
+    tripoint_abs_ms b2_avatar_pos;
+    {
+        server_zone::zone_scope s( zb2 );
+        for( const monster &critter : g->all_monsters() ) {
+            if( critter.pos_abs() == *zombie_abs ) {
+                ++at_zombie_pos;
+                if( critter.type->id == mon_zombie ) {
+                    ++zombies_at_pos;
+                }
+            }
+        }
+        monsters_in_b2 = bubble_monster_count();
+        b2_avatar_pos = get_avatar().pos_abs();
+    }
+    if( at_zombie_pos != 1 || zombies_at_pos != 1 ) {
+        return zones_fail( 4, "en " + pos_str( *zombie_abs ) + " hay " +
+                           std::to_string( at_zombie_pos ) + " monstruos (" +
+                           std::to_string( zombies_at_pos ) + " mon_zombie), se esperaba exactamente 1" );
+    }
+    std::printf( "[zones-selftest] step 4/4 OK zombie_at=%s monsters_at_pos=1 "
+                 "zoneB_monsters_before=%d after=%d zoneB_avatar_before=%s after=%s\n",
+                 pos_str( *zombie_abs ).c_str(), monsters_in_b, monsters_in_b2,
+                 pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
+    std::fflush( stdout );
+
+    shutdown();
+    std::printf( "RESULT: PASS\n" );
+    std::fflush( stdout );
+    return 0;
+}
+
 } // namespace
+
+int run_zones_selftest( const std::string &user_dir, const std::string &self_exe )
+{
+    int step = 0;
+    try {
+        return run_zones_selftest_impl( user_dir, self_exe, step );
+    } catch( const std::exception &e ) {
+        return zones_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
 
 int run_world_selftest( const std::string &user_dir )
 {
