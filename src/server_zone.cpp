@@ -1,5 +1,6 @@
 #include "server_zone.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -26,12 +27,15 @@
 #include "map_scale_constants.h"
 #include "monster.h"
 #include "npc.h"
+#include "overmapbuffer.h"
+#include "path_info.h"
 #include "point.h"
 #include "server_headless.h"
 #include "server_world_step.h"
 #include "sounds.h"
 #include "type_id.h"
 #include "units.h"
+#include "vpart_position.h"
 #include "weather.h"
 #include "weather_gen.h"
 #include "weather_type.h"
@@ -67,6 +71,12 @@
 // NOT shared, observed and reported only (gate findings): faction_manager,
 // global_variables (EOC "global" variables), unique_npcs, timed events, the
 // explosion_handler queue (process global, absolute positions: not cut).
+//
+// Saving with several zones (Task 4): save_all(). game::save() of zone 0
+// alone would lose the other zones' active monsters (the engine writes a
+// bubble's monsters only into the avatar file of the game being saved) and
+// its MAPBUFFER.save() frees every submap outside zone 0's bubble, which the
+// other zones' maps still point to. See park_bubble() / reload_bubble().
 //
 // The engine traps handled here (plan "Hechos verificados"):
 // - TRAP 1: game::game() ends with `world_generator = make_unique<worldfactory>()`.
@@ -345,6 +355,99 @@ bool setup_zone( const std::string &avatar_name, const tripoint_abs_ms &avatar_p
     return true;
 }
 
+// Pulls into the zone in `g` every horde entity stored in the overmaps for
+// the submaps of its bubble (all z levels): the first line of
+// map::spawn_monsters_submap(), overmap_buffer.spawn_monster(), and nothing
+// else (no mongroup and no submap spawn point is spawned here, so saving does
+// not add creatures). Entities that cannot be placed stay in the hordes.
+void restore_bubble_monsters()
+{
+    map &here = get_map();
+    const tripoint_abs_sm origin = here.get_abs_sub();
+    const int size = here.getmapsize();
+    for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
+        for( int x = 0; x < size; ++x ) {
+            for( int y = 0; y < size; ++y ) {
+                overmap_buffer.spawn_monster( tripoint_abs_sm( origin.x() + x, origin.y() + y, z ), false );
+            }
+        }
+    }
+}
+
+// save_all(), before the shared save: the zone in `g` leaves its reality
+// bubble as in game::place_player_overmap() (src/game.cpp), without moving.
+//  - Pending horde entities of its submaps are materialised first: the hordes
+//    hold one entity per tile (horde_map::spawn_entity() refuses, and drops,
+//    a monster whose tile is already taken), and in a zone other than 0 they
+//    are never materialised by the engine (Task 2 finding), so a live monster
+//    could stand on the tile of a pending entity.
+//  - The avatar dismounts (as the engine does) and leaves its vehicle:
+//    the mount is despawned like any monster and the vehicle object is about
+//    to be freed.
+//  - NPCs: on_unload() + clear_npcs() (game::unload_npcs() is private); they
+//    live on in overmap_buffer, which game::save() writes.
+//  - Monsters: game::despawn_monster() stores each one with its full data in
+//    its overmap's hordes, which game::save() writes.
+//  - Vehicles: dropped from the map caches (vehicle lists, dirty list), since
+//    MAPBUFFER.save() is about to free the submaps that own them.
+//  - map::save(): the bubble submaps go into MAPBUFFER (on_unload, last_touched).
+// Returns whether the avatar was in a vehicle.
+bool park_bubble()
+{
+    static const efftype_id effect_riding( "riding" );
+    static const efftype_id effect_ridden( "ridden" );
+    avatar &u = get_avatar();
+    map &here = get_map();
+    restore_bubble_monsters();
+    if( u.is_mounted() ) {
+        u.remove_effect( effect_riding );
+        u.mounted_creature->remove_effect( effect_ridden );
+        u.mounted_creature = nullptr;
+    }
+    for( npc &guy : g->all_npcs() ) {
+        guy.on_unload();
+    }
+    g->critter_tracker->clear_npcs();
+    for( monster &critter : g->all_monsters() ) {
+        g->despawn_monster( critter );
+    }
+    const bool was_in_vehicle = u.in_vehicle;
+    if( u.in_vehicle ) {
+        here.unboard_vehicle( u.pos_bub() );
+    }
+    for( const wrapped_vehicle &v : here.get_vehicles() ) {
+        here.remove_vehicle_from_cache( v.v );
+    }
+    for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
+        here.clear_vehicle_list( z );
+    }
+    here.dirty_vehicle_list.clear();
+    here.rebuild_vehicle_level_caches();
+    here.save();
+    return was_in_vehicle;
+}
+
+// save_all(), after the shared save: the zone in `g` loads its bubble again
+// at the same place from the storage just written (game::load_map(), the
+// second half of game::place_player_overmap()), rebuilds its map cache,
+// reloads its NPCs and takes its monsters back from the hordes. Its map
+// pointed to submaps freed by MAPBUFFER.save(); map::load() replaces every
+// grid pointer without reading the old ones.
+void reload_bubble( bool was_in_vehicle )
+{
+    map &here = get_map();
+    const tripoint_abs_sm origin = here.get_abs_sub();
+    g->load_map( origin );
+    here.invalidate_map_cache( origin.z() );
+    here.build_map_cache( origin.z() );
+    g->load_npcs();
+    restore_bubble_monsters();
+    avatar &u = get_avatar();
+    if( was_in_vehicle && here.veh_at( u.pos_bub() ).part_with_feature( "BOARDABLE", true ) ) {
+        here.board_vehicle( u.pos_bub(), &u );
+    }
+}
+
 } // namespace
 
 bool init( std::string &err )
@@ -577,6 +680,72 @@ id_counters peek_ids()
     const id_counters c = take_ids();
     give_ids( c );
     return c;
+}
+
+void raise_ids( const id_counters &at_least )
+{
+    id_counters c = take_ids();
+    c.next_npc_id = std::max( c.next_npc_id, at_least.next_npc_id );
+    c.next_mission_id = std::max( c.next_mission_id, at_least.next_mission_id );
+    c.next_item_uid = std::max( c.next_item_uid, at_least.next_item_uid );
+    give_ids( c );
+}
+
+bool save_all( std::string &err )
+{
+    if( zones.empty() || !g ) {
+        err = "server_zone::init() no se llamó";
+        return false;
+    }
+    if( active != 0 || scope_depth > 0 ) {
+        err = "save_all() debe llamarse con g = zona 0, fuera de cualquier zone_scope";
+        return false;
+    }
+    // Zones that left their bubble (also partially): all of them are
+    // reloaded below, whatever happens in between.
+    std::vector<std::pair<zone_id, bool>> parked;
+    bool ok = true;
+    for( const auto &entry : zones ) {
+        if( entry.first == 0 ) {
+            continue;
+        }
+        try {
+            zone_scope scope( entry.first );
+            parked.emplace_back( entry.first, false );
+            parked.back().second = park_bubble();
+        } catch( const std::exception &e ) {
+            err = "excepción al descargar la zona " + std::to_string( entry.first ) + ": " + e.what();
+            ok = false;
+            break;
+        }
+    }
+    if( ok ) {
+        try {
+            // Zone 0 (outside any zone_scope): its avatar file with its active
+            // monsters, master.gsav with the shared id counters (they travel
+            // with `g`), overmaps with the hordes, MAPBUFFER (which frees every
+            // submap outside zone 0's bubble).
+            if( !g->save() ) {
+                err = "game::save() falló (ver " + PATH_INFO::debug().generic_u8string() + ")";
+                ok = false;
+            }
+        } catch( const std::exception &e ) {
+            err = std::string( "excepción al guardar: " ) + e.what();
+            ok = false;
+        }
+    }
+    for( const std::pair<zone_id, bool> &p : parked ) {
+        try {
+            zone_scope scope( p.first );
+            reload_bubble( p.second );
+        } catch( const std::exception &e ) {
+            if( ok ) {
+                err = "excepción al recargar la zona " + std::to_string( p.first ) + ": " + e.what();
+            }
+            ok = false;
+        }
+    }
+    return ok;
 }
 
 int count()

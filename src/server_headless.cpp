@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -17,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,7 @@
 #include "cached_options.h"
 #include "calendar.h"
 #include "cata_allocator.h"
+#include "cata_utility.h"
 #include "clzones.h"
 #include "color.h"
 #include "compatibility.h"
@@ -34,7 +38,10 @@
 #include "filesystem.h"
 #include "game.h"
 #include "global_vars.h"
+#include "horde_entity.h"
+#include "horde_map.h"
 #include "item.h"
+#include "item_location.h"
 #include "json.h"
 #include "json_loader.h"
 #include "level_cache.h"
@@ -363,6 +370,17 @@ bool save_world( std::string &err )
     if( !engine_booted || !g ) {
         err = "el motor no está arrancado";
         return false;
+    }
+    if( server_zone::count() > 1 ) {
+        // Several zones alive (Task 4): game::save() alone would save only
+        // zone 0's active monsters and its MAPBUFFER.save() would free the
+        // submaps of the other zones; save_all() handles every zone.
+        try {
+            return server_zone::save_all( err );
+        } catch( const std::exception &e ) {
+            err = std::string( "excepción al guardar las zonas: " ) + e.what();
+            return false;
+        }
     }
     try {
         // game::save() writes the avatar save (which carries the calendar),
@@ -1025,11 +1043,224 @@ zone_ids collect_zone_ids( const std::string &label )
     return out;
 }
 
+// ---- Step 11 (Task 4): save and reload with several zones ----
+
+// unique_name of the marker zombie of each zone: identifies it wherever it is
+// (a creature tracker, or an overmap horde entity with its monster data).
+const char *const zone0_marker_name = "z4-marker-zone0";
+const char *const zone_b_marker_name = "z4-marker-zoneB";
+
+// Free-format file with the test avatars of the zones (account persistence is
+// delivery 2): {"zones":[{"label":...,"avatar":{avatar::serialize}}...]}.
+std::string zones_avatar_file( const std::string &user_dir )
+{
+    return user_dir + "zones_selftest_avatars.json";
+}
+
+struct placed_marker {
+    tripoint_abs_ms pos;
+    ter_str_id ter;
+};
+
+// In the zone in `g`: a terrain change and a mon_zombie named `name` on the
+// closest good tile 4..10 tiles from its avatar.
+std::optional<placed_marker> place_zone_marker( const std::string &name )
+{
+    map &here = get_map();
+    const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+    for( const tripoint_bub_ms &p : closest_points_first( u_pos, 10 ) ) {
+        if( rl_dist( p, u_pos ) < 4 || p.z() != u_pos.z() || !good_start_tile( here, p ) ) {
+            continue;
+        }
+        const ter_str_id ter = here.ter( p ) == ter_t_metal_floor.id() ? ter_t_rock_floor :
+                               ter_t_metal_floor;
+        if( !here.ter_set( p, ter.id() ) ) {
+            continue;
+        }
+        monster *const z = g->place_critter_at( mon_zombie, p );
+        if( z == nullptr ) {
+            return std::nullopt;
+        }
+        z->unique_name = name;
+        return placed_marker{ here.get_abs( p ), ter };
+    }
+    return std::nullopt;
+}
+
+// Monsters of the zone in `g` named `name`; `at` gets the position of the last one.
+int tracked_named( const std::string &name, std::optional<tripoint_abs_ms> *at = nullptr )
+{
+    int n = 0;
+    for( const monster &critter : g->all_monsters() ) {
+        if( critter.unique_name == name ) {
+            ++n;
+            if( at != nullptr ) {
+                *at = critter.pos_abs();
+            }
+        }
+    }
+    return n;
+}
+
+// Horde entities stored in the overmaps for the submaps [origin, origin+size)
+// at every z level (the submaps a bubble at `origin` takes monsters from), and
+// how many of them carry monster data named `name`.
+struct horde_count {
+    int entities = 0;
+    int named = 0;
+};
+horde_count hordes_in( const tripoint_abs_sm &origin, int size, const std::string &name )
+{
+    horde_count c;
+    for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
+        for( int x = 0; x < size; ++x ) {
+            for( int y = 0; y < size; ++y ) {
+                point_abs_om omp;
+                tripoint_om_sm local;
+                std::tie( omp, local ) = project_remain<coords::om>( tripoint_abs_sm( origin.x() + x,
+                                         origin.y() + y, z ) );
+                overmap &om = overmap_buffer.get( omp );
+                for( const std::unordered_map<tripoint_abs_ms, horde_entity> *bucket :
+                     om.hordes.entity_group_at( local ) ) {
+                    c.entities += static_cast<int>( bucket->size() );
+                    for( const auto &entry : *bucket ) {
+                        if( entry.second.monster_data && entry.second.monster_data->unique_name == name ) {
+                            ++c.named;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return c;
+}
+
+// (type, absolute position, unique_name) of every monster of the zone in `g`, sorted.
+using critter_key = std::tuple<std::string, tripoint_abs_ms, std::string>;
+std::vector<critter_key> monster_keys()
+{
+    std::vector<critter_key> keys;
+    for( const monster &critter : g->all_monsters() ) {
+        keys.emplace_back( critter.type->id.str(), critter.pos_abs(), critter.unique_name );
+    }
+    std::sort( keys.begin(), keys.end() );
+    return keys;
+}
+
+std::string key_str( const critter_key &k )
+{
+    return std::get<0>( k ) + "@" + pos_str( std::get<1>( k ) ) +
+           ( std::get<2>( k ).empty() ? std::string() : " '" + std::get<2>( k ) + "'" );
+}
+
+// Writes the avatar of every listed zone with avatar::serialize.
+bool write_zone_avatars( const std::string &path,
+                         const std::vector<std::pair<std::string, server_zone::zone_id>> &list, std::string &err )
+{
+    std::ostringstream out;
+    {
+        JsonOut js( out );
+        js.start_object();
+        js.member( "zones" );
+        js.start_array();
+        for( const std::pair<std::string, server_zone::zone_id> &entry : list ) {
+            server_zone::zone_scope s( entry.second );
+            js.start_object();
+            js.member( "label", entry.first );
+            js.member( "avatar" );
+            get_avatar().serialize( js );
+            js.end_object();
+        }
+        js.end_array();
+        js.end_object();
+    }
+    try {
+        write_to_file( path, [&out]( std::ostream & fout ) {
+            fout << out.str();
+        } );
+    } catch( const std::exception &e ) {
+        err = "no se pudo escribir '" + path + "': " + e.what();
+        return false;
+    }
+    return true;
+}
+
+// Largest ids found anywhere in a saved JSON value: numeric "id" members
+// (character ids), "uid" members (item uids) and mission ids.
+struct saved_ids {
+    int character = 0;
+    std::int64_t item = 0;
+    int mission = 0;
+};
+void scan_saved_ids( const JsonValue &v, const std::string &key, saved_ids &out )
+{
+    if( v.test_object() ) {
+        JsonObject o = v.get_object();
+        o.allow_omitted_members();
+        for( const JsonMember m : o ) {
+            const std::string name = m.name();
+            if( m.test_int() ) {
+                if( name == "uid" ) {
+                    out.item = std::max( out.item, m.get_int64() );
+                } else if( name == "id" ) {
+                    out.character = std::max( out.character, m.get_int() );
+                } else if( name == "active_mission" ) {
+                    out.mission = std::max( out.mission, m.get_int() );
+                }
+            } else {
+                scan_saved_ids( m, name, out );
+            }
+        }
+    } else if( v.test_array() ) {
+        const bool missions = key == "active_missions" || key == "completed_missions" ||
+                              key == "failed_missions";
+        for( const JsonValue e : v.get_array() ) {
+            if( missions && e.test_int() ) {
+                out.mission = std::max( out.mission, e.get_int() );
+            } else {
+                scan_saved_ids( e, key, out );
+            }
+        }
+    }
+}
+
+std::string csv( std::initializer_list<long long> values )
+{
+    std::string ret;
+    for( const long long v : values ) {
+        if( !ret.empty() ) {
+            ret += ",";
+        }
+        ret += std::to_string( v );
+    }
+    return ret;
+}
+
+std::string marker_csv( const placed_marker &m )
+{
+    return csv( { m.pos.x(), m.pos.y(), m.pos.z() } ) + "," + m.ter.str();
+}
+
+// Splits "a,b,c" into its fields.
+std::vector<std::string> split_csv( const std::string &s )
+{
+    std::vector<std::string> out;
+    std::string cur;
+    for( const char ch : s ) {
+        if( ch == ',' ) {
+            out.push_back( cur );
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    out.push_back( cur );
+    return out;
+}
+
 int run_zones_selftest_impl( const std::string &user_dir, const std::string &self_exe,
                              int &step )
 {
-    // The child-process reload phase is added by Task 4 of the delivery-1 plan.
-    static_cast<void>( self_exe );
     std::string err;
 
     // 1. Boot + the anchor game registered as zone 0.
@@ -1044,7 +1275,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 1, "count() = " + std::to_string( server_zone::count() ) +
                            " tras init, se esperaba 1" );
     }
-    std::printf( "[zones-selftest] step 1/10 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
+    std::printf( "[zones-selftest] step 1/11 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
                  pos_str( get_avatar().pos_abs() ).c_str(), sub_str( get_map().get_abs_sub() ).c_str() );
     std::fflush( stdout );
 
@@ -1074,7 +1305,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                              world_generator->active_world == nullptr ? "active_world nulo" :
                              "active_world distinto" ) );
     }
-    std::printf( "[zones-selftest] step 2/10 OK zones=2 zoneB=%d requested_at=%s "
+    std::printf( "[zones-selftest] step 2/11 OK zones=2 zoneB=%d requested_at=%s "
                  "world_generator_same_object=%s active_world=%s\n", zb, pos_str( zone_b_pos ).c_str(),
                  world_generator.get() == wg ? "yes" : "no", aw->world_name.c_str() );
     std::fflush( stdout );
@@ -1121,7 +1352,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( g.get() != g0 ) {
         return zones_fail( 3, "tras una excepción dentro de zone_scope g no es la zona ancla" );
     }
-    std::printf( "[zones-selftest] step 3/10 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
+    std::printf( "[zones-selftest] step 3/11 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
                  "restored_after_exception=yes\n", b_name.c_str(), pos_str( b_avatar_pos ).c_str(),
                  sub_str( sub_b ).c_str(), sub_str( sub0 ).c_str() );
     std::fflush( stdout );
@@ -1179,7 +1410,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            std::to_string( at_zombie_pos ) + " monstruos (" +
                            std::to_string( zombies_at_pos ) + " mon_zombie), se esperaba exactamente 1" );
     }
-    std::printf( "[zones-selftest] step 4/10 OK zombie_at=%s monsters_at_pos=1 "
+    std::printf( "[zones-selftest] step 4/11 OK zombie_at=%s monsters_at_pos=1 "
                  "zoneB_monsters_before=%d after=%d zoneB_avatar_before=%s after=%s\n",
                  pos_str( *zombie_abs ).c_str(), monsters_in_b, monsters_in_b2,
                  pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
@@ -1248,7 +1479,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            " zonas avanzaron el calendario " + std::to_string( delta_all ) +
                            " turnos: " + std::to_string( delta_all ) + " != 60" );
     }
-    std::printf( "[zones-selftest] step 5/10 OK zones=%d step_all_calls=60 turn_delta=%d "
+    std::printf( "[zones-selftest] step 5/11 OK zones=%d step_all_calls=60 turn_delta=%d "
                  "zoneB_processed_every_call=yes zoneB_min_moves_after_call=%d "
                  "zoneB_cleared_monsters=%d\n", server_zone::count(), delta_all, b_moves_min,
                  zone_b_cleared_monsters );
@@ -1280,7 +1511,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( g.get() != g0 ) {
         return zones_fail( 6, "tras step() g no es la zona ancla" );
     }
-    std::printf( "[zones-selftest] step 6/10 OK step_calls=60 turn_delta=%d "
+    std::printf( "[zones-selftest] step 6/11 OK step_calls=60 turn_delta=%d "
                  "zoneB_processed=no turn=%d\n", delta_step, to_turn<int>( calendar::turn ) );
     std::fflush( stdout );
 
@@ -1354,7 +1585,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 7, std::string( "el zombi de la zona " ) +
                            ( *a_now == zombie_a->start ? "0" : "B" ) + " no se movió en 60 turnos" );
     }
-    std::printf( "[zones-selftest] step 7/10 OK zone0_zombie %s -> %s dist_to_own_avatar %d -> %d | "
+    std::printf( "[zones-selftest] step 7/11 OK zone0_zombie %s -> %s dist_to_own_avatar %d -> %d | "
                  "zoneB_zombie %s -> %s dist_to_own_avatar %d -> %d | cross_found=0/0 "
                  "live_monsters zone0=%d zoneB=%d cleared zone0=%d zoneB=%d "
                  "sounds_left_after_step_all total=%zu max=%zu\n",
@@ -1403,7 +1634,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                                "(" + std::to_string( phantom_at.x() ) + "," + std::to_string( phantom_at.y() ) +
                                ") (sonido fantasma entre zonas)" );
         }
-        std::printf( "[zones-selftest] step 7b/10 OK phantom_sound_from_zoneB heard_by_zone0_zombie=no "
+        std::printf( "[zones-selftest] step 7b/11 OK phantom_sound_from_zoneB heard_by_zone0_zombie=no "
                      "(wandf zone0=%d zoneB=%d) boundary_stats boundaries=%lld with_sounds=%lld "
                      "sound_events_dropped=%lld\n", wandf_a, wandf_b,
                      static_cast<long long>( bs.boundaries ), static_cast<long long>( bs.boundaries_with_sounds ),
@@ -1535,7 +1766,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            " mission=" + std::to_string( max_mission ) +
                            "): tras reiniciar se repetirían ids (Ruling 2)" );
     }
-    std::printf( "[zones-selftest] step 8/10 OK character_ids=%zu distinct (zone0.avatar=%d "
+    std::printf( "[zones-selftest] step 8/11 OK character_ids=%zu distinct (zone0.avatar=%d "
                  "zoneB.avatar=%d zone0.new_npc=%d zoneB.new_npc=%d) item_uids=%zu distinct "
                  "missions=%zu distinct | persisted(zone0) %s > max character=%d item_uid=%lld "
                  "mission=%d\n", n_characters, all_ids[0].characters.front().first,
@@ -1603,7 +1834,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 9, "la zona 0 lee en MAPBUFFER " + b_seen_from_a.id().str() + " en " +
                            pos_str( mark_b ) + ", la zona B puso " + ter_b.str() );
     }
-    std::printf( "[zones-selftest] step 9/10 OK zone0 set %s at %s -> zoneB reads %s via MAPBUFFER "
+    std::printf( "[zones-selftest] step 9/11 OK zone0 set %s at %s -> zoneB reads %s via MAPBUFFER "
                  "(zoneB bubble covers it=%s) | zoneB set %s at %s -> zone0 reads %s via MAPBUFFER "
                  "(zone0 bubble covers it=%s)\n", ter_a.c_str(), pos_str( mark_a ).c_str(),
                  a_seen_from_b.id().c_str(), b_covers_a ? "yes" : "no", ter_b.c_str(),
@@ -1703,7 +1934,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 10, "copy_anchor no igualó el clima: zona 0 {" + w0_ca.str() + "} zona B {" +
                            wb_ca.str() + "}" );
     }
-    std::printf( "[zones-selftest] step 10/10 OK policy=copy_anchor equal_after_turns=yes | "
+    std::printf( "[zones-selftest] step 10/11 OK policy=copy_anchor equal_after_turns=yes | "
                  "zoneB perturbed: per_zone 1 turn -> zone0={%s} zoneB={%s} (differ) ; copy_anchor 1 turn "
                  "-> equal {%s}\n", w0_pz.str().c_str(), wb_pz.str().c_str(), wb_ca.str().c_str() );
     std::fflush( stdout );
@@ -1784,18 +2015,508 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
             return zones_fail( 10, "process_reactivate() no se ejecutó en la zona B al cambiar el clima: " +
                                detail );
         }
-        std::printf( "[zones-selftest] step 10b/10 OK weather change side effects replayed in zoneB: %s\n",
+        std::printf( "[zones-selftest] step 10b/11 OK weather change side effects replayed in zoneB: %s\n",
                      detail.c_str() );
         std::fflush( stdout );
     }
 
+    // 11. Save and reload with two zones (Task 4). A persistence marker per
+    // zone (a terrain change and a mon_zombie with a unique name at known
+    // absolute positions), the zone avatars written to a file BEFORE
+    // master.gsav (Ruling 2), server_zone::save_all(), and the counting proof
+    // that saving neither loses nor duplicates zone B's creatures (each
+    // monster of B before the save is there after it, and live + horde
+    // entities of B's submaps are conserved). Then shutdown() and a fresh
+    // process (--zones-selftest-phase2) reloads from disk and checks.
+    step = 11;
+    std::optional<placed_marker> marker0 = place_zone_marker( zone0_marker_name );
+    std::optional<placed_marker> marker_b;
+    {
+        server_zone::zone_scope s( zb2 );
+        marker_b = place_zone_marker( zone_b_marker_name );
+    }
+    if( !marker0 || !marker_b ) {
+        return zones_fail( 11, std::string( "no se pudo colocar el marcador de persistencia de la zona " ) +
+                           ( !marker0 ? "0" : "B" ) );
+    }
+    std::vector<critter_key> b_before;
+    horde_count hb_before;
+    tripoint_abs_sm b_origin;
+    int b_size = 0;
+    {
+        server_zone::zone_scope s( zb2 );
+        b_before = monster_keys();
+        b_origin = get_map().get_abs_sub();
+        b_size = get_map().getmapsize();
+        hb_before = hordes_in( b_origin, b_size, zone_b_marker_name );
+    }
+    const std::string avatar_file = zones_avatar_file( user_dir );
+    const std::vector<std::pair<std::string, server_zone::zone_id>> avatar_zones = {
+        { "zone0", 0 }, { "zoneB", zb2 }
+    };
+    if( !write_zone_avatars( avatar_file, avatar_zones, err ) ) {
+        return zones_fail( 11, err );
+    }
+    const server_zone::id_counters ids_before_save = server_zone::peek_ids();
+    if( !server_zone::save_all( err ) ) {
+        return zones_fail( 11, "save_all falló: " + err );
+    }
+    if( g.get() != g0 ) {
+        return zones_fail( 11, "tras save_all() g no es la zona ancla" );
+    }
+    std::vector<critter_key> b_after;
+    horde_count hb_after;
+    std::optional<tripoint_abs_ms> b_marker_at;
+    int b_marker_n = 0;
+    int b_has_zone0_marker = 0;
+    tripoint_abs_ms ub_saved;
+    int ub_id = 0;
+    bool ub_in_map = false;
+    ter_id b_marker_ter;
+    {
+        server_zone::zone_scope s( zb2 );
+        b_after = monster_keys();
+        hb_after = hordes_in( b_origin, b_size, zone_b_marker_name );
+        b_marker_n = tracked_named( zone_b_marker_name, &b_marker_at );
+        b_has_zone0_marker = tracked_named( zone0_marker_name );
+        ub_saved = get_avatar().pos_abs();
+        ub_id = get_avatar().getID().get_value();
+        ub_in_map = get_map().inbounds( ub_saved );
+        b_marker_ter = get_map().ter( get_map().get_bub( marker_b->pos ) );
+    }
+    std::optional<tripoint_abs_ms> zone0_marker_at;
+    const int zone0_marker_n = tracked_named( zone0_marker_name, &zone0_marker_at );
+    const int zone0_has_b_marker = tracked_named( zone_b_marker_name );
+    const int zone0_live = bubble_monster_count();
+    // Every monster B had before the save is there after it (same type,
+    // position and name)...
+    {
+        std::vector<critter_key> missing;
+        std::set_difference( b_before.begin(), b_before.end(), b_after.begin(), b_after.end(),
+                             std::back_inserter( missing ) );
+        if( !missing.empty() ) {
+            return zones_fail( 11, "save_all perdió " + std::to_string( missing.size() ) +
+                               " monstruos de la zona B (primero: " + key_str( missing.front() ) + ")" );
+        }
+    }
+    // ... and nothing appeared from nowhere: live monsters + horde entities of
+    // B's submaps are conserved (save_all may move horde entities into B, it
+    // must not create or drop any).
+    const int b_total_before = static_cast<int>( b_before.size() ) + hb_before.entities;
+    const int b_total_after = static_cast<int>( b_after.size() ) + hb_after.entities;
+    if( b_total_after != b_total_before ) {
+        return zones_fail( 11, "la zona B no conserva sus criaturas al guardar: vivos+hordas " +
+                           std::to_string( b_before.size() ) + "+" + std::to_string( hb_before.entities ) +
+                           " antes, " + std::to_string( b_after.size() ) + "+" + std::to_string(
+                               hb_after.entities ) + " después" );
+    }
+    if( b_marker_n != 1 || !b_marker_at || *b_marker_at != marker_b->pos || hb_after.named != 0 ||
+        zone0_has_b_marker != 0 ) {
+        return zones_fail( 11, "tras save_all el zombi marcador de B está " + std::to_string(
+                               b_marker_n ) + " veces en B (en " + ( b_marker_at ? pos_str( *b_marker_at ) :
+                                       std::string( "-" ) ) + ", esperado " + pos_str( marker_b->pos ) + "), " +
+                           std::to_string( hb_after.named ) + " en hordas, " + std::to_string( zone0_has_b_marker ) +
+                           " en la zona 0" );
+    }
+    if( zone0_marker_n != 1 || !zone0_marker_at || *zone0_marker_at != marker0->pos ||
+        b_has_zone0_marker != 0 ) {
+        return zones_fail( 11, "tras save_all el zombi marcador de la zona 0 está " + std::to_string(
+                               zone0_marker_n ) + " veces en la zona 0 y " + std::to_string( b_has_zone0_marker ) +
+                           " en B" );
+    }
+    if( b_marker_ter != marker_b->ter.id() || !ub_in_map ) {
+        return zones_fail( 11, "tras recargar su burbuja la zona B tiene '" + b_marker_ter.id().str() +
+                           "' en el marcador (esperado " + marker_b->ter.str() + ") avatar_in_map=" +
+                           ( ub_in_map ? "yes" : "no" ) );
+    }
+    std::printf( "[zones-selftest] step 11/11 save OK save_all zones=%d markers: zone0 %s %s, zoneB %s %s "
+                 "| zoneB live+hordes before=%zu+%d after=%zu+%d (conserved, all %zu kept) zone0_live=%d "
+                 "| counters at save %s\n", server_zone::count(), marker0->ter.c_str(),
+                 pos_str( marker0->pos ).c_str(), marker_b->ter.c_str(), pos_str( marker_b->pos ).c_str(),
+                 b_before.size(), hb_before.entities, b_after.size(), hb_after.entities, b_before.size(),
+                 zone0_live, ids_str( ids_before_save ).c_str() );
+    std::fflush( stdout );
+
+    // Ruling 2, made observable: an avatar file written AFTER master.gsav,
+    // with ids handed out in between (1000 item uids here), carries ids the
+    // saved counters have not seen. Zone B's avatar gets a new item and its
+    // file is written again; phase 2 must raise the counters above it.
+    std::int64_t late_uid = 0;
+    {
+        server_zone::zone_scope s( zb2 );
+        server_zone::id_counters bump = server_zone::peek_ids();
+        bump.next_item_uid += 1000;
+        server_zone::raise_ids( bump );
+        // The uid of the item the avatar ends up holding (i_add() may store
+        // another object, e.g. when it wields it: observed uid +4).
+        const item_location held = get_avatar().i_add( item( itype_rock ) );
+        late_uid = held ? held->uid().get_value() : 0;
+    }
+    if( late_uid == 0 ) {
+        return zones_fail( 11, "el avatar de la zona B no recibió el item tardío" );
+    }
+    if( !write_zone_avatars( avatar_file, avatar_zones, err ) ) {
+        return zones_fail( 11, err );
+    }
+    const avatar &u0_saved = get_avatar();
+    const std::string expect =
+        "turn=" + std::to_string( to_turn<int>( calendar::turn ) ) +
+        ";m0=" + marker_csv( *marker0 ) +
+        ";mB=" + marker_csv( *marker_b ) +
+        ";borigin=" + csv( { b_origin.x(), b_origin.y(), b_origin.z() } ) +
+        ";bsize=" + std::to_string( b_size ) +
+        ";bdisk=" + std::to_string( b_total_after ) +
+        ";a0=" + csv( { u0_saved.getID().get_value(), u0_saved.pos_abs().x(), u0_saved.pos_abs().y(), u0_saved.pos_abs().z() } ) +
+        ";aB=" + csv( { ub_id, ub_saved.x(), ub_saved.y(), ub_saved.z() } ) +
+        ";ids=" + csv( { ids_before_save.next_npc_id, ids_before_save.next_mission_id, ids_before_save.next_item_uid } ) +
+        ";late=" + std::to_string( late_uid ) +
+        ";z0live=" + std::to_string( zone0_live );
+    std::printf( "[zones-selftest] late avatar write: zoneB item uid=%lld (counters at master.gsav %s)\n",
+                 static_cast<long long>( late_uid ), ids_str( ids_before_save ).c_str() );
+    std::printf( "[zones-selftest] expect-zones %s\n", expect.c_str() );
+    std::fflush( stdout );
     shutdown();
+
+    if( self_exe.empty() ) {
+        return zones_fail( 11, "falta la ruta del ejecutable para la fase de recarga" );
+    }
+    const std::string args = " --zones-selftest-phase2 --user-dir \"" + user_dir +
+                             "\" --expect-zones \"" + expect + "\"";
+#if defined(_WIN32)
+    // cmd.exe strips the outermost pair of quotes.
+    const std::string cmd = "\"\"" + self_exe + "\"" + args + "\"";
+#else
+    const std::string cmd = "\"" + self_exe + "\"" + args;
+#endif
+    std::printf( "[zones-selftest] reload phase: relaunching to reload the world\n" );
+    std::fflush( stdout );
+    const int child_rc = std::system( cmd.c_str() );
+    if( child_rc != 0 ) {
+        return zones_fail( 11, "la fase de recarga falló (código " + std::to_string( child_rc ) + ")" );
+    }
     std::printf( "RESULT: PASS\n" );
     std::fflush( stdout );
     return 0;
 }
 
+int zones_reload_fail( const std::string &reason )
+{
+    std::printf( "[zones-selftest] FAIL reload: %s\n", reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+int run_zones_phase2_impl( const std::string &user_dir, const std::string &expect )
+{
+    std::string err;
+    // Expected values from phase 1: key=value pairs separated by ';'.
+    std::map<std::string, std::vector<std::string>> want;
+    {
+        std::string field;
+        std::istringstream in( expect );
+        while( std::getline( in, field, ';' ) ) {
+            const std::size_t eq = field.find( '=' );
+            if( eq != std::string::npos ) {
+                want[field.substr( 0, eq )] = split_csv( field.substr( eq + 1 ) );
+            }
+        }
+    }
+    const auto num = [&want]( const std::string & key, std::size_t i ) -> long long {
+        const auto it = want.find( key );
+        if( it == want.end() || i >= it->second.size() ) {
+            throw std::runtime_error( "--expect-zones sin '" + key + "[" + std::to_string( i ) + "]'" );
+        }
+        return std::stoll( it->second[i] );
+    };
+    const auto pos_of = [&num]( const std::string & key, std::size_t first ) {
+        return tripoint_abs_ms( static_cast<int>( num( key, first ) ), static_cast<int>( num( key,
+                                first + 1 ) ), static_cast<int>( num( key, first + 2 ) ) );
+    };
+    const auto ter_of = [&want]( const std::string & key ) {
+        const auto it = want.find( key );
+        return ter_str_id( it == want.end() || it->second.size() < 4 ? std::string() : it->second[3] );
+    };
+    const int expected_turn = static_cast<int>( num( "turn", 0 ) );
+    const tripoint_abs_ms m0_pos = pos_of( "m0", 0 );
+    const ter_str_id m0_ter = ter_of( "m0" );
+    const tripoint_abs_ms mb_pos = pos_of( "mB", 0 );
+    const ter_str_id mb_ter = ter_of( "mB" );
+    const tripoint_abs_sm b_origin( static_cast<int>( num( "borigin", 0 ) ),
+                                    static_cast<int>( num( "borigin", 1 ) ), static_cast<int>( num( "borigin", 2 ) ) );
+    const int b_size = static_cast<int>( num( "bsize", 0 ) );
+    const int b_disk = static_cast<int>( num( "bdisk", 0 ) );
+    const int a0_id = static_cast<int>( num( "a0", 0 ) );
+    const tripoint_abs_ms a0_pos = pos_of( "a0", 1 );
+    const int ab_id = static_cast<int>( num( "aB", 0 ) );
+    const tripoint_abs_ms ab_pos = pos_of( "aB", 1 );
+    const server_zone::id_counters ids_at_save{ static_cast<int>( num( "ids", 0 ) ),
+            static_cast<int>( num( "ids", 1 ) ), num( "ids", 2 ) };
+    const std::int64_t late_uid = num( "late", 0 );
+
+    // A. Boot the saved world (existing world: the engine loads it).
+    if( !boot( "ZonesSelfTest", user_dir, false, err ) ) {
+        return zones_reload_fail( err );
+    }
+    if( !server_zone::init( err ) ) {
+        return zones_reload_fail( "server_zone::init: " + err );
+    }
+    const int loaded_turn = to_turn<int>( calendar::turn );
+    if( loaded_turn != expected_turn ) {
+        return zones_reload_fail( "calendar::turn cargado " + std::to_string( loaded_turn ) +
+                                  " != guardado " + std::to_string( expected_turn ) );
+    }
+    const server_zone::id_counters ids_loaded = server_zone::peek_ids();
+    if( ids_loaded.next_npc_id < ids_at_save.next_npc_id ||
+        ids_loaded.next_mission_id < ids_at_save.next_mission_id ||
+        ids_loaded.next_item_uid < ids_at_save.next_item_uid ) {
+        return zones_reload_fail( "los contadores leídos de master.gsav (" + ids_str( ids_loaded ) +
+                                  ") son menores que al guardar (" + ids_str( ids_at_save ) + ")" );
+    }
+
+    // B. Zone 0 as the engine loaded it: its avatar, its marker terrain and
+    // its marker zombie (saved in the anchor's avatar file, active_monsters).
+    {
+        const avatar &u = get_avatar();
+        if( u.name != placeholder_avatar_name || u.getID().get_value() != a0_id || u.pos_abs() != a0_pos ||
+            !get_map().inbounds( u.pos_abs() ) ) {
+            return zones_reload_fail( "el avatar de la zona 0 cargado es '" + u.name + "' id=" + std::to_string(
+                                          u.getID().get_value() ) + " en " + pos_str( u.pos_abs() ) + ", se esperaba id=" +
+                                      std::to_string( a0_id ) + " en " + pos_str( a0_pos ) + " dentro del mapa" );
+        }
+    }
+    map &here0 = get_map();
+    if( !here0.inbounds( m0_pos ) ) {
+        return zones_reload_fail( "el marcador de la zona 0 " + pos_str( m0_pos ) +
+                                  " está fuera del mapa cargado" );
+    }
+    const ter_id m0_loaded = here0.ter( here0.get_bub( m0_pos ) );
+    if( !m0_ter.is_valid() || m0_loaded != m0_ter.id() ) {
+        return zones_reload_fail( "el terreno del marcador de la zona 0 en " + pos_str( m0_pos ) + " es '" +
+                                  m0_loaded.id().str() + "', se esperaba '" + m0_ter.str() + "'" );
+    }
+    std::optional<tripoint_abs_ms> z0_marker_at;
+    const int z0_marker_n = tracked_named( zone0_marker_name, &z0_marker_at );
+    if( z0_marker_n != 1 || !z0_marker_at || *z0_marker_at != m0_pos ) {
+        return zones_reload_fail( "el zombi marcador de la zona 0 aparece " + std::to_string( z0_marker_n ) +
+                                  " veces (esperado exactamente 1 en " + pos_str( m0_pos ) + ")" );
+    }
+    const int zone0_live = bubble_monster_count();
+
+    // C. The zone avatars, from disk; the largest ids in them.
+    const std::string avatar_file = zones_avatar_file( user_dir );
+    std::string avatar_text;
+    {
+        std::ifstream in( std::filesystem::u8path( avatar_file ), std::ios::binary );
+        if( !in ) {
+            return zones_reload_fail( "falta el archivo de avatares de zona '" + avatar_file + "'" );
+        }
+        avatar_text.assign( std::istreambuf_iterator<char>( in ), std::istreambuf_iterator<char>() );
+    }
+    const JsonValue avatars_root = json_loader::from_string( avatar_text );
+    saved_ids file_max;
+    scan_saved_ids( avatars_root, std::string(), file_max );
+    std::optional<JsonValue> zone_b_avatar;
+    {
+        JsonObject root = avatars_root.get_object();
+        root.allow_omitted_members();
+        for( const JsonValue entry : root.get_array( "zones" ) ) {
+            JsonObject o = entry.get_object();
+            o.allow_omitted_members();
+            if( o.get_string( "label" ) == "zoneB" ) {
+                zone_b_avatar = o.get_member( "avatar" );
+            }
+        }
+    }
+    if( !zone_b_avatar ) {
+        return zones_reload_fail( "el archivo de avatares '" + avatar_file + "' no tiene la zona B" );
+    }
+
+    // D. Zone B's creatures on disk, before zone B exists: the hordes of its
+    // submaps (read from the overmap files) hold all of them, the marker once.
+    const horde_count disk = hordes_in( b_origin, b_size, zone_b_marker_name );
+    if( disk.named != 1 || disk.entities != b_disk ) {
+        return zones_reload_fail( "en disco las hordas de los submapas de la zona B tienen " +
+                                  std::to_string( disk.entities ) + " criaturas (esperado " + std::to_string( b_disk ) +
+                                  ") y el zombi marcador de B " + std::to_string( disk.named ) +
+                                  " veces (esperado 1): el guardado perdió o duplicó criaturas de la zona B" );
+    }
+
+    // E. Ruling 2: counters above every id in the avatar file, BEFORE any zone.
+    server_zone::raise_ids( server_zone::id_counters{ file_max.character + 1, file_max.mission + 1,
+                            file_max.item + 1 } );
+    const server_zone::id_counters ids_raised = server_zone::peek_ids();
+    if( ids_raised.next_npc_id <= file_max.character || ids_raised.next_mission_id <= file_max.mission ||
+        ids_raised.next_item_uid <= file_max.item || file_max.item < late_uid ) {
+        return zones_reload_fail( "los contadores (" + ids_str( ids_raised ) +
+                                  ") no superan los ids del archivo de avatares (character=" + std::to_string(
+                                      file_max.character ) + " mission=" + std::to_string( file_max.mission ) + " item_uid=" +
+                                  std::to_string( file_max.item ) + ", item tardío " + std::to_string( late_uid ) +
+                                  "): se repetirían ids (Ruling 2)" );
+    }
+
+    // F. Recreate zone B centred where it was, with its saved avatar.
+    const tripoint_abs_sm b_centre = b_origin + point( HALF_MAPSIZE, HALF_MAPSIZE );
+    const tripoint_abs_ms b_request = project_to<coords::sm>( ab_pos ) == b_centre ? ab_pos :
+                                      project_to<coords::ms>( b_centre ) + tripoint_rel_ms( SEEX / 2, SEEY / 2, 0 );
+    const server_zone::zone_id zb = server_zone::create( "zoneB", b_request, err );
+    if( zb < 0 ) {
+        return zones_reload_fail( "recrear la zona B falló: " + err );
+    }
+    std::string b_name;
+    int b_id = 0;
+    tripoint_abs_ms b_avatar_pos;
+    bool b_in_map = false;
+    tripoint_abs_sm b_origin_now;
+    ter_id mb_loaded;
+    std::optional<tripoint_abs_ms> b_marker_at;
+    int b_marker_n = 0;
+    int b_has_zone0_marker = 0;
+    int b_live = 0;
+    horde_count b_left;
+    {
+        server_zone::zone_scope s( zb );
+        avatar &u = get_avatar();
+        u = avatar();
+        u.deserialize( zone_b_avatar->get_object() );
+        b_name = u.name;
+        b_id = u.getID().get_value();
+        b_avatar_pos = u.pos_abs();
+        map &here = get_map();
+        b_in_map = here.inbounds( b_avatar_pos );
+        b_origin_now = here.get_abs_sub();
+        mb_loaded = here.inbounds( mb_pos ) ? here.ter( here.get_bub( mb_pos ) ) :
+                    ter_str_id::NULL_ID().id();
+        b_marker_n = tracked_named( zone_b_marker_name, &b_marker_at );
+        b_has_zone0_marker = tracked_named( zone0_marker_name );
+        b_live = bubble_monster_count();
+        b_left = hordes_in( b_origin, b_size, zone_b_marker_name );
+    }
+    const int zone0_has_b_marker = tracked_named( zone_b_marker_name );
+    if( b_name != "zoneB" || b_id != ab_id || b_avatar_pos != ab_pos || !b_in_map ) {
+        return zones_reload_fail( "el avatar recargado de la zona B es '" + b_name + "' id=" +
+                                  std::to_string( b_id ) + " en " + pos_str( b_avatar_pos ) + " (en el mapa: " +
+                                  ( b_in_map ? "sí" : "no" ) + "), se esperaba 'zoneB' id=" + std::to_string( ab_id ) +
+                                  " en " + pos_str( ab_pos ) );
+    }
+    if( b_origin_now != b_origin ) {
+        return zones_reload_fail( "la burbuja recreada de la zona B empieza en " + sub_str( b_origin_now ) +
+                                  ", en la fase 1 en " + sub_str( b_origin ) );
+    }
+    if( !mb_ter.is_valid() || mb_loaded != mb_ter.id() ) {
+        return zones_reload_fail( "el terreno del marcador de la zona B en " + pos_str( mb_pos ) + " es '" +
+                                  mb_loaded.id().str() + "', se esperaba '" + mb_ter.str() + "'" );
+    }
+    if( b_marker_n != 1 || !b_marker_at || *b_marker_at != mb_pos || zone0_has_b_marker != 0 ||
+        b_has_zone0_marker != 0 || b_left.named != 0 ) {
+        return zones_reload_fail( "el zombi marcador de la zona B aparece " + std::to_string( b_marker_n ) +
+                                  " veces en B (en " + ( b_marker_at ? pos_str( *b_marker_at ) : std::string( "-" ) ) +
+                                  ", esperado exactamente 1 en " + pos_str( mb_pos ) + "), " + std::to_string(
+                                      zone0_has_b_marker ) + " en la zona 0, " + std::to_string( b_left.named ) +
+                                  " aún en hordas; el de la zona 0 aparece " + std::to_string( b_has_zone0_marker ) +
+                                  " veces en B" );
+    }
+    // Every saved creature of B left the hordes (none lost on the load side);
+    // the zone may hold more (create() also spawns the submaps' mongroups).
+    if( b_left.entities != 0 || b_live < b_disk ) {
+        return zones_reload_fail( "la zona B recreada tiene " + std::to_string( b_live ) +
+                                  " monstruos y quedan " + std::to_string( b_left.entities ) +
+                                  " entidades en las hordas de sus submapas (en disco había " + std::to_string( b_disk ) +
+                                  ")" );
+    }
+
+    // G. Ids after the reload: avatars, their items, active NPCs and one new
+    // NPC, item and mission per zone are all distinct, and the new ones are
+    // above every id saved in the avatar file (Ruling 2).
+    std::vector<zone_ids> all_ids;
+    std::vector<std::int64_t> avatar_item_uids;
+    const auto collect_avatar_items = [&avatar_item_uids]() {
+        get_avatar().visit_items( [&avatar_item_uids]( item * it, item * ) {
+            avatar_item_uids.push_back( it->uid().get_value() );
+            return VisitResponse::NEXT;
+        } );
+    };
+    all_ids.push_back( collect_zone_ids( "zone0" ) );
+    collect_avatar_items();
+    {
+        server_zone::zone_scope s( zb );
+        all_ids.push_back( collect_zone_ids( "zoneB" ) );
+        collect_avatar_items();
+    }
+    std::map<int, std::string> seen_characters;
+    std::map<std::int64_t, std::string> seen_items;
+    for( const std::int64_t uid : avatar_item_uids ) {
+        if( uid != 0 && !seen_items.emplace( uid, "avatar item" ).second ) {
+            return zones_reload_fail( "item uid " + std::to_string( uid ) + " repetido entre avatares" );
+        }
+    }
+    if( seen_items.count( late_uid ) == 0 ) {
+        return zones_reload_fail( "el item tardío " + std::to_string( late_uid ) +
+                                  " no está en el avatar recargado de la zona B" );
+    }
+    std::size_t n_ids = 0;
+    for( const zone_ids &z : all_ids ) {
+        for( const std::pair<int, std::string> &c : z.characters ) {
+            const auto ins = seen_characters.emplace( c.first, c.second );
+            if( !ins.second ) {
+                return zones_reload_fail( "character_id " + std::to_string( c.first ) + " repetido: " +
+                                          ins.first->second + " y " + c.second );
+            }
+            ++n_ids;
+        }
+        if( z.characters.back().first <= file_max.character ) {
+            return zones_reload_fail( "el NPC nuevo recibió el character_id " + std::to_string(
+                                          z.characters.back().first ) + " <= " + std::to_string( file_max.character ) +
+                                      " ya guardado (Ruling 2)" );
+        }
+        for( const std::int64_t uid : z.item_uids ) {
+            if( uid == 0 ) {
+                continue;
+            }
+            const auto ins = seen_items.emplace( uid, "new item" );
+            if( !ins.second ) {
+                return zones_reload_fail( "item uid " + std::to_string( uid ) + " repetido: " + ins.first->second +
+                                          " y un item nuevo (Ruling 2)" );
+            }
+            if( uid <= file_max.item ) {
+                return zones_reload_fail( "un item nuevo recibió el uid " + std::to_string( uid ) + " <= " +
+                                          std::to_string( file_max.item ) + " ya guardado (Ruling 2)" );
+            }
+            ++n_ids;
+        }
+        for( const int mid : z.mission_ids ) {
+            if( mid <= file_max.mission ) {
+                return zones_reload_fail( "una misión nueva recibió el id " + std::to_string( mid ) + " <= " +
+                                          std::to_string( file_max.mission ) + " (Ruling 2)" );
+            }
+        }
+    }
+
+    std::printf( "[zones-selftest] reload OK turn=%d zones=%d markers=2 | zone0: avatar id=%d at %s, "
+                 "%s at %s, marker zombie x1 (live=%d, phase1=%lld) | zoneB: avatar id=%d at %s, %s at %s, "
+                 "marker zombie x1, on disk %d creatures in its submaps' hordes -> live=%d hordes_left=%d | "
+                 "ids: loaded %s, avatar file max character=%d item_uid=%lld (late item %lld) mission=%d, "
+                 "raised %s, %zu new/loaded ids distinct\n", loaded_turn, server_zone::count(), a0_id,
+                 pos_str( a0_pos ).c_str(), m0_ter.c_str(), pos_str( m0_pos ).c_str(), zone0_live,
+                 num( "z0live", 0 ), b_id, pos_str( b_avatar_pos ).c_str(), mb_ter.c_str(),
+                 pos_str( mb_pos ).c_str(), disk.entities, b_live, b_left.entities, ids_str( ids_loaded ).c_str(),
+                 file_max.character, static_cast<long long>( file_max.item ), static_cast<long long>( late_uid ),
+                 file_max.mission, ids_str( ids_raised ).c_str(), n_ids );
+    std::fflush( stdout );
+    shutdown();
+    return 0;
+}
+
 } // namespace
+
+int run_zones_selftest_phase2( const std::string &user_dir, const std::string &expect )
+{
+    try {
+        return run_zones_phase2_impl( user_dir, expect );
+    } catch( const std::exception &e ) {
+        return zones_reload_fail( std::string( "excepción: " ) + e.what() );
+    }
+}
 
 int run_zones_selftest( const std::string &user_dir, const std::string &self_exe )
 {

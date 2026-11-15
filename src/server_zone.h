@@ -84,6 +84,29 @@ struct id_counters {
 };
 // Reads the counters of `g` without consuming any id. Requires `g`.
 id_counters peek_ids();
+// Raises the counters of `g` field by field to at least `at_least` (never
+// lowers them, consumes no id). Ruling 2: after a reload, call it with g =
+// zone 0 and the maximum ids found in the saved files that the engine does not
+// account for (zone avatar files) plus one, BEFORE creating any zone.
+void raise_ids( const id_counters &at_least );
+
+// Saves the shared world with every zone alive (Task 4). Must be called with
+// g = zone 0 outside any zone_scope. With only zone 0 it is exactly
+// game::save(). With several zones, each other zone first leaves its reality
+// bubble the way game::place_player_overmap() does (pending horde entities of
+// its submaps are materialised first, then NPCs unloaded, monsters despawned
+// into the overmap hordes, vehicles dropped from its caches, submaps saved
+// into MAPBUFFER); then zone 0 runs game::save() (its avatar file with zone
+// 0's active monsters, master.gsav with the shared id counters, overmaps with
+// the hordes, MAPBUFFER); then every other zone reloads its bubble from the
+// storage just written, reloads its NPCs and takes its monsters back from the
+// hordes of its submaps. Why the round trip: game::save() ends in
+// MAPBUFFER.save(), which frees every submap outside get_map() (zone 0's
+// bubble), i.e. the submaps the other zones' maps point to; and the engine
+// keeps a bubble's active monsters only in the avatar file of the game being
+// saved. Zone avatars are NOT saved here (accounts: delivery 2).
+// Returns false and fills `err` on failure; the zones are reloaded in any case.
+bool save_all( std::string &err );
 
 // World weather across zones (game::weather is per instance and computed at
 // the zone avatar's position, with its own random change times, so zones

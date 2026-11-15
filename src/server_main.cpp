@@ -136,7 +136,8 @@ static void print_usage( const char *prog ) {
     printf( "  --user-dir          Engine user/save directory (default: ./server_user_dir/)\n" );
     printf( "  --headless-selftest Boot the engine headless, run the gate checks and exit\n" );
     printf( "  --world-selftest    Boot headless, run 180 world turns (zombie test) and exit\n" );
-    printf( "  --zones-selftest    Boot headless, run the multi-zone gate checks and exit\n" );
+    printf( "  --zones-selftest    Boot headless, run the multi-zone gate checks (save and reload\n"
+            "                      of two zones in a child process included) and exit\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -191,8 +192,10 @@ int main( int argc, char *argv[] ) {
     bool selftest_phase2 = false;
     bool world_selftest = false;
     bool zones_selftest = false;
+    bool zones_phase2 = false;
     int expect_turn = 0;
     std::string expect_marker;
+    std::string expect_zones;
 
     for( int i = 1; i < argc; ++i ) {
         if( std::strcmp( argv[i], "--port" ) == 0 && i + 1 < argc ) {
@@ -231,6 +234,12 @@ int main( int argc, char *argv[] ) {
             world_selftest = true;
         } else if( std::strcmp( argv[i], "--zones-selftest" ) == 0 ) {
             zones_selftest = true;
+        } else if( std::strcmp( argv[i], "--zones-selftest-phase2" ) == 0 ) {
+            // Internal: launched by --zones-selftest itself.
+            zones_phase2 = true;
+        } else if( std::strcmp( argv[i], "--expect-zones" ) == 0 && i + 1 < argc ) {
+            // Internal (phase 2 of --zones-selftest): key=value pairs separated by ';'.
+            expect_zones = argv[++i];
         } else if( std::strcmp( argv[i], "--expect-turn" ) == 0 && i + 1 < argc ) {
             expect_turn = std::atoi( argv[++i] );
         } else if( std::strcmp( argv[i], "--expect-marker" ) == 0 && i + 1 < argc ) {
@@ -254,10 +263,12 @@ int main( int argc, char *argv[] ) {
         user_dir += '/';
     }
 
-    if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest ) {
+    if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ) {
         int rc = 0;
         if( selftest_phase2 ) {
             rc = server_headless::run_selftest_phase2( user_dir, expect_turn, expect_marker );
+        } else if( zones_phase2 ) {
+            rc = server_headless::run_zones_selftest_phase2( user_dir, expect_zones );
         } else if( headless_selftest ) {
             rc = server_headless::run_selftest( user_dir, argv[0] );
         } else if( zones_selftest ) {

@@ -27,7 +27,9 @@ extern const char *const placeholder_avatar_name;
 bool boot( const std::string &world_name, const std::string &user_dir, bool create_if_missing,
            std::string &err );
 
-// Saves map, overmaps, MAPBUFFER, calendar and the placeholder avatar.
+// Saves map, overmaps, MAPBUFFER, calendar and the placeholder avatar. With
+// several server_zone zones alive it calls server_zone::save_all() instead
+// (with one zone, or without server_zone, it is game::save() as before).
 bool save_world( std::string &err );
 
 // Releases the engine. Safe to call even if boot() was never called.
@@ -84,10 +86,20 @@ int run_world_selftest( const std::string &user_dir );
 // the anchor game as zone 0 and checks that a second game instance (zone B)
 // can be created far away without losing the active world, that zone_scope
 // swaps `g` and restores it (also on exceptions), and that destroying and
-// recreating zone B returns its creatures exactly once. `self_exe` is for the
-// child-process reload phase (added by Task 4 of the delivery-1 plan).
-// Returns 0 on PASS.
+// recreating zone B returns its creatures exactly once, then (step 11) places
+// a persistence marker per zone, writes the zone avatars to
+// `<user_dir>zones_selftest_avatars.json`, saves with server_zone::save_all(),
+// shuts down and relaunches `self_exe` with --zones-selftest-phase2 to reload
+// the world in a fresh process. Returns 0 on PASS (the child's result included).
 int run_zones_selftest( const std::string &user_dir, const std::string &self_exe );
+
+// Phase 2 of the multi-zone gate (child process): boots the saved
+// "ZonesSelfTest" world, raises the id counters above the ids in the saved
+// avatar file (Ruling 2), recreates zone B with its saved avatar and checks,
+// against the values in `expect` (key=value pairs separated by ';', written by
+// phase 1), the calendar, both terrain markers, both marker zombies exactly
+// once, both avatars and that new ids do not collide with saved ones.
+int run_zones_selftest_phase2( const std::string &user_dir, const std::string &expect );
 
 // Building blocks of the new-world bootstrap, shared with server_zone.
 // Need a booted engine; they use the current `g`.
