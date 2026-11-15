@@ -103,16 +103,29 @@ weather_policy get_weather_policy();
 // buffers (the monster-sound list, as sounds::get_monster_sounds() reports
 // it) and dropped instead of letting the next zone consume it. Counted only
 // when there are several zones. Process lifetime totals.
+// Also counts the weather-change side effects step_all() replays in the zones
+// that receive the anchor's weather under copy_anchor (cache invalidations
+// when sight_penalty changes, EOC reactivations when the weather type changes).
 struct boundary_stats {
     std::int64_t boundaries = 0;
     std::int64_t boundaries_with_sounds = 0;
     std::int64_t sound_events_dropped = 0;
+    std::int64_t weather_sight_replays = 0;
+    std::int64_t weather_eoc_reactivations = 0;
 };
 boundary_stats get_boundary_stats();
 
 // Number of registered zones (0 before init()).
 int count();
-// The game of zone `id`, or nullptr if there is no such zone.
+// The game of zone `id`, or nullptr if there is no such zone. A raw,
+// non-owning pointer that is valid until the zone is destroyed (or
+// release_all()); the game may be PARKED (not the one in `g`). Use it only to
+// identify the zone (e.g. compare with g.get()). NEVER assign ids through it
+// (assign_npc_id(), assign_mission_id(), assign_item_uid(), creating NPCs or
+// items through it): a parked game holds a stale copy of the id counters
+// (they travel with `g`) and would hand out ids that already exist. Ids are
+// assigned only through `g`, i.e. inside a zone_scope on that zone. The same
+// applies to anything else reached through the engine's `g`-based accessors.
 game *get( zone_id id );
 
 // Frees every zone other than 0 WITHOUT unloading or saving anything, puts the

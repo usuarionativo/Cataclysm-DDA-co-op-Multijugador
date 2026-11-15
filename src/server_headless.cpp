@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,8 @@
 #include "item.h"
 #include "json.h"
 #include "json_loader.h"
+#include "level_cache.h"
+#include "lightmap.h"
 #include "line.h"
 #include "map.h"
 #include "map_scale_constants.h"
@@ -57,8 +60,10 @@
 #include "type_id.h"
 #include "units.h"
 #include "visitable.h"
+#include "vpart_position.h"
 #include "weather.h"
 #include "weather_gen.h"
+#include "weather_type.h"
 #include "worldfactory.h"
 
 static const mod_id MOD_INFORMATION_dda( "dda" );
@@ -1702,6 +1707,87 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                  "zoneB perturbed: per_zone 1 turn -> zone0={%s} zoneB={%s} (differ) ; copy_anchor 1 turn "
                  "-> equal {%s}\n", w0_pz.str().c_str(), wb_pz.str().c_str(), wb_ca.str().c_str() );
     std::fflush( stdout );
+
+    // 10b. Weather-change side effects in a zone that copies the anchor's
+    // weather. The engine's update_weather() dirties the transparency/seen
+    // caches when sight_penalty changes and reactivates EOCs when the type
+    // changes; under copy_anchor zone B never runs that branch itself, so
+    // step_all() must replay it. Observable: the transparency cache of zone B
+    // at an outdoor open tile far from its avatar (open air * sight_penalty)
+    // must follow the new weather after one step_all(); plus the server's own
+    // replay counters.
+    {
+        const weather_type_id old_type = get_weather().weather_id;
+        const weather_type_id fog( "fog" );
+        const weather_type_id sunny( "sunny" );
+        const weather_type_id target = old_type.is_valid() &&
+                                       old_type->sight_penalty == fog->sight_penalty ? sunny : fog;
+        std::optional<tripoint_bub_ms> ref;
+        float ref_before = 0.0f;
+        {
+            server_zone::zone_scope s( zb2 );
+            map &here = get_map();
+            const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+            for( int x = 0; x < MAPSIZE_X && !ref; ++x ) {
+                for( int y = 0; y < MAPSIZE_Y && !ref; ++y ) {
+                    const tripoint_bub_ms p( x, y, u_pos.z() );
+                    if( rl_dist( p, u_pos ) >= 30 && here.is_outside( p ) && here.ter( p ).obj().transparent &&
+                        here.furn( p ).obj().transparent && !here.has_field_at( p ) && !here.veh_at( p ) ) {
+                        ref = p;
+                    }
+                }
+            }
+            if( ref ) {
+                ref_before = here.get_cache_ref( ref->z() ).transparency_cache[ref->x()][ref->y()];
+            }
+        }
+        if( !ref ) {
+            return zones_fail( 10, "no hay casilla exterior despejada en la zona B para la prueba de cachés" );
+        }
+        const server_zone::boundary_stats stats_before = server_zone::get_boundary_stats();
+        {
+            weather_manager &w = get_weather();
+            w.weather_override = target;
+            w.nextweather = calendar::turn;
+        }
+        reset_zone_b_avatar();
+        if( !server_zone::step_all() ) {
+            return zones_fail( 10, "step_all() devolvió false (cambio de clima forzado)" );
+        }
+        get_weather().weather_override = WEATHER_NULL;
+        const weather_type_id zone0_type = get_weather().weather_id;
+        weather_type_id zone_b_type;
+        float ref_after = 0.0f;
+        {
+            server_zone::zone_scope s( zb2 );
+            zone_b_type = get_weather().weather_id;
+            ref_after = get_map().get_cache_ref( ref->z() ).transparency_cache[ref->x()][ref->y()];
+        }
+        const server_zone::boundary_stats stats_after = server_zone::get_boundary_stats();
+        const float expected = LIGHT_TRANSPARENCY_OPEN_AIR * target->sight_penalty;
+        const std::string detail = "zone0 " + old_type.str() + " -> " + zone0_type.str() + ", zoneB -> " +
+                                   zone_b_type.str() + ", zoneB transparency at (" + std::to_string( ref->x() ) + "," +
+                                   std::to_string( ref->y() ) + ") " + std::to_string( ref_before ) + " -> " +
+                                   std::to_string( ref_after ) + " (expected " + std::to_string( expected ) +
+                                   "), replays sight " + std::to_string( stats_after.weather_sight_replays -
+                                           stats_before.weather_sight_replays ) + " eoc " +
+                                   std::to_string( stats_after.weather_eoc_reactivations -
+                                                   stats_before.weather_eoc_reactivations );
+        if( zone0_type != target || zone_b_type != target ) {
+            return zones_fail( 10, "el cambio de clima forzado no llegó a las dos zonas: " + detail );
+        }
+        if( std::abs( ref_after - expected ) > expected * 1e-4f ) {
+            return zones_fail( 10, "los cachés de transparencia de la zona B no siguieron el cambio de "
+                               "sight_penalty: " + detail );
+        }
+        if( stats_after.weather_eoc_reactivations <= stats_before.weather_eoc_reactivations ) {
+            return zones_fail( 10, "process_reactivate() no se ejecutó en la zona B al cambiar el clima: " +
+                               detail );
+        }
+        std::printf( "[zones-selftest] step 10b/10 OK weather change side effects replayed in zoneB: %s\n",
+                     detail.c_str() );
+        std::fflush( stdout );
+    }
 
     shutdown();
     std::printf( "RESULT: PASS\n" );

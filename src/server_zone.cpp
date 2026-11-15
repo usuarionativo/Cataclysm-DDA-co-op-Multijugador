@@ -16,6 +16,7 @@
 #include "calendar.h"
 #include "coordinates.h"
 #include "creature_tracker.h"
+#include "effect_on_condition.h"
 #include "faction.h"
 #include "game.h"
 #include "json.h"
@@ -100,8 +101,12 @@ std::uint64_t registry_generation = 1;
 weather_policy current_weather_policy = weather_policy::copy_anchor;
 boundary_stats stats;
 
-// Takes the id counters out of the game in `g`: consumes one id of each kind,
-// so the returned values are the first ids nobody has received yet.
+// Reads the id counters of the game in `g` through the public assign_*()
+// calls. The values returned have NOT been given to anybody: they are the next
+// ids of the sequence, and the caller hands them on (give_ids()) as the next
+// ids of the entering game (or back to the same game in peek_ids()). Only the
+// stale copy left in the leaving game is incremented; the sequence itself has
+// no gap.
 id_counters take_ids()
 {
     id_counters c;
@@ -130,8 +135,11 @@ void give_ids( const id_counters &c )
 // and only one game is in `g` at a time (single thread), so the counters of
 // the game in `g` are the authoritative ones and the counters of parked games
 // are stale and never read. On every switch the leaving game's counters are
-// taken (consuming one id of each kind, a harmless gap) and given to the
-// entering game. Ids are then unique across all the zones alive in the
+// read (take_ids()) and given unchanged to the entering game, so the entering
+// game's next ids are exactly the ones the leaving game would have handed out
+// next: the sequence has NO gaps (take_ids() only advances the leaving game's
+// copy, which is stale from then on and overwritten when that game is entered
+// again). Ids are then unique across all the zones alive in the
 // process, with no ranges and no limit on the number of zones.
 // Restart (Ruling 2): outside any zone_scope `g` is zone 0, so the counters
 // that game::serialize_master() writes to master.gsav are the shared ones,
@@ -199,9 +207,22 @@ weather_snapshot take_weather()
     return s;
 }
 
-void apply_weather( const weather_snapshot &s )
+// Copies the snapshot into the weather of the zone in `g`. With
+// `replay_change_effects`, if this changes the zone's weather type it also
+// runs, in this zone, the side effects that weather_manager::update_weather()
+// (weather.cpp:1058-1066) runs when the type changes, which the zone never
+// runs itself under copy_anchor (it always receives the anchor's future
+// nextweather, so its update_weather() never takes the recompute branch):
+//  - sight_penalty changed: transparency caches dirty on every z level and
+//    seen cache dirty (same calls, same arguments as the engine);
+//  - weather type changed (weather_changed): effect_on_conditions::
+//    process_reactivate(), the no-argument version, which uses this zone's
+//    get_avatar() and g->inactive/queued global EOCs, as in the engine.
+// sfx::do_ambient() and the distraction query are UI only and not replayed.
+void apply_weather( const weather_snapshot &s, bool replay_change_effects )
 {
     weather_manager &w = get_weather();
+    const weather_type_id previous = w.weather_id;
     w.temperature = s.temperature;
     w.lightning_active = s.lightning_active;
     w.weather_id = s.weather_id;
@@ -214,6 +235,20 @@ void apply_weather( const weather_snapshot &s )
     w.windspeed_override = s.windspeed_override;
     w.weather_override = s.weather_override;
     w.nextweather = s.nextweather;
+    if( !replay_change_effects || previous == s.weather_id ) {
+        return;
+    }
+    if( previous.is_valid() && s.weather_id.is_valid() &&
+        previous->sight_penalty != s.weather_id->sight_penalty ) {
+        map &here = get_map();
+        for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; z++ ) {
+            here.set_transparency_cache_dirty( z );
+        }
+        here.set_seen_cache_dirty( tripoint_bub_ms::zero );
+        ++stats.weather_sight_replays;
+    }
+    effect_on_conditions::process_reactivate();
+    ++stats.weather_eoc_reactivations;
 }
 
 // sounds:: keeps its buffers in file-static globals keyed by bubble
@@ -507,13 +542,13 @@ bool step_all()
         // engine does on a zone's first turn (g->new_game -> set_nextweather()
         // at this zone's avatar position).
         if( copy_weather ) {
-            apply_weather( *anchor_weather );
+            apply_weather( *anchor_weather, true );
         }
         if( !server_world::process_zone() ) {
             keep_running = false;
         }
         if( copy_weather ) {
-            apply_weather( *anchor_weather );
+            apply_weather( *anchor_weather, false );
         }
         if( id == 0 ) {
             anchor_weather = take_weather();
