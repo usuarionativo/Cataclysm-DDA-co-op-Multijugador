@@ -287,7 +287,7 @@ void draw_custom_explosion_curses( game &g,
 #if defined(TILES)
 void explosion_handler::draw_explosion( const tripoint_bub_ms &p, const int r, const nc_color &col )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }
@@ -333,7 +333,7 @@ void explosion_handler::draw_explosion( const tripoint_bub_ms &p, const int r, c
 void explosion_handler::draw_custom_explosion(
     const std::map<tripoint_bub_ms, nc_color> &all_area, const std::optional<std::string> &tile_id )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }
@@ -510,7 +510,7 @@ void draw_bullet_curses( map &m, const tripoint_bub_ms &t, const char bullet,
 void game::draw_bullet( const tripoint_bub_ms &t, const int /*i*/,
                         const std::vector<tripoint_bub_ms> &/*trajectory*/, const char bullet )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }
@@ -590,7 +590,7 @@ void draw_hit_mon_curses( const tripoint_bub_ms &center, const monster &m, const
 #if defined(TILES)
 void game::draw_hit_mon( const tripoint_bub_ms &p, const monster &m, const bool dead )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }
@@ -624,7 +624,7 @@ void draw_hit_player_curses( const game &/* g */, const Character &p, const int 
 #if defined(TILES)
 void game::draw_hit_player( const Character &p, const int dam ) const
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }
@@ -895,7 +895,7 @@ void game::draw_async_anim( const tripoint_bub_ms &p, const std::string &tile_id
 {
     const map &here = get_map();
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // avoid segfault from null tilecontext in tests
         return;
     }

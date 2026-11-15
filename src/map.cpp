@@ -7505,7 +7505,7 @@ void map::update_visibility_cache( const int zlev )
     }
 
 #if defined(TILES)
-    if( !test_mode ) {
+    if( !ui_disabled() ) {
         // Mark cata_tiles draw caches as dirty
         tilecontext->set_draw_cache_dirty();
     }
@@ -10480,7 +10480,7 @@ void map::build_map_cache( const int zlev, bool skip_lightmap )
         player_prev_range = sr;
         camera_cache_dirty = true;
 #if defined(TILES)
-        if( !test_mode ) {
+        if( !ui_disabled() ) {
             // Mark cata_tiles draw caches as dirty
             tilecontext->set_draw_cache_dirty();
         }

@@ -478,7 +478,7 @@ std::vector<const recipe *> recipe_subset::search(
     ctxt.register_action( "QUIT" );
     std::chrono::steady_clock::time_point next_input_check = std::chrono::steady_clock::now();
     for( const recipe *r : recipes ) {
-        if( !test_mode && std::chrono::steady_clock::now() > next_input_check ) {
+        if( !ui_disabled() && std::chrono::steady_clock::now() > next_input_check ) {
             next_input_check = std::chrono::steady_clock::now() + std::chrono::milliseconds( 250 );
             if( ctxt.handle_input( 1 ) == "QUIT" ) {
                 return res;

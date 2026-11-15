@@ -385,7 +385,7 @@ bool catacurses::supports_256_colors()
 
 void input_manager::pump_events()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -412,7 +412,7 @@ void input_manager::pump_events()
 // ignoring preferred keyboard mode
 input_event input_manager::get_input_event( const keyboard_mode /*preferred_keyboard_mode*/ )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // input should be skipped in caller's code
         throw std::runtime_error( "input_manager::get_input_event called in test mode" );
     }

@@ -362,7 +362,7 @@ void ui_adaptor::redraw()
 
 void ui_adaptor::redraw_invalidated( )
 {
-    if( test_mode || ui_stack.empty() ) {
+    if( ui_disabled() || ui_stack.empty() ) {
         return;
     }
     // This boolean is needed when a debug error is thrown inside redraw_invalidated
@@ -498,7 +498,7 @@ void ui_adaptor::screen_resized()
 
 background_pane::background_pane()
 {
-    if( !test_mode ) {
+    if( !ui_disabled() ) {
         ui.on_screen_resize( []( ui_adaptor & ui ) {
             ui.position_from_window( catacurses::stdscr );
         } );

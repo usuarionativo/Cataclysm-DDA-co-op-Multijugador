@@ -2934,7 +2934,7 @@ void scrollingcombattext::add( const point &pos, direction p_oDir,
                                const std::string &p_sType )
 {
     // TODO: A non-hack
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     if( get_option<bool>( "ANIMATION_SCT" ) ) {

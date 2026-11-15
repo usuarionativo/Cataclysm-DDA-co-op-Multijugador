@@ -234,7 +234,7 @@ bool cleanup_at_end()
 
 void handle_key_blocking_activity()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     avatar &u = get_avatar();

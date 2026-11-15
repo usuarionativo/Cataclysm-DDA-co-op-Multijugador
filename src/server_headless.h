@@ -10,8 +10,9 @@
 class map;
 
 // Boots the full CDDA engine without any window or terminal UI, for the
-// dedicated co-op server. Relies on the engine's existing `test_mode` guard
-// and follows the init sequence of tests/test_main.cpp.
+// dedicated co-op server. Runs with `headless_mode` (cached_options.h: no
+// windows, sounds or menus; game rules unchanged), not with `test_mode`, and
+// follows the init sequence of tests/test_main.cpp.
 namespace server_headless
 {
 
@@ -113,6 +114,21 @@ int run_zones_selftest_phase2( const std::string &user_dir, const std::string &e
 // 140/120/90/60 tiles from zone 0: creatures present in both zones, terrain
 // mismatches, debug.log errors). Returns 0 once it ran to the end.
 int run_zones_measure( const std::string &user_dir );
+
+// headless_mode gate (--headless-mode-selftest): boots world
+// "HeadlessModeSelfTest" and checks, with headless_mode on and test_mode off,
+// that debugmsg only logs, query_yn returns its default answer, a uilist is
+// cancelled at once and logs an error, Character::dispose_item takes its normal
+// (non-test) path, the boot ran without test_mode and one world step completes;
+// then it relaunches `self_exe` with --headless-mode-selftest-legacy-boot to
+// measure the old test_mode boot (report only). A watchdog thread aborts the
+// process if a step blocks. Returns 0 on PASS.
+int run_headless_mode_selftest( const std::string &user_dir, const std::string &self_exe );
+
+// Child of --headless-mode-selftest: boots world "HeadlessModeSelfTestLegacy"
+// with test_mode (the old way) and writes the boot time in ms to
+// `<user_dir>headless_mode_legacy_boot.txt`. Returns 0 on success.
+int run_headless_mode_legacy_boot( const std::string &user_dir );
 
 // Building blocks of the new-world bootstrap, shared with server_zone.
 // Need a booted engine; they use the current `g`.

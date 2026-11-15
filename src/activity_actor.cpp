@@ -13467,7 +13467,7 @@ void zone_sort_activity_actor::do_turn( player_activity &act, Character &you )
     avatar *const av = you.as_avatar();
     const bool vp_active = av != nullptr && av->zone_sort_viewport.active;
     if( act.is_null() && !you.has_destination() && ( had_viewport || vp_active ) ) {
-        if( !test_mode ) {
+        if( !ui_disabled() ) {
             const int restore_zoom = vp_active ?
                                      av->zone_sort_viewport.saved_zoom : saved_zoom;
             g->set_zoom( restore_zoom );
@@ -13489,7 +13489,7 @@ void zone_sort_activity_actor::restore_viewport( Character &you )
     if( !viewport_was_active || !you.is_avatar() ) {
         return;
     }
-    if( !test_mode ) {
+    if( !ui_disabled() ) {
         g->set_zoom( viewport_saved_zoom );
         g->mark_main_ui_adaptor_resize();
     }
@@ -13530,7 +13530,7 @@ void zone_sort_activity_actor::stage_init( player_activity &, Character &you )
         vp.saved_zoom = viewport_saved_zoom;
         vp.bbox_min = bbox.min_corner;
         vp.bbox_max = bbox.max_corner;
-        if( !test_mode ) {
+        if( !ui_disabled() ) {
             g->set_zoom( target );
             g->mark_main_ui_adaptor_resize();
         }
@@ -14144,7 +14144,7 @@ void zone_sort_activity_actor::stage_do( player_activity &act, Character &you )
                                          bbox_w, bbox_h,
                                          TERRAIN_WINDOW_WIDTH, TERRAIN_WINDOW_HEIGHT,
                                          g->get_zoom(), viewport_saved_zoom );
-                    if( !test_mode ) {
+                    if( !ui_disabled() ) {
                         g->set_zoom( vp.target_zoom );
                         g->mark_main_ui_adaptor_resize();
                     }

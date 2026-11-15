@@ -2339,9 +2339,9 @@ bool advanced_inventory::query_charges( aim_location destarea, const advanced_in
         if( amount <= 0 ) {
             popup_getkey( _( "The destination is already full." ) );
         } else {
-            // In test_mode always use max possible
+            // Without UI (test_mode or headless_mode) always use max possible
             // TODO: maybe a way to provide a custom amount?
-            test_mode ? amount = possible_max : query_int( amount, false, popupmsg );
+            ui_disabled() ? amount = possible_max : query_int( amount, false, popupmsg );
         }
         if( amount <= 0 ) {
             return false;

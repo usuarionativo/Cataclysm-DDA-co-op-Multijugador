@@ -539,7 +539,7 @@ void realDebugmsg( const char *filename, const char *line, const char *funcname,
         }
     }
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 

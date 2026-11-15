@@ -13,6 +13,7 @@
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "catacharset.h"
+#include "debug.h"
 #include "game.h"
 #include "input.h"
 #include "memory_fast.h"
@@ -882,6 +883,17 @@ shared_ptr_fast<uilist_impl> uilist::create_or_get_ui()
 
 shared_ptr_fast<uilist_impl> uilist::query( bool loop, int timeout, bool allow_unfiltered_hotkeys )
 {
+    if( headless_mode ) {
+        // Headless server: nobody can answer a menu and waiting for input would
+        // stall the world loop (the cata_assert in init() is compiled out with
+        // NDEBUG and only covers test_mode). Cancel at once and log it.
+        ret = UILIST_CANCEL;
+        ret_act = "UILIST.QUIT";
+        ret_evt = input_event();
+        debugmsg( "uilist::query called in headless mode (menu \"%s\"); returning cancelled",
+                  remove_color_tags( title.empty() ? text : title ) );
+        return nullptr;
+    }
     input_context ctxt = create_main_input_context();
 
 #if defined(__ANDROID__)

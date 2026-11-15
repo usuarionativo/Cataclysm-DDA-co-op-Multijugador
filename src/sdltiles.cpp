@@ -532,7 +532,7 @@ void refresh_display()
     needupdate = false;
     lastupdate = GetTicks();
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -4017,7 +4017,7 @@ void input_manager::set_timeout( const int delay )
 
 void input_manager::pump_events()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -4032,7 +4032,7 @@ void input_manager::pump_events()
 // is simply a wrapper around this.
 input_event input_manager::get_input_event( const keyboard_mode preferred_keyboard_mode )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         // input should be skipped in caller's code
         throw std::runtime_error( "input_manager::get_input_event called in test mode" );
     }

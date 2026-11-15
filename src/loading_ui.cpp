@@ -217,7 +217,7 @@ static void update_state( const std::string &context, const std::string &step )
 
 void loading_ui::show( const std::string &context, const std::string &step )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     update_state( context, step );

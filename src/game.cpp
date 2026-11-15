@@ -412,7 +412,7 @@ static void achievement_attained( const achievement *a, bool achievements_enable
                  a->name() );
         std::string popup_option = get_option<std::string>( "ACHIEVEMENT_COMPLETED_POPUP" );
         bool show_popup;
-        if( test_mode || popup_option == "never" ) {
+        if( ui_disabled() || popup_option == "never" ) {
             show_popup = false;
         } else if( popup_option == "always" ) {
             show_popup = true;
@@ -3318,7 +3318,7 @@ void game::draw( ui_adaptor &ui )
 {
     map &here = get_map();
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -6481,7 +6481,7 @@ void game::try_activate_zone_sort_viewport()
     u.zone_sort_viewport.target_zoom = target;
     u.zone_sort_viewport.bbox_min = bbox.min_corner;
     u.zone_sort_viewport.bbox_max = bbox.max_corner;
-    if( !test_mode ) {
+    if( !ui_disabled() ) {
         set_zoom( target );
         mark_main_ui_adaptor_resize();
     }

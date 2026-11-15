@@ -1,6 +1,7 @@
 #include "server_headless.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +59,7 @@
 #include "mtype.h"
 #include "npc.h"
 #include "options.h"
+#include "output.h"
 #include "overmap.h"
 #include "overmapbuffer.h"
 #include "path_info.h"
@@ -67,6 +70,7 @@
 #include "sounds.h"
 #include "submap.h"
 #include "type_id.h"
+#include "uilist.h"
 #include "units.h"
 #include "veh_type.h"
 #include "vehicle.h"
@@ -105,6 +109,9 @@ bool paths_ready = false;
 bool options_ready = false;
 bool debug_ready = false;
 bool engine_booted = false;
+// Only for step 6 of --headless-mode-selftest (the boot-time comparison):
+// boot the old way, with test_mode instead of headless_mode.
+bool boot_with_test_mode = false;
 
 // PATH_INFO + directories. Does not need data/.
 bool init_paths( const std::string &user_dir, std::string &err )
@@ -275,7 +282,12 @@ void start_fresh_state()
 bool boot_impl( const std::string &world_name, const std::string &user_dir,
                 bool create_if_missing, std::string &err )
 {
-    test_mode = true;
+    // No windows, sounds or menus, game rules unchanged (cached_options.h).
+    // test_mode would also change rules (map memory, dispose_item, recipes,
+    // ...), so the server no longer sets it; boot_with_test_mode is only the
+    // old boot that --headless-mode-selftest measures for comparison.
+    test_mode = boot_with_test_mode;
+    headless_mode = !boot_with_test_mode;
 
     if( engine_booted ) {
         err = "el motor ya está arrancado";
@@ -3752,7 +3764,353 @@ int run_zones_measure_impl( const std::string &user_dir )
     return 0;
 }
 
+// ---- --headless-mode-selftest (stage-1 gate, Task 2) ----
+// Checks the headless_mode semantics (cached_options.h) with test_mode off:
+// no windows, sounds or menus; questions get their default answer; a uilist
+// is cancelled at once and logs an error; debugmsg only writes to the debug
+// log; game rules (test_mode shortcuts such as Character::dispose_item) are
+// not triggered.
+
+const char *const hm_tag = "[headless-selftest]";
+// Text logged by uilist::query() under headless_mode (src/uilist.cpp).
+const char *const hm_uilist_log_text = "uilist::query called in headless mode";
+
+void hm_line( const std::string &line )
+{
+    std::printf( "%s %s\n", hm_tag, line.c_str() );
+    std::fflush( stdout );
+}
+
+long long hm_now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+
+// Safety timer: a step that blocks (a menu or a popup waiting for input that
+// never comes) would hang the run forever. A thread checks the deadline of the
+// current step and ends the process with a clear message when it passes.
+class hm_watchdog
+{
+    public:
+        explicit hm_watchdog( const char *label ) : label_( label ) {
+            thread_ = std::thread( [this]() {
+                run();
+            } );
+        }
+        ~hm_watchdog() {
+            stop_.store( true );
+            if( thread_.joinable() ) {
+                thread_.join();
+            }
+        }
+        hm_watchdog( const hm_watchdog & ) = delete;
+        hm_watchdog &operator=( const hm_watchdog & ) = delete;
+
+        void arm( int step, int seconds ) {
+            step_.store( step );
+            budget_s_.store( seconds );
+            deadline_ms_.store( hm_now_ms() + seconds * 1000LL );
+        }
+        void disarm() {
+            deadline_ms_.store( 0 );
+        }
+
+    private:
+        void run() {
+            while( !stop_.load() ) {
+                const long long deadline = deadline_ms_.load();
+                if( deadline != 0 && hm_now_ms() > deadline ) {
+                    std::printf( "%s FAIL step %d: WATCHDOG: %s no terminó en %d s (bloqueado esperando "
+                                 "entrada o colgado); se aborta el proceso\n", hm_tag, step_.load(), label_,
+                                 budget_s_.load() );
+                    std::fflush( stdout );
+                    std::_Exit( 3 );
+                }
+                std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+            }
+        }
+
+        const char *label_;
+        std::atomic<bool> stop_{ false };
+        std::atomic<int> step_{ 0 };
+        std::atomic<int> budget_s_{ 0 };
+        std::atomic<long long> deadline_ms_{ 0 };
+        std::thread thread_;
+};
+
+int hm_fail( int step, const std::string &reason )
+{
+    std::printf( "%s FAIL step %d: %s\n", hm_tag, step, reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+// Occurrences of `needle` in the debug log written by setupDebug(). On Windows
+// the log stream is a wrapper (debug.cpp, OutputDebugStreamA) whose flush does
+// not reach the file buffer, and re-initialising the log there is unsafe (the
+// wrapper keeps the first file's buffer). A single write of 1100 bytes makes
+// libstdc++'s filebuf write its pending buffer together with it, so everything
+// logged before is on disk when the file is read.
+int hm_debug_log_count( const std::string &needle )
+{
+    DebugLog( D_INFO, D_MAIN ) << "headless-selftest log sync " << std::string( 1100, '.' );
+    const std::string log = read_entire_file( PATH_INFO::debug().generic_u8string() );
+    int n = 0;
+    for( size_t at = log.find( needle ); at != std::string::npos;
+         at = log.find( needle, at + needle.size() ) ) {
+        ++n;
+    }
+    return n;
+}
+
+std::string hm_legacy_boot_file( const std::string &user_dir )
+{
+    return user_dir + "headless_mode_legacy_boot.txt";
+}
+
+int run_headless_mode_selftest_impl( const std::string &user_dir, const std::string &self_exe,
+                                     int &step )
+{
+    std::string err;
+    hm_watchdog watchdog( "el paso" );
+
+    // Boot (the time is step 6). Whatever boot() did, steps 1-4 run with the
+    // headless flags; step 5 checks what boot() itself set.
+    step = 5;
+    watchdog.arm( 5, 900 );
+    const long long boot_start = hm_now_ms();
+    if( !boot( "HeadlessModeSelfTest", user_dir, true, err ) ) {
+        return hm_fail( 5, err );
+    }
+    const long long boot_ms = hm_now_ms() - boot_start;
+    const bool boot_test_mode = test_mode;
+    const bool boot_headless_mode = headless_mode;
+    hm_line( std::string( "boot done ms=" ) + std::to_string( boot_ms ) + " test_mode=" +
+             ( boot_test_mode ? "true" : "false" ) + " headless_mode=" +
+             ( boot_headless_mode ? "true" : "false" ) );
+    test_mode = false;
+    headless_mode = true;
+
+    // 1. debugmsg returns without blocking and reaches the debug log.
+    step = 1;
+    watchdog.arm( 1, 60 );
+    {
+        const std::string marker = "headless-selftest debugmsg marker " + std::to_string( hm_now_ms() );
+        const long long t0 = hm_now_ms();
+        debugmsg( "%s", marker );
+        const long long ms = hm_now_ms() - t0;
+        if( hm_debug_log_count( marker ) != 1 ) {
+            return hm_fail( 1, "el mensaje de debugmsg no aparece en " +
+                            PATH_INFO::debug().generic_u8string() );
+        }
+        hm_line( "step 1/6 OK debugmsg returned in " + std::to_string( ms ) +
+                 " ms and is in the debug log" );
+    }
+
+    // 2. query_yn returns its default answer ("no") without blocking.
+    step = 2;
+    watchdog.arm( 2, 60 );
+    {
+        const long long t0 = hm_now_ms();
+        const bool answer = query_yn( "headless-selftest: ¿pregunta de prueba?" );
+        const long long ms = hm_now_ms() - t0;
+        if( answer ) {
+            return hm_fail( 2, "query_yn respondió \"sí\"; la respuesta por defecto es \"no\"" );
+        }
+        hm_line( "step 2/6 OK query_yn returned the default answer (no) in " + std::to_string( ms ) +
+                 " ms" );
+    }
+
+    // 3. A uilist is cancelled at once and logs the error.
+    step = 3;
+    watchdog.arm( 3, 60 );
+    {
+        const int logged_before = hm_debug_log_count( hm_uilist_log_text );
+        uilist menu;
+        menu.text = "headless-selftest menu";
+        menu.addentry( 0, true, 'a', "option A" );
+        menu.addentry( 1, true, 'b', "option B" );
+        const long long t0 = hm_now_ms();
+        menu.query();
+        const long long ms = hm_now_ms() - t0;
+        if( menu.ret != UILIST_CANCEL ) {
+            return hm_fail( 3, "uilist devolvió " + std::to_string( menu.ret ) + ", se esperaba "
+                            "UILIST_CANCEL (" + std::to_string( UILIST_CANCEL ) + ")" );
+        }
+        const int logged = hm_debug_log_count( hm_uilist_log_text ) - logged_before;
+        if( logged != 1 ) {
+            return hm_fail( 3, "uilist canceló pero el registro tiene " + std::to_string( logged ) +
+                            " líneas nuevas \"" + hm_uilist_log_text + "\" (se esperaba 1)" );
+        }
+        hm_line( "step 3/6 OK uilist returned UILIST_CANCEL in " + std::to_string( ms ) +
+                 " ms and logged the error" );
+    }
+
+    // 4. Character::dispose_item follows its normal path (rule site, class R):
+    // it builds and queries its menu, which headless cancels (one more uilist
+    // line in the log), and the item stays where it was. Under test_mode it
+    // would return false at once without any menu.
+    step = 4;
+    watchdog.arm( 4, 60 );
+    {
+        avatar &u = get_avatar();
+        item_location loc = u.i_add( item( itype_rock ) );
+        if( !loc ) {
+            return hm_fail( 4, "no se pudo dar una piedra al avatar" );
+        }
+        const item *const rock_ptr = loc.get_item();
+        const int logged_before = hm_debug_log_count( hm_uilist_log_text );
+        const bool disposed = u.dispose_item( std::move( loc ) );
+        const int logged = hm_debug_log_count( hm_uilist_log_text ) - logged_before;
+        if( logged != 1 ) {
+            return hm_fail( 4, "dispose_item no llegó a su menú (líneas nuevas \"" +
+                            std::string( hm_uilist_log_text ) + "\": " + std::to_string( logged ) +
+                            "): tomó el atajo de test_mode" );
+        }
+        if( disposed ) {
+            return hm_fail( 4, "dispose_item devolvió true con el menú cancelado" );
+        }
+        bool still_carried = false;
+        u.visit_items( [&still_carried, rock_ptr]( const item * it, const item * ) {
+            if( it == rock_ptr ) {
+                still_carried = true;
+                return VisitResponse::ABORT;
+            }
+            return VisitResponse::NEXT;
+        } );
+        if( !still_carried ) {
+            return hm_fail( 4, "la piedra ya no está en el inventario tras cancelar" );
+        }
+        hm_line( "step 4/6 OK dispose_item took its normal path (menu built and cancelled, item "
+                 "kept)" );
+    }
+
+    // 5. The boot itself ran with headless_mode and without test_mode, the map
+    // is loaded and one world step completes.
+    step = 5;
+    watchdog.arm( 5, 120 );
+    {
+        if( boot_test_mode || !boot_headless_mode ) {
+            return hm_fail( 5, std::string( "boot() dejó test_mode=" ) + ( boot_test_mode ? "true" :
+                            "false" ) + " headless_mode=" + ( boot_headless_mode ? "true" : "false" ) +
+                            " (se esperaba test_mode=false headless_mode=true)" );
+        }
+        map &here = get_map();
+        const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+        int non_null = 0;
+        for( const tripoint_bub_ms &p : here.points_in_radius( u_pos, 5 ) ) {
+            if( here.ter( p ) != ter_str_id::NULL_ID().id() ) {
+                ++non_null;
+            }
+        }
+        if( non_null == 0 ) {
+            return hm_fail( 5, "el mapa alrededor del avatar es t_null" );
+        }
+        const time_point before = calendar::turn;
+        if( !server_world::step() ) {
+            return hm_fail( 5, "server_world::step() devolvió false" );
+        }
+        const int delta = to_turns<int>( calendar::turn - before );
+        if( delta != 1 ) {
+            return hm_fail( 5, "un paso avanzó " + std::to_string( delta ) + " turnos" );
+        }
+        hm_line( "step 5/6 OK boot with test_mode=false headless_mode=true, map loaded "
+                 "(non_null_tiles=" + std::to_string( non_null ) + "), one world step" );
+    }
+    shutdown();
+
+    // 6. Boot time compared with the old test_mode boot (report only). The
+    // old boot runs in a child process, after this engine is shut down.
+    step = 6;
+    watchdog.arm( 6, 960 );
+    {
+        if( self_exe.empty() ) {
+            return hm_fail( 6, "falta la ruta del ejecutable para medir el arranque con test_mode" );
+        }
+        std::remove( hm_legacy_boot_file( user_dir ).c_str() );
+        const std::string args = " --headless-mode-selftest-legacy-boot --user-dir \"" + user_dir + "\"";
+#if defined(_WIN32)
+        const std::string cmd = "\"\"" + self_exe + "\"" + args + "\"";
+#else
+        const std::string cmd = "\"" + self_exe + "\"" + args;
+#endif
+        hm_line( "measuring the old boot (test_mode) in a child process" );
+        const int child_rc = std::system( cmd.c_str() );
+        long long legacy_ms = -1;
+        std::ifstream fin( hm_legacy_boot_file( user_dir ) );
+        if( child_rc != 0 || !( fin >> legacy_ms ) || legacy_ms < 0 ) {
+            return hm_fail( 6, "la medición del arranque con test_mode falló (código " +
+                            std::to_string( child_rc ) + ")" );
+        }
+        fin.close();
+        std::remove( hm_legacy_boot_file( user_dir ).c_str() );
+        hm_line( "step 6/6 OK boot_ms headless_mode=" + std::to_string( boot_ms ) + " test_mode=" +
+                 std::to_string( legacy_ms ) + " difference=" + std::to_string( boot_ms - legacy_ms ) +
+                 " ms (report only; new world in both, the second boot reads data/ with a warm "
+                 "file cache)" );
+    }
+    watchdog.disarm();
+    std::printf( "RESULT: PASS\n" );
+    std::fflush( stdout );
+    return 0;
+}
+
+// Child of step 6: boots a new world the old way (test_mode) and writes the
+// boot time in milliseconds to hm_legacy_boot_file().
+int run_headless_mode_legacy_boot_impl( const std::string &user_dir )
+{
+    hm_watchdog watchdog( "el arranque con test_mode" );
+    watchdog.arm( 6, 900 );
+    std::string err;
+    boot_with_test_mode = true;
+    const long long t0 = hm_now_ms();
+    if( !boot( "HeadlessModeSelfTestLegacy", user_dir, true, err ) ) {
+        hm_line( "legacy boot failed: " + err );
+        shutdown();
+        return 1;
+    }
+    const long long ms = hm_now_ms() - t0;
+    const bool flags_ok = test_mode && !headless_mode;
+    shutdown();
+    if( !flags_ok ) {
+        hm_line( "legacy boot did not run with test_mode=true headless_mode=false" );
+        return 1;
+    }
+    std::ofstream fout( hm_legacy_boot_file( user_dir ) );
+    fout << ms << "\n";
+    fout.close();
+    if( !fout ) {
+        hm_line( "cannot write " + hm_legacy_boot_file( user_dir ) );
+        return 1;
+    }
+    hm_line( "legacy boot (test_mode) ms=" + std::to_string( ms ) );
+    return 0;
+}
+
 } // namespace
+
+int run_headless_mode_selftest( const std::string &user_dir, const std::string &self_exe )
+{
+    int step = 0;
+    try {
+        return run_headless_mode_selftest_impl( user_dir, self_exe, step );
+    } catch( const std::exception &e ) {
+        return hm_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
+
+int run_headless_mode_legacy_boot( const std::string &user_dir )
+{
+    try {
+        return run_headless_mode_legacy_boot_impl( user_dir );
+    } catch( const std::exception &e ) {
+        hm_line( std::string( "legacy boot exception: " ) + e.what() );
+        shutdown();
+        return 1;
+    }
+}
 
 int run_zones_measure( const std::string &user_dir )
 {

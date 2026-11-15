@@ -7194,7 +7194,7 @@ void Character::abort_automove()
         if( const auto *a = dynamic_cast<const zone_sort_activity_actor *>(
                                 dest.actor.get() ) ) {
             if( a->viewport_was_active || had_visual_lock ) {
-                if( !test_mode ) {
+                if( !ui_disabled() ) {
                     g->set_zoom( a->viewport_saved_zoom );
                     g->mark_main_ui_adaptor_resize();
                 }

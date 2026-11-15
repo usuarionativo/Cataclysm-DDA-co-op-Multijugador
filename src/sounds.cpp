@@ -827,7 +827,7 @@ std::string sounds::sound_at( const tripoint_bub_ms &location )
 #if defined(SDL_SOUND)
 void sfx::fade_audio_group( group group, int duration )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     Mix_FadeOutGroup( static_cast<int>( group ), duration );
@@ -835,7 +835,7 @@ void sfx::fade_audio_group( group group, int duration )
 
 void sfx::fade_audio_channel( channel channel, int duration )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     Mix_FadeOutChannel( static_cast<int>( channel ), duration );
@@ -843,7 +843,7 @@ void sfx::fade_audio_channel( channel channel, int duration )
 
 bool sfx::is_channel_playing( channel channel )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return false;
     }
     return Mix_Playing( static_cast<int>( channel ) ) != 0;
@@ -851,7 +851,7 @@ bool sfx::is_channel_playing( channel channel )
 
 void sfx::stop_sound_effect_fade( channel channel, int duration )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     if( Mix_FadeOutChannel( static_cast<int>( channel ), duration ) == -1 ) {
@@ -861,7 +861,7 @@ void sfx::stop_sound_effect_fade( channel channel, int duration )
 
 void sfx::stop_sound_effect_timed( channel channel, int time )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     Mix_ExpireChannel( static_cast<int>( channel ), time );
@@ -869,7 +869,7 @@ void sfx::stop_sound_effect_timed( channel channel, int time )
 
 int sfx::set_channel_volume( channel channel, int volume )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return 0;
     }
     int ch = static_cast<int>( channel );
@@ -886,7 +886,7 @@ void sfx::do_vehicle_engine_sfx()
 {
     map &here = get_map();
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1025,7 +1025,7 @@ void sfx::do_vehicle_engine_sfx()
 void sfx::do_vehicle_exterior_engine_sfx()
 {
     map &here = get_map();
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1128,7 +1128,7 @@ void sfx::do_vehicle_exterior_engine_sfx()
 
 void sfx::do_ambient()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1309,7 +1309,7 @@ void sfx::do_ambient()
 // vehicle turrets) or an NPC.
 void sfx::generate_gun_sound( const Character &source_arg, const item &firing )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1407,7 +1407,7 @@ void sfx::generate_melee_sound( const item &weapon, const tripoint_bub_ms &sourc
                                 bool hit, bool targ_mon,
                                 const std::string &material )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     // If creating a new thread for each invocation is too much, we have to consider a thread
@@ -1512,7 +1512,7 @@ void sfx::sound_thread::operator()() const
 
 void sfx::do_projectile_hit( const Creature &target )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1555,7 +1555,7 @@ void sfx::do_projectile_hit( const Creature &target )
 
 void sfx::do_player_death_hurt( const Character &target, bool death )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1578,7 +1578,7 @@ void sfx::do_player_death_hurt( const Character &target, bool death )
 
 void sfx::do_danger_music()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1641,7 +1641,7 @@ void sfx::do_danger_music()
 
 void sfx::do_low_stamina_sfx()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1703,7 +1703,7 @@ void sfx::do_low_stamina_sfx()
 
 void sfx::do_hearing_loss( int turns )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1735,7 +1735,7 @@ void sfx::do_hearing_loss( int turns )
 
 void sfx::remove_hearing_loss()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     stop_sound_effect_fade( channel::deafness_tone, 300 );
@@ -1747,7 +1747,7 @@ void sfx::do_footstep( const Character &ch )
 {
     map &here = get_map();
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1904,7 +1904,7 @@ void sfx::do_footstep( const Character &ch )
 
 void sfx::do_obstacle( const std::string &obst )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
 
@@ -1944,7 +1944,7 @@ void sfx::play_activity_sound( const std::string &id, const std::string &variant
 void sfx::play_activity_sound( const std::string &id, const std::string &variant,
                                const std::string &season, int volume )
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     Character &player_character = get_player_character();
@@ -1959,7 +1959,7 @@ void sfx::play_activity_sound( const std::string &id, const std::string &variant
 
 void sfx::end_activity_sounds()
 {
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return;
     }
     act = activity_id::NULL_ID();

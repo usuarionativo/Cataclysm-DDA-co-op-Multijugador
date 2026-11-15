@@ -285,7 +285,7 @@ query_popup::result query_popup::query_once()
         return { false, "ERROR", {} };
     }
 
-    if( test_mode ) {
+    if( ui_disabled() ) {
         return { false, "ERROR", {} };
     }
 

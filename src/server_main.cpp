@@ -126,7 +126,7 @@ static void print_usage( const char *prog ) {
             " [--players MAX] [--user-dir DIR]\n"
             "       %s --list-worlds [--user-dir DIR]\n"
             "       %s --headless-selftest | --world-selftest | --zones-selftest | --zones-measure"
-            " [--user-dir DIR]\n",
+            " | --headless-mode-selftest [--user-dir DIR]\n",
             prog, prog, prog );
     printf( "  --world             World to run (required unless --list-worlds)\n" );
     printf( "  --create-world      Create the world if it does not exist\n" );
@@ -141,6 +141,10 @@ static void print_usage( const char *prog ) {
             "                      of two zones in a child process included) and exit\n" );
     printf( "  --zones-measure     Boot headless, print multi-zone memory/time measurements and\n"
             "                      the zone overlap experiment ([zones-measure] lines) and exit\n" );
+    printf( "  --headless-mode-selftest\n"
+            "                      Boot with headless_mode (no test_mode), check debugmsg, query_yn,\n"
+            "                      uilist and dispose_item, one world step, compare the boot time\n"
+            "                      with the old test_mode boot (child process) and exit\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -203,6 +207,8 @@ int main( int argc, char *argv[] ) {
     bool zones_selftest = false;
     bool zones_phase2 = false;
     bool zones_measure = false;
+    bool headless_mode_selftest = false;
+    bool headless_mode_legacy_boot = false;
     int expect_turn = 0;
     std::string expect_marker;
     std::string expect_zones;
@@ -246,6 +252,11 @@ int main( int argc, char *argv[] ) {
             zones_selftest = true;
         } else if( std::strcmp( argv[i], "--zones-measure" ) == 0 ) {
             zones_measure = true;
+        } else if( std::strcmp( argv[i], "--headless-mode-selftest" ) == 0 ) {
+            headless_mode_selftest = true;
+        } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
+            // Internal: launched by --headless-mode-selftest itself (step 6).
+            headless_mode_legacy_boot = true;
         } else if( std::strcmp( argv[i], "--zones-selftest-phase2" ) == 0 ) {
             // Internal: launched by --zones-selftest itself.
             zones_phase2 = true;
@@ -276,9 +287,13 @@ int main( int argc, char *argv[] ) {
     }
 
     if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ||
-        zones_measure ) {
+        zones_measure || headless_mode_selftest || headless_mode_legacy_boot ) {
         int rc = 0;
-        if( zones_measure ) {
+        if( headless_mode_legacy_boot ) {
+            rc = server_headless::run_headless_mode_legacy_boot( user_dir );
+        } else if( headless_mode_selftest ) {
+            rc = server_headless::run_headless_mode_selftest( user_dir, argv[0] );
+        } else if( zones_measure ) {
             rc = server_headless::run_zones_measure( user_dir );
         } else if( selftest_phase2 ) {
             rc = server_headless::run_selftest_phase2( user_dir, expect_turn, expect_marker );
