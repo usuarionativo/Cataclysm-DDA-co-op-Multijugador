@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1074,19 +1075,48 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                  pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
     std::fflush( stdout );
 
-    // Moves of zone B's avatar (nobody controls it, so they only grow when
-    // zone B is processed). Informational only, not a check.
+    // Zone B's avatar is controlled by nobody and, unlike the anchor's
+    // placeholder, the engine does not heal it (step() only heals the avatar
+    // named placeholder_avatar_name). If it died during steps 5-6,
+    // game::is_game_over() would take the engine's death path (bury_screen(),
+    // review I4) or step_all() would return false: steps 5-6 would then fail
+    // for a reason that has nothing to do with the clock, depending on how
+    // many monsters the new world happened to spawn around zone B. So the
+    // test makes zone B deterministic:
+    //  - once, before step 5: remove every monster of zone B's bubble (the
+    //    step-4 zombie included), so the result does not depend on world
+    //    generation;
+    //  - before every call: full HP (covers anything that still reaches it
+    //    during the 120 turns: NPCs, spawns) and set_moves( 0 ), so its moves
+    //    do not grow without bound and are a per-call signal: after a call
+    //    they are > 0 if and only if zone B ran avatar::process_turn() in it.
+    const auto reset_zone_b_avatar = [zb2]() {
+        server_zone::zone_scope s( zb2 );
+        avatar &ub = get_avatar();
+        for( const bodypart_id &bp : ub.get_all_body_parts() ) {
+            ub.set_part_hp_cur( bp, ub.get_part_hp_max( bp ) );
+        }
+        ub.set_moves( 0 );
+    };
     const auto zone_b_moves = [zb2]() {
         server_zone::zone_scope s( zb2 );
         return get_avatar().get_moves();
     };
+    int zone_b_cleared_monsters = 0;
+    {
+        server_zone::zone_scope s( zb2 );
+        zone_b_cleared_monsters = bubble_monster_count();
+        g->clear_zombies();
+    }
 
     // 5. One shared calendar (Review Focus 4): with zones 0 and B alive, 60
-    // step_all() calls advance calendar::turn by exactly 60, not 60 per zone.
+    // step_all() calls advance calendar::turn by exactly 60, not 60 per zone,
+    // and every call processes zone B too.
     step = 5;
-    const int b_moves_before_all = zone_b_moves();
+    int b_moves_min = std::numeric_limits<int>::max();
     const int turn_before_all = to_turn<int>( calendar::turn );
     for( int i = 1; i <= 60; ++i ) {
+        reset_zone_b_avatar();
         if( !server_zone::step_all() ) {
             return zones_fail( 5, "step_all() devolvió false en la llamada " + std::to_string( i ) );
         }
@@ -1094,6 +1124,13 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
             return zones_fail( 5, "tras step_all() g no es la zona ancla (llamada " +
                                std::to_string( i ) + ")" );
         }
+        const int b_moves = zone_b_moves();
+        if( b_moves <= 0 ) {
+            return zones_fail( 5, "step_all() no procesó la zona B en la llamada " +
+                               std::to_string( i ) + " (moves del avatar de B = " +
+                               std::to_string( b_moves ) + ", se esperaba > 0)" );
+        }
+        b_moves_min = std::min( b_moves_min, b_moves );
     }
     const int delta_all = to_turn<int>( calendar::turn ) - turn_before_all;
     if( delta_all != 60 ) {
@@ -1102,18 +1139,26 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            " turnos: " + std::to_string( delta_all ) + " != 60" );
     }
     std::printf( "[zones-selftest] step 5/6 OK zones=%d step_all_calls=60 turn_delta=%d "
-                 "zoneB_avatar_moves %d -> %d\n", server_zone::count(), delta_all,
-                 b_moves_before_all, zone_b_moves() );
+                 "zoneB_processed_every_call=yes zoneB_min_moves_after_call=%d "
+                 "zoneB_cleared_monsters=%d\n", server_zone::count(), delta_all, b_moves_min,
+                 zone_b_cleared_monsters );
     std::fflush( stdout );
 
     // 6. step() still processes only the current zone (zone 0 here, outside
-    // any zone_scope) and advances exactly one turn per call.
+    // any zone_scope) and advances exactly one turn per call: zone B is not
+    // processed (its avatar's moves stay at 0).
     step = 6;
-    const int b_moves_before_step = zone_b_moves();
     const int turn_before_step = to_turn<int>( calendar::turn );
     for( int i = 1; i <= 60; ++i ) {
+        reset_zone_b_avatar();
         if( !server_world::step() ) {
             return zones_fail( 6, "step() devolvió false en la llamada " + std::to_string( i ) );
+        }
+        const int b_moves = zone_b_moves();
+        if( b_moves != 0 ) {
+            return zones_fail( 6, "step() sobre la zona 0 procesó la zona B en la llamada " +
+                               std::to_string( i ) + " (moves del avatar de B = " +
+                               std::to_string( b_moves ) + ")" );
         }
     }
     const int delta_step = to_turn<int>( calendar::turn ) - turn_before_step;
@@ -1126,8 +1171,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 6, "tras step() g no es la zona ancla" );
     }
     std::printf( "[zones-selftest] step 6/6 OK step_calls=60 turn_delta=%d "
-                 "zoneB_avatar_moves %d -> %d turn=%d\n", delta_step, b_moves_before_step,
-                 zone_b_moves(), to_turn<int>( calendar::turn ) );
+                 "zoneB_processed=no turn=%d\n", delta_step, to_turn<int>( calendar::turn ) );
     std::fflush( stdout );
 
     shutdown();

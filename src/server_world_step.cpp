@@ -305,27 +305,51 @@ void overmap_npc_move()
 //         overmap.cpp:1566: same avatar-centred overmap selection, and a
 //         horde entity stepping into the bubble is placed with
 //         g->place_critter_around() on get_map(), i.e. into THIS zone.
-//         Double movement is guarded per entity (last_processed ==
-//         calendar::turn), so running it per zone is safe; but an entity
-//         processed by zone A that steps into zone B's bubble stays in the
-//         overmap layer (B's call skips it this turn).
+//         Double movement is guarded per entity (overmap.cpp:1577,
+//         last_processed == calendar::turn), so no entity moves twice. But
+//         the order is fixed (step_all(): zone 0 first) and nearby zones pick
+//         the same overmaps (40 submaps apart, as in the autotest, is well
+//         inside one overmap's reach): the FIRST zone processes every horde
+//         entity of those overmaps every turn, and its get_map().inbounds()
+//         (overmap.cpp:1612) is false for the other zone's bubble, so horde
+//         entities walking into zone B's bubble are NEVER placed into B (B's
+//         call always finds them already processed). PERSISTENT effect, not
+//         a one-turn delay: hordes only materialise in the first zone.
+//         PENDING POLICY.
 //     overmap_buffer.move_nemesis()       gated by the zone avatar's
-//         HAS_NEMESIS trait; walks every overmap (would run once per zone
-//         whose avatar has the trait).
+//         HAS_NEMESIS trait; walks every overmap (overmapbuffer.cpp:736), so
+//         it runs once per zone whose avatar has the trait.
 //     overmap_npc_move()                  NPCs travelling within 600 submaps
-//         of THIS zone's avatar (get_npcs_near_player) and then
-//         g->reload_npcs(). Two zones within range of the same travelling
-//         NPC move it twice per time_between_npc_OM_moves.
+//         of THIS zone's avatar (get_npcs_near_player, overmapbuffer.cpp:1599)
+//         that are inactive or farther than SEEX*2 from it. npc::is_active()
+//         (npc.cpp:2909-2911) looks the NPC up in the creature tracker of the
+//         CURRENT `g`, so zone A treats a travelling NPC that is alive in zone
+//         B's bubble as inactive and may call npc::travel_overmap() on it
+//         (spawn_at_omt + overmap move) while B simulates it, putting B's
+//         tracker out of sync; only the zone that moved it calls
+//         g->reload_npcs() on its own `g`, not B. (The distance test itself
+//         is consistent: both pos_bub() go through the same current map,
+//         creature.cpp:205-207.) Both zones also pass the same
+//         once_every(time_between_npc_OM_moves) turn, so an NPC in range of
+//         two avatars is moved twice. PENDING POLICY.
 //     overmap_buffer.set_scent()          this zone's avatar scent.
-//     mission::process_all()              world_missions is process global,
-//         but mission::fail()/wrap_up()/is_complete() use get_avatar(). The
-//         first zone that sees an expired deadline fails it (status guard:
-//         later zones skip it), so the owner is only notified if it is the
-//         avatar of that zone; wrap_up() of a giver-less mission happens in
-//         the owner's zone, which is correct only per zone.
-//     g->perhaps_add_random_npc()         spawn chance around THIS avatar,
-//         inserted into overmap_buffer: the hourly spawn rate scales with the
-//         number of zones.
+//     mission::process_all()              walks ALL world_missions (process
+//         global, mission.cpp:128-133) in EVERY zone. mission::fail()
+//         (mission.cpp:339-350) notifies get_avatar() only if it owns the
+//         mission; the first zone (zone 0) that sees an expired deadline
+//         fails it and later zones skip it (status guard), so an owner in
+//         another zone is never notified. For giver-less missions,
+//         is_complete() (mission.cpp:482-497...) judges against the CURRENT
+//         zone's get_avatar(), and zone 0 goes first: zone A's avatar can
+//         complete zone B's missions, and wrap_up() (mission.cpp:383-394)
+//         then gives A the reward, after a debugmsg about the player
+//         mismatch. Neither "once" nor "per zone" is right: it needs a
+//         filter by mission::player_id against the zone's avatar. PENDING
+//         POLICY.
+//     g->perhaps_add_random_npc()         spawn chance around THIS avatar
+//         (game.cpp:10358), inserted into overmap_buffer, with its lone-wolf
+//         faction added to THIS zone's faction_manager and g->load_npcs():
+//         the hourly spawn rate scales with the number of zones.
 //
 //   PER ZONE (game instance state): placeholder heal, g->is_game_over(),
 //     g->new_game weather setup, g->gamemode, swapping_dimensions, weather
