@@ -1,5 +1,12 @@
 # Mundo compartido con varias zonas, cuentas y personajes persistentes (entregas 1 a 3)
 
+> **AVISO (2026-11-15): partes de este diseño quedan SUPERADAS por los hallazgos del gate de la entrega 1**
+> (`2026-11-14-zones-gate-findings.md`): el esquema de fusión y división de zonas con histéresis y "nunca
+> solapar" (geométricamente imposible), la zona ancla y la restricción "sin cambios de motor" (no puede
+> mantenerse con el enfoque A). El diseño debe revisarse, tras las decisiones del usuario listadas en la sección
+> "Cambios de diseño necesarios antes de planificar las entregas 2 y 3" de ese informe, antes de planificar las
+> entregas 2 y 3. Nada más de este documento se ha cambiado.
+
 Fecha: 2026-11-14
 Estado: pendiente de aprobación
 Amplía: `2026-11-14-persistent-coop-server-design.md` (visión general, pasos 1-4). El Paso 1 de aquel

@@ -10,6 +10,35 @@
 
 class game;
 
+// ============================================================================
+// PROTOTYPE: NOT production-ready, NOT reachable from the real server loop.
+// src/server_main.cpp never calls server_zone::init(); the zones are exercised
+// only by the autotests --zones-selftest and --zones-measure.
+// Whoever wires this module into the real loop inherits the following with no
+// warning at the API (details: docs/superpowers/specs/2026-11-14-zones-gate-findings.md):
+//  - With two or more zones the global sounds:: buffers are emptied at every
+//    zone boundary: most combat noise produced after process_sounds() is lost,
+//    in zone 0 as well.
+//  - save_all() is a blocking 4-8 s pause with 2-4 zones (measured, n=1). That
+//    meets ENet's default 5 s peer timeout floor and Windows' ~5 s close
+//    window; the real loop services the network on the same thread.
+//  - step_all() returns false (and so would stop the server) if any zone's
+//    avatar dies; zone avatars nobody controls are not healed and take the
+//    engine's game-over path.
+//  - destroy() is a weaker copy of park_bubble(): no pre-materialisation of
+//    pending horde entities, no dismount, no vehicle-cache drop; an exception
+//    half-way leaves the zone registered half-unloaded; only std::exception
+//    is caught.
+//  - zone_scope does nothing, silently, when the zone id is unknown or lost:
+//    `{ zone_scope s( id ); ... }` would then run against zone 0.
+//  - Zones must never overlap (an NPC in an overlap strip was simulated by two
+//    zones at once in the measurements).
+//  - Factions, EOC global variables, unique_npcs, timed events, stats, kills
+//    and achievements are per `game` and only zone 0's copy is saved; Messages,
+//    uistate, player zones, autopickup and safemode are process-shared and are
+//    written once, from zone 0.
+// ============================================================================
+
 // Several simulated zones in one headless server process (delivery 1 of the
 // shared-world design). Each zone is its own `game` instance (reality bubble
 // map, avatar, creature tracker, scent, weather, timed events, factions, event

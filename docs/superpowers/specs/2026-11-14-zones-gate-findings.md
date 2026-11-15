@@ -11,6 +11,12 @@ completos están en `.superpowers/sdd/2026-11-14-delivery1-zones-gate/` (no se c
 - `task-5-run1-*-selftest.log`: primera ejecución del gate.
 - `task-5-fix1-*-selftest.log`: re-ejecución de la ronda 1.
 
+**Trazabilidad:** esos logs NO están commiteados. La trazabilidad vive con ese espacio de trabajo del worktree
+(`.superpowers/sdd/2026-11-14-delivery1-zones-gate/`) y muere con él si se borra. Archivos citados:
+`task-5-run1-zones-measure.log`, `task-5-run1-zones-measure-debug.log`, `task-5-run1-zones-selftest.log`,
+`task-5-run1-zones-selftest-debug.log`, `task-5-run1-headless-selftest.log`, `task-5-run1-world-selftest.log`,
+`task-5-fix1-zones-selftest.log`, `task-5-fix1-zones-selftest-debug.log`, `task-5-fix1-world-selftest.log`.
+
 Lo que no se pudo medir aparece como **no ejecutado** o **no verificado**, con la causa. Lo que se deduce leyendo
 código lleva la etiqueta **inferencia de código**. Las extrapolaciones están marcadas como tales. **Todas las
 medidas de tiempo y memoria son n=1** (una sola ejecución): no hay repeticiones ni barras de error.
@@ -51,7 +57,8 @@ medidas de tiempo y memoria son n=1** (una sola ejecución): no hay repeticiones
 - **Contradicción con el diseño:** el NPC duplicado incumple la regla "ninguna criatura puede ser simulada por
   dos zonas". Además, la regla "nunca solapar + fusionar con histéresis" no tiene banda de histéresis posible:
   con burbujas alineadas a submapas, en el peor caso un solo paso cruza el umbral (desfase 10 ↔ 11) a 1-4 s por
-  transición. Ningún esquema evita a la vez el thrashing y la doble simulación sin cambiar el motor (§11(a)).
+  transición. **Ese coste es medido solo para la mitad de división** (`create` = 1,0-4,2 s); la mitad de fusión
+  (`destroy` más recentrar la burbuja) es **INFERIDA**: el `destroy` se midió (6-22 ms), el recentrado no. Ningún esquema evita a la vez el thrashing y la doble simulación sin cambiar el motor (§11(a)).
 - **Sonidos:** con dos o más zonas se pierde todo sonido producido después de `process_sounds()`, también en
   la zona 0. Arreglarlo exige cambiar el motor (`sounds.cpp`).
 
@@ -157,6 +164,13 @@ Una sola ejecución (n=1): `--zones-measure --user-dir ./z5_dir/`, con `exit=0` 
 - **Observación sin explicar:** pasar de 1 a 2 zonas limpias multiplica el tiempo por 14 (de 2,6 a 37 ms),
   mientras que la 3.ª y la 4.ª zona solo añaden 15 y 8 ms. Con una zona, `step_all()` no corta los sonidos ni
   copia el clima, pero eso no explica 35 ms. La causa **no se midió**: no hay perfil por zona ni por fase.
+  - **Los datos no pueden separar dos lecturas:** (1) unos 15-17 ms por zona, incluida la zona 0, en cuanto hay
+    varias (2×17, 3×17, 4×15); (2) las zonas B/C/D están en terreno más caro que la zona 0. La primera lectura
+    significaría que algo global se invalida en cada cambio de zona o que existe una caché compartida oculta.
+  - La búsqueda del revisor de estáticos mutables o ligados a la burbuja a nivel de archivo solo halló los globales
+    ya listados en §6; **no fue exhaustiva** (no se escanearon estáticos locales de función ni de clase).
+  - **Antes de dimensionar la entrega 3:** cronometrar cada zona y cada fase por separado, y volver a medir una
+    zona sola tras bajar la rampa (con las otras destruidas).
 - **Qué deja fuera:** el coste de los jugadores que se mueven. Cuando un avatar cruza un submapa, el motor
   desplaza la burbuja y carga o genera una columna de submapas. Para comparar, `create` tarda 1-4 s, aunque
   carga una burbuja entera. **No medido.** "Cabe en 1 s" vale solo para avatares quietos.
@@ -400,8 +414,29 @@ Cada `save_all` aparca y recarga la burbuja de cada zona extra:
 - Un avatar de zona montado se desmonta y no se vuelve a montar.
 - Al desembarcar se pierde el control del vehículo. Solo se reembarca si hay una parte BOARDABLE.
 - Agarres y actividades con `item_location` en el mapa de B no se tratan.
-- Vehículos con `tracking_on` en una zona extra: el overmap guarda un puntero a un vehículo que
-  `MAPBUFFER.save()` libera. **No verificado.**
+- **Retirado (corrección del revisor final):** una versión anterior de este informe decía que, para vehículos con
+  `tracking_on` en una zona extra, el overmap guarda un puntero a un vehículo que `MAPBUFFER.save()` libera. Es
+  falso: `om_vehicle` guarda solo una posición y un nombre (overmap.h:157-160; `overmapbuffer::add_vehicle` copia
+  `p` y `name`, overmapbuffer.cpp:853-867). No hay puntero colgante en el overmap.
+- **Omisiones añadidas por el revisor final (verificadas en el código):**
+  - **Mapas temporales (tinymaps).** Un mapa temporal creado mientras `g` es una zona calcula `main_inbounds`
+    contra `reality_bubble()`, es decir, contra la burbuja de esa zona únicamente, y su limpieza posterior solo
+    marca `_main_requires_cleanup` para ella (map.cpp:8920-8922, 8944, 8986-8988). Puede dejar cachés de vehículo
+    obsoletas en otra zona cuya burbuja toque esos submapas.
+  - **Estado compartido por el proceso y escrito una sola vez, desde la zona 0.** `Messages`, `uistate`, el
+    `zone_manager` (zonas de jugador), el autopickup y el safemode son globales del proceso; `game::save()` los
+    escribe una vez, con `g` = zona 0 (game_io.cpp:750-760: `get_auto_pickup().save_character()`,
+    `get_safemode().save_character()`, `zone_manager::get_manager().save_zones()`, `uistate.json`). Es
+    directamente relevante para personajes por cuenta: dos jugadores comparten esas preferencias en el
+    proceso y solo hay una copia en disco.
+  - **Cada `save_all` es, para cada zona extra, un ciclo salir-y-recargar.** Los monstruos pasan a ser objetos
+    nuevos (se rompen objetivos y referencias débiles); las alucinaciones se descartan
+    (`game::despawn_monster`, game.cpp:10310-10313); las entidades ligeras de horda se promueven a monstruos
+    completos (comportamiento de `restore_bubble_monsters`, ya descrito arriba; no se revisó de nuevo en esta ronda).
+  - **Estadísticas, kill tracker y logros viven en `game`, no en `avatar::serialize`.** Solo se guardan los de la
+    zona 0 (misma causa que las facciones y los EOC globales, §8). Verificado: `kill_tracker` y
+    `achievements_tracker` se escriben en el guardado de `game` (savegame.cpp:140-142, lectura en :305 y :322), no
+    en el del avatar. Para las estadísticas (`stats()`) se aceptó la afirmación del revisor: **no verificado** por mi parte.
 - **`try_upgrade` en cada carga (hallazgo del motor):** `monster::on_load()` ejecuta `try_upgrade()`, así que el
   tipo de un monstruo puede cambiar **en cualquier recarga**: cada `save_all` en las zonas extra, cada `create`
   que materializa entidades de horda y cada reinicio. Para el juego es comportamiento normal del motor (evolución
@@ -416,6 +451,20 @@ Cada `save_all` aparca y recarga la burbuja de cada zona extra:
 
 **No persistido por zona extra:** facciones, variables globales de EOC, `unique_npcs`, EOC en cola, estadísticas y
 mensajes. Los avatares de zona **solo los guarda el autotest** (entrega 2).
+
+**Hechos menores del revisor final (sobre los autotests y su valor como evidencia):**
+
+- Los autotests (`ZonesSelfTest`, `ZonesMeasure`) arrancan con `create_if_missing=true` (server_headless.cpp:1415 y
+  3619, según el revisor): una reejecución con un `--user-dir` reutilizado carga el mundo previo y da resultados
+  espurios. Las ejecuciones de este informe usaron un `--user-dir` nuevo borrado después (§1). Falta que fallen
+  rápido si el mundo ya existe. (Líneas citadas por el revisor; no las releí en esta ronda.)
+- `finish()` pasa por `save_all`, que recarga cada zona extra solo para que `release_all()` la libere: desperdicia
+  1,6-3,4 s por zona (el coste medido de §2.3) dentro de la ventana de 5 s de Windows. Arreglo: destruir y luego
+  guardar. Latente hoy, porque producción no tiene zonas.
+- El paso 9 (MAPBUFFER compartido) casi no puede fallar. La evidencia real de "mundo compartido" es la
+  comparación de terreno de 25 344 casillas entre mapas (§3.1) y la recarga de marcadores en el proceso hijo.
+- La cláusula entre zonas del paso 7 (`cross_found=0/0`) es vacía a 480 tiles: no citarla como evidencia de
+  aislamiento.
 
 ## 10. Máximo de zonas simultáneas, derivado de una pausa objetivo
 
@@ -467,7 +516,7 @@ medido.
 
 ## 11. Recomendaciones para las entregas 2 y 3
 
-### (a) Franja de solape (120 a 132 tiles)
+### (a) Mecanismo de zonas: solape tolerado (de d > 30 hasta 9 columnas) y franja en la división forzada
 
 **Geometría del motor (con cita de código).**
 
@@ -524,9 +573,10 @@ sigue fusionada en toda la banda 109-131, el margen cae a 0-11 tiles, no a una c
 **(i-bis) Incluso tolerando una columna de solape, el peor caso sigue oscilando.**
 
 - Esquema: fusionar con k ≤ 9, tolerar estando separados una columna de solape con k = 10, y dividir forzosamente
-  con k ≥ 11. La banda tiene un submapa de ancho en k, pero **en tiles puede ser de solo 2**: si un avatar está en
-  el último tile de su submapa y el otro en el primero, un paso de cada uno en sentidos opuestos cambia k en 2 (de
-  9 a 11), y los pasos inversos lo devuelven.
+  con k ≥ 11. La banda tiene un submapa de ancho en k, pero **en tiles puede ser de solo 2**: para que k pase de
+  9 a 11 con pasos hacia fuera, el avatar IZQUIERDO debe estar en el PRIMER tile de su submapa y el DERECHO en el
+  ÚLTIMO tile de su submapa (cada uno da un paso hacia fuera y cruza su borde); con los papeles cambiados (el
+  izquierdo en el último tile y el derecho en el primero) k no cambia. Los pasos inversos devuelven k a 9.
 - Para que la banda mida al menos N tiles de movimiento relativo hay que fijar los umbrales en tiles, no en
   submapas, y aceptar más columnas de solape. Si se fusiona con d ≤ d_f, la división forzada llega como pronto a
   d = 121, y estando separados el solape puede llegar a 11 − ⌊(d_f + 1)/12⌋ columnas:
@@ -569,6 +619,12 @@ sigue fusionada en toda la banda 109-131, el margen cae a 0-11 tiles, no a una c
 | Coherencia para los jugadores | completa | un jugador no ve ni puede atacar a las criaturas de la franja que pertenecen a la otra zona (los trackers están separados; inferencia de código) |
 | Trabajo de motor | grande (abajo) | grande (abajo) |
 
+**Coste de visión del ejemplo (explícito):** con los umbrales del ejemplo, un jugador en una zona fusionada
+tiene un margen exterior de solo ≥ 24 tiles (≥ 36 al fusionar) hacia el lado lejano del grupo, frente a un radio
+de visión de 60 tiles (`MAX_VIEW_DISTANCE = SEEX * HALF_MAPSIZE`, map_scale_constants.h:27). Es decir, un jugador
+fusionado vería solo unos 24-36 tiles al otro lado, en lugar de 60-71 cuando está solo. Es un coste de jugabilidad
+real del mecanismo, no un detalle.
+
 **(iii) Prerrequisitos de motor de cada camino.**
 
 - **Fusionar** (necesario en los dos caminos, porque ambos fusionan en algún momento; nada está hecho ni
@@ -577,6 +633,11 @@ sigue fusionada en toda la banda 109-131, el margen cae a 0-11 tiles, no a una c
     El diseño lo exige (diseño:128-129). Hoy solo puede centrarse con granularidad de submapa. No está comprobado
     si se puede hacer desde el servidor con la API pública (`load_map` en un origen elegido recarga la burbuja
     entera, del orden de un `create`) o si hace falta un desplazamiento incremental nuevo.
+  - **El desplazamiento incremental es un REQUISITO del camino preferido, no una opción.** Una zona fusionada
+    tiene que recentrarse cada vez que el centro del grupo cruza un borde de submapa. Si recentrar cuesta del
+    orden de un `create` (inferencia ya dicha en (i-bis), no medida), un grupo fusionado en movimiento se
+    pararía 1-4 s cada 12 tiles. Hace falta, por tanto, un desplazamiento incremental estilo
+    `game::update_map( x, y )` alrededor de un punto arbitrario (el actual solo sigue a `u`, game.cpp:10162-10183).
   - **Dos avatares humanos en un mismo `game`.** El motor tiene un solo `g->u`. El diseño propone `swap_avatar`,
     pero no se ha verificado que el avatar no activo sea visible, atacable y procesado por monstruos y NPC (no
     está en el creature tracker).
@@ -600,7 +661,8 @@ Lo recomendado:
 1. **Camino preferido: tolerar el solape con propiedad exclusiva**, con umbrales en tiles elegidos por margen
    (del orden de fusionar con d ≤ 30 y dividir con d ≥ 60; los valores exactos los fija la prueba de la
    entrega 3). Como mínimo exige:
-   - los dos prerrequisitos de fusión: burbuja centrada en el grupo y dos avatares humanos por `game`;
+   - los dos prerrequisitos de fusión: burbuja centrada en el grupo (con desplazamiento incremental, requisito
+     explicado en (iii)) y dos avatares humanos por `game`;
    - exclusividad de activación de NPC (`load_npcs` o un filtro del servidor tras cargar);
    - exclusividad de spawn y recolocación de monstruos (`spawn_monster`, `place_critter_around`,
      `restore_bubble_monsters`, `npc::is_active`);
@@ -608,8 +670,15 @@ Lo recomendado:
    - la visibilidad de criaturas entre zonas para los jugadores de la franja, que **no tiene solución
      identificada**.
 2. **Alternativa por cambio de motor que elimina el problema geométrico:** una burbuja por zona de tamaño
-   variable, es decir `MAPSIZE` por instancia de `map`. Hoy es una constante global (map_scale_constants.h:11),
-   y subirla para todas las zonas multiplica los submapas cargados (con 21, unas 3,6 veces). Una zona fusionada
+   variable. **Corrección de la descripción anterior:** la clase `map` YA tiene un tamaño por instancia
+   (`map::map( int mapsize, … ) : my_MAPSIZE( mapsize )`, map.cpp:308, que usa `tinymap`; la rejilla ya se
+   dimensiona con él, map.cpp:313-315). Lo que está fijado en tiempo de compilación es lo que la rodea: los
+   bitsets y arrays de `level_cache` (level_cache.h:26, 71, 88-90, 109), `apply_light_ray` (map.h:2187), los
+   límites de olor y de sonido (scent_map.h:51, scent_map.cpp:85-89 y 161; sounds.cpp:380), `HALF_MAPSIZE_X` en
+   `game::update_map` (game.cpp:10168-10172) y `MAX_VIEW_DISTANCE` (map_scale_constants.h:27). El cambio sería
+   "hacer que las cachés y `update_map` usen `my_MAPSIZE`". **Alcance NO verificado: es una estimación, no un
+   hecho** (no se contó cuántos usos más hay). Hoy el tamaño global es la constante map_scale_constants.h:11, y
+   subirla para todas las zonas multiplica los submapas cargados (con 21, unas 3,6 veces). Una zona fusionada
    podría crecer y contener al grupo con margen, y la división ocurriría muy por encima del alcance de visión. El
    centrado con granularidad de tile no es posible sin cambiar la estructura del mapa (rejilla de submapas), así
    que no lo recomiendo.
@@ -677,8 +746,8 @@ Para sopesar; ninguno se hizo.
 | Pérdida de sonidos | buffers de `sounds::` por zona (`sounds.cpp`) |
 | NPC activo en dos zonas; criaturas que pasan entre zonas por las hordas; apilado entre zonas | `load_npcs()`, `overmapbuffer::spawn_monster`, `place_critter_around` y `npc::is_active()` con zona propietaria, o un registro global "criatura activa en zona N" |
 | Doble procesado de campos, objetos y vehículos en submapas compartidos (inferencia) | marcar cada submapa con su zona procesadora y saltarlo en `process_fields`, objetos activos y vehículos de las demás |
-| **Fusión: burbuja centrada en el grupo** | alternativa a `game::update_map( u )` que centre la burbuja en un punto arbitrario con desplazamiento incremental (granularidad de submapa) |
-| **Thrashing en la franja por la cuantización a submapas** | burbuja de tamaño por zona (`MAPSIZE` por instancia de `map`; hoy es una constante global, map_scale_constants.h:11), para que una zona fusionada crezca con el grupo |
+| **Fusión: burbuja centrada en el grupo** | alternativa a `game::update_map( u )` que centre la burbuja en un punto arbitrario con desplazamiento incremental (granularidad de submapa). Es un requisito del camino preferido (ver (a)(iii)), no una opción |
+| **Thrashing en la franja por la cuantización a submapas** | burbuja de tamaño por zona: `map` ya tiene `my_MAPSIZE` por instancia (map.cpp:308, 313-315); habría que hacer que las cachés (`level_cache`, `apply_light_ray`, olor, sonido) y `game::update_map` lo usen en vez de las constantes de compilación. **Estimación de alcance NO verificada** (ver (a)(iv)2), para que una zona fusionada crezca con el grupo |
 | **Fusión: varios avatares humanos en un `game`** | que los avatares no activos estén en el creature tracker (visibles, atacables) o un `swap_avatar` que lo garantice |
 | Explosiones entre zonas | cola de explosiones por `game` |
 | Facciones, EOC globales y `unique_npcs` divergentes y no guardados | moverlos a estado de mundo o a un gestor compartido con punteros estables |
@@ -707,3 +776,47 @@ Para sopesar; ninguno se hizo.
    y EOC globales **siguen sin política**.
 6. **"El paso total debe caber en 1 s"**: se cumple con avatares quietos (60 ms con 4 zonas). Con jugadores que
    se mueven **no se ha medido**.
+
+## 13. Cambios de diseño necesarios antes de planificar las entregas 2 y 3 (del revisor final de la rama; decisiones del usuario)
+
+Estos puntos salen de la revisión final de la rama `zones-delivery-1`. Ninguno se ha decidido: son decisiones
+del usuario o trabajo de diseño pendiente. Las cifras y los mecanismos remiten a las secciones anteriores.
+
+1. **"Sin cambios de motor" y el enfoque A no pueden mantenerse a la vez.** Todo arreglo real es un cambio de
+   motor: buffers de sonido por zona (§7), `mapbuffer::save` sin liberar burbujas vivas (§6, §11(e)), propiedad
+   exclusiva de criaturas, y las políticas de misiones, hordas y viaje de NPC (§8). El usuario debe levantar
+   explícitamente la restricción para una lista nombrada de archivos del motor, o volver a jugadores atados (el
+   Riesgo 1 del diseño dice "preguntar").
+2. **Fusionar y dividir con histéresis más "nunca solapar" es geométricamente imposible** (verificado en §11(a):
+   fusionada exige k ≤ 10, separada exige k ≥ 11, sin banda común). La sección de zonas del diseño debe
+   reescribirse sobre un mecanismo elegido, y ese mecanismo necesita su propio gate.
+3. **Dos avatares humanos en un `game` (`swap_avatar`) no está probado** y es prerrequisito de cualquier
+   fusión: hacerle un gate antes de planificar la entrega 3.
+4. **La zona ancla choca con los jugadores.** La zona 0 es especial: no se puede destruir, hace el guardado, es la
+   fuente del clima y sus contadores de ID son los persistidos. Está en el punto de aparición, así que la primera
+   zona de jugador cercana a él solapa con ella al instante (doble activación de NPC, §3.1).
+   `--no-anchor-zone` es incompatible con el módulo actual.
+5. **La entrega 2 ya pone zonas en producción (una por jugador)**, así que su diseño necesita:
+   - un gancho de muerte que no pase por `is_game_over()` ni haga que `step_all` devuelva false (§8);
+   - una política para avatares inactivos o desconectados (curar, moves);
+   - una regla para el jugador cuya zona se pierde;
+   - una regla de distancia mínima para las posiciones de aparición y de reconexión;
+   - recreación de zonas al arrancar (hoy solo lo hace el autotest);
+   - un escaneo obligatorio con `raise_ids` de todos los archivos de personaje antes de que exista ninguna zona (§4);
+   - los archivos de personaje escritos dentro de `save_all`, antes de `g->save()` (§11(d)).
+6. **Pausa de guardado.** Con los valores por defecto solo cabe una zona bajo 5 s (§10). El diseño debe fijar
+   `enet_peer_timeout`, definir el guardado de cierre como destruir-y-luego-guardar y derivar el tope de zonas de
+   una pausa objetivo, no de `--players`.
+7. **Estado por zona que solo se guarda desde la zona 0:** facciones, globales de EOC, `unique_npcs`, eventos
+   temporizados, estadísticas, kills y logros son por `game` (§6, §8, §9). Las misiones son globales pero se juzgan
+   contra el avatar de la zona actual. "El personaje reaparece con todo" necesita un alcance declarado.
+8. **El presupuesto de tiempo "cabe en 1 s" vale solo para avatares inactivos** (§2.2). Los jugadores en
+   movimiento no se han medido y el salto de 14× entre 1 y 2 zonas sigue sin explicación.
+
+**Primeros commits de la entrega 2 (deuda ya documentada, código inalcanzable desde producción hoy):**
+
+- `bool entered() const` en `zone_scope`, y que los llamadores lo comprueben.
+- Unificar `destroy()` con `park_bubble()` (y `catch( ... )` en lugar de solo `std::exception`).
+- Mover los autotests y sus hooks a su propio .cpp; usar `GetProcessMemoryInfo` en lugar de
+  `K32GetProcessMemoryInfo` (MSVC); fallar rápido si el mundo del autotest ya existe; poner `create()` bajo la
+  comprobación de `scope_depth`.
