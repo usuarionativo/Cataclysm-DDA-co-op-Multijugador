@@ -1,16 +1,22 @@
 #include "server_headless.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "avatar.h"
@@ -23,8 +29,11 @@
 #include "coordinates.h"
 #include "crash.h"
 #include "debug.h"
+#include "faction.h"
 #include "filesystem.h"
 #include "game.h"
+#include "global_vars.h"
+#include "item.h"
 #include "json.h"
 #include "json_loader.h"
 #include "line.h"
@@ -43,11 +52,18 @@
 #include "rng.h"
 #include "server_world_step.h"
 #include "server_zone.h"
+#include "sounds.h"
+#include "submap.h"
 #include "type_id.h"
+#include "units.h"
+#include "visitable.h"
 #include "weather.h"
+#include "weather_gen.h"
 #include "worldfactory.h"
 
 static const mod_id MOD_INFORMATION_dda( "dda" );
+
+static const itype_id itype_rock( "rock" );
 
 static const mtype_id mon_zombie( "mon_zombie" );
 
@@ -915,6 +931,95 @@ std::string sub_str( const tripoint_abs_sm &p )
            std::to_string( p.z() ) + ")";
 }
 
+struct zone_zombie {
+    // Only compared by address after placement (never dereferenced unless it is
+    // found again in a creature tracker).
+    const monster *ptr = nullptr;
+    tripoint_abs_ms start;
+};
+
+// Places a mon_zombie exactly `dist` tiles from the avatar of the zone in `g`,
+// preferring a tile with a clear path to the avatar (so it can walk to it).
+std::optional<zone_zombie> place_zombie_at_distance( int dist )
+{
+    map &here = get_map();
+    const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+    for( const bool need_clear_path : {
+             true, false
+         } ) {
+        for( const tripoint_bub_ms &p : closest_points_first( u_pos, dist ) ) {
+            if( rl_dist( p, u_pos ) != dist || p.z() != u_pos.z() || !good_start_tile( here, p ) ||
+                ( need_clear_path && !here.clear_path( p, u_pos, dist + 1, 1, 100 ) ) ) {
+                continue;
+            }
+            if( monster *const z = g->place_critter_at( mon_zombie, p ) ) {
+                return zone_zombie{ z, here.get_abs( p ) };
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Where the zone in `g` has the monster `who` (by address), if it has it.
+std::optional<tripoint_abs_ms> tracked_pos( const monster *who )
+{
+    for( const monster &critter : g->all_monsters() ) {
+        if( &critter == who ) {
+            return critter.pos_abs();
+        }
+    }
+    return std::nullopt;
+}
+
+// Number of monsters of the zone in `g` that are `who` (by address) or stand on `at`.
+int monsters_matching( const monster *who, const std::optional<tripoint_abs_ms> &at )
+{
+    int n = 0;
+    for( const monster &critter : g->all_monsters() ) {
+        if( &critter == who || ( at && critter.pos_abs() == *at ) ) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::string ids_str( const server_zone::id_counters &c )
+{
+    return "npc=" + std::to_string( c.next_npc_id ) + " mission=" +
+           std::to_string( c.next_mission_id ) + " item_uid=" + std::to_string( c.next_item_uid );
+}
+
+// Ids handed out by the zone in `g` for step 8: its avatar, its active NPCs,
+// one NPC created now (the engine's own path: npc::randomize() calls
+// g->assign_npc_id() and gives it a starting inventory), one item and one
+// mission id.
+struct zone_ids {
+    std::vector<std::pair<int, std::string>> characters;
+    std::vector<std::int64_t> item_uids;
+    std::vector<int> mission_ids;
+};
+
+zone_ids collect_zone_ids( const std::string &label )
+{
+    zone_ids out;
+    out.characters.emplace_back( get_avatar().getID().get_value(), label + ".avatar" );
+    for( const npc &guy : g->all_npcs() ) {
+        out.characters.emplace_back( guy.getID().get_value(), label + ".npc '" + guy.get_name() + "'" );
+    }
+    npc fresh;
+    fresh.normalize();
+    fresh.randomize( npc_class_id::NULL_ID() );
+    out.characters.emplace_back( fresh.getID().get_value(), label + ".new_npc" );
+    const item rock( itype_rock );
+    out.item_uids.push_back( rock.uid().get_value() );
+    fresh.visit_items( [&out]( item * it, item * ) {
+        out.item_uids.push_back( it->uid().get_value() );
+        return VisitResponse::NEXT;
+    } );
+    out.mission_ids.push_back( g->assign_mission_id() );
+    return out;
+}
+
 int run_zones_selftest_impl( const std::string &user_dir, const std::string &self_exe,
                              int &step )
 {
@@ -934,7 +1039,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 1, "count() = " + std::to_string( server_zone::count() ) +
                            " tras init, se esperaba 1" );
     }
-    std::printf( "[zones-selftest] step 1/6 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
+    std::printf( "[zones-selftest] step 1/10 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
                  pos_str( get_avatar().pos_abs() ).c_str(), sub_str( get_map().get_abs_sub() ).c_str() );
     std::fflush( stdout );
 
@@ -964,7 +1069,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                              world_generator->active_world == nullptr ? "active_world nulo" :
                              "active_world distinto" ) );
     }
-    std::printf( "[zones-selftest] step 2/6 OK zones=2 zoneB=%d requested_at=%s "
+    std::printf( "[zones-selftest] step 2/10 OK zones=2 zoneB=%d requested_at=%s "
                  "world_generator_same_object=%s active_world=%s\n", zb, pos_str( zone_b_pos ).c_str(),
                  world_generator.get() == wg ? "yes" : "no", aw->world_name.c_str() );
     std::fflush( stdout );
@@ -1011,7 +1116,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( g.get() != g0 ) {
         return zones_fail( 3, "tras una excepción dentro de zone_scope g no es la zona ancla" );
     }
-    std::printf( "[zones-selftest] step 3/6 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
+    std::printf( "[zones-selftest] step 3/10 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
                  "restored_after_exception=yes\n", b_name.c_str(), pos_str( b_avatar_pos ).c_str(),
                  sub_str( sub_b ).c_str(), sub_str( sub0 ).c_str() );
     std::fflush( stdout );
@@ -1069,7 +1174,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            std::to_string( at_zombie_pos ) + " monstruos (" +
                            std::to_string( zombies_at_pos ) + " mon_zombie), se esperaba exactamente 1" );
     }
-    std::printf( "[zones-selftest] step 4/6 OK zombie_at=%s monsters_at_pos=1 "
+    std::printf( "[zones-selftest] step 4/10 OK zombie_at=%s monsters_at_pos=1 "
                  "zoneB_monsters_before=%d after=%d zoneB_avatar_before=%s after=%s\n",
                  pos_str( *zombie_abs ).c_str(), monsters_in_b, monsters_in_b2,
                  pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
@@ -1138,7 +1243,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            " zonas avanzaron el calendario " + std::to_string( delta_all ) +
                            " turnos: " + std::to_string( delta_all ) + " != 60" );
     }
-    std::printf( "[zones-selftest] step 5/6 OK zones=%d step_all_calls=60 turn_delta=%d "
+    std::printf( "[zones-selftest] step 5/10 OK zones=%d step_all_calls=60 turn_delta=%d "
                  "zoneB_processed_every_call=yes zoneB_min_moves_after_call=%d "
                  "zoneB_cleared_monsters=%d\n", server_zone::count(), delta_all, b_moves_min,
                  zone_b_cleared_monsters );
@@ -1170,8 +1275,432 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( g.get() != g0 ) {
         return zones_fail( 6, "tras step() g no es la zona ancla" );
     }
-    std::printf( "[zones-selftest] step 6/6 OK step_calls=60 turn_delta=%d "
+    std::printf( "[zones-selftest] step 6/10 OK step_calls=60 turn_delta=%d "
                  "zoneB_processed=no turn=%d\n", delta_step, to_turn<int>( calendar::turn ) );
+    std::fflush( stdout );
+
+    // 7. Independence: one mon_zombie 6 tiles from the avatar of each zone,
+    // 60 step_all(); each zombie moved and neither zone holds the other's
+    // zombie (by address in its creature tracker and by absolute position).
+    // Both bubbles are cleared first so only these two zombies are involved
+    // (zone B's avatar is still healed and set to 0 moves before each call).
+    step = 7;
+    int zone0_cleared = 0;
+    int zone_b_cleared_again = 0;
+    std::optional<zone_zombie> zombie_a;
+    std::optional<zone_zombie> zombie_b;
+    {
+        zone0_cleared = bubble_monster_count();
+        g->clear_zombies();
+        zombie_a = place_zombie_at_distance( 6 );
+    }
+    {
+        server_zone::zone_scope s( zb2 );
+        zone_b_cleared_again = bubble_monster_count();
+        g->clear_zombies();
+        zombie_b = place_zombie_at_distance( 6 );
+    }
+    if( !zombie_a || !zombie_b ) {
+        return zones_fail( 7, std::string( "no se pudo colocar el mon_zombie a 6 casillas en la zona " ) +
+                           ( !zombie_a ? "0" : "B" ) );
+    }
+    // Sounds left in the process-global sounds:: buffer after each step_all()
+    // (bubble coordinates of the zone processed last, consumed by the zone
+    // processed first in the next call).
+    std::size_t leftover_sounds_total = 0;
+    std::size_t leftover_sounds_max = 0;
+    for( int i = 1; i <= 60; ++i ) {
+        reset_zone_b_avatar();
+        if( !server_zone::step_all() ) {
+            return zones_fail( 7, "step_all() devolvió false en la llamada " + std::to_string( i ) );
+        }
+        const std::size_t left = sounds::get_monster_sounds().first.size();
+        leftover_sounds_total += left;
+        leftover_sounds_max = std::max( leftover_sounds_max, left );
+    }
+    const std::optional<tripoint_abs_ms> a_now = tracked_pos( zombie_a->ptr );
+    int zone0_has_b = 0;
+    int zone0_live_monsters = 0;
+    tripoint_abs_ms u0_pos = get_avatar().pos_abs();
+    std::optional<tripoint_abs_ms> b_now;
+    int zone_b_has_a = 0;
+    int zone_b_live_monsters = 0;
+    tripoint_abs_ms ub_pos;
+    {
+        server_zone::zone_scope s( zb2 );
+        b_now = tracked_pos( zombie_b->ptr );
+        zone_b_has_a = monsters_matching( zombie_a->ptr, a_now );
+        zone_b_live_monsters = bubble_monster_count();
+        ub_pos = get_avatar().pos_abs();
+    }
+    zone0_has_b = monsters_matching( zombie_b->ptr, b_now );
+    zone0_live_monsters = bubble_monster_count();
+    if( !a_now || !b_now ) {
+        return zones_fail( 7, std::string( "el zombi de la zona " ) + ( !a_now ? "0" : "B" ) +
+                           " ya no está en el creature tracker de su propia zona" );
+    }
+    if( zone0_has_b != 0 || zone_b_has_a != 0 ) {
+        return zones_fail( 7, "una zona contiene el zombi de la otra: zona 0 tiene " +
+                           std::to_string( zone0_has_b ) + " (zombi de B en " + pos_str( *b_now ) +
+                           "), zona B tiene " + std::to_string( zone_b_has_a ) + " (zombi de 0 en " +
+                           pos_str( *a_now ) + ")" );
+    }
+    if( *a_now == zombie_a->start || *b_now == zombie_b->start ) {
+        return zones_fail( 7, std::string( "el zombi de la zona " ) +
+                           ( *a_now == zombie_a->start ? "0" : "B" ) + " no se movió en 60 turnos" );
+    }
+    std::printf( "[zones-selftest] step 7/10 OK zone0_zombie %s -> %s dist_to_own_avatar %d -> %d | "
+                 "zoneB_zombie %s -> %s dist_to_own_avatar %d -> %d | cross_found=0/0 "
+                 "live_monsters zone0=%d zoneB=%d cleared zone0=%d zoneB=%d "
+                 "sounds_left_after_step_all total=%zu max=%zu\n",
+                 pos_str( zombie_a->start ).c_str(), pos_str( *a_now ).c_str(),
+                 rl_dist( zombie_a->start, u0_pos ), rl_dist( *a_now, u0_pos ),
+                 pos_str( zombie_b->start ).c_str(), pos_str( *b_now ).c_str(),
+                 rl_dist( zombie_b->start, ub_pos ), rl_dist( *b_now, ub_pos ),
+                 zone0_live_monsters, zone_b_live_monsters, zone0_cleared, zone_b_cleared_again,
+                 leftover_sounds_total, leftover_sounds_max );
+    std::fflush( stdout );
+
+    // 7b. Sound isolation: a loud sound emitted in zone B, at the bubble tile
+    // where zone 0's zombie stands in zone 0's bubble, must not reach zone 0's
+    // zombie. The sounds:: buffers are process globals keyed by bubble
+    // coordinates; without the cut at zone boundaries in step_all(), zone 0
+    // (processed first) would consume it and its zombie would wander towards
+    // it (hear_sound() sets wandf to about the volume).
+    {
+        monster *za = find_tracked_monster( zombie_a->ptr );
+        if( za == nullptr ) {
+            return zones_fail( 7, "el zombi de la zona 0 desapareció antes de la prueba de sonido" );
+        }
+        const tripoint_bub_ms phantom_at = get_map().get_bub( za->pos_abs() );
+        za->wandf = 0;
+        {
+            server_zone::zone_scope s( zb2 );
+            sounds::sound( phantom_at, 150, sounds::sound_t::combat, "zones-selftest phantom", false );
+        }
+        reset_zone_b_avatar();
+        if( !server_zone::step_all() ) {
+            return zones_fail( 7, "step_all() devolvió false en la prueba de sonido" );
+        }
+        za = find_tracked_monster( zombie_a->ptr );
+        const int wandf_a = za == nullptr ? -1 : za->wandf;
+        int wandf_b = -1;
+        {
+            server_zone::zone_scope s( zb2 );
+            if( const monster *zb_m = find_tracked_monster( zombie_b->ptr ) ) {
+                wandf_b = zb_m->wandf;
+            }
+        }
+        const server_zone::boundary_stats bs = server_zone::get_boundary_stats();
+        if( wandf_a >= 60 ) {
+            return zones_fail( 7, "la zona 0 oyó un sonido emitido en la zona B: su zombi tiene wandf=" +
+                               std::to_string( wandf_a ) + " tras un sonido de volumen 150 en la casilla de burbuja " +
+                               "(" + std::to_string( phantom_at.x() ) + "," + std::to_string( phantom_at.y() ) +
+                               ") (sonido fantasma entre zonas)" );
+        }
+        std::printf( "[zones-selftest] step 7b/10 OK phantom_sound_from_zoneB heard_by_zone0_zombie=no "
+                     "(wandf zone0=%d zoneB=%d) boundary_stats boundaries=%lld with_sounds=%lld "
+                     "sound_events_dropped=%lld\n", wandf_a, wandf_b,
+                     static_cast<long long>( bs.boundaries ), static_cast<long long>( bs.boundaries_with_sounds ),
+                     static_cast<long long>( bs.sound_events_dropped ) );
+        std::fflush( stdout );
+    }
+
+    // Report (no assertion): per-instance state that the engine keeps in each
+    // game and that is NOT shared between zones, after the 60+ turns of
+    // steps 5-7. Only zone 0's copy reaches the save (master.gsav / the
+    // anchor's .sav).
+    {
+        const auto factions_json = []() {
+            std::ostringstream out;
+            JsonOut jsout( out );
+            g->faction_manager_ptr->serialize( jsout );
+            return out.str();
+        };
+        const auto globals_json = []() {
+            std::ostringstream out;
+            JsonOut jsout( out );
+            jsout.start_object();
+            get_globals().serialize( jsout );
+            jsout.end_object();
+            return out.str();
+        };
+        const auto unique_npcs_json = []() {
+            std::ostringstream out;
+            g->serialize_json( out );
+            const std::string all = out.str();
+            const std::size_t at = all.rfind( "\"unique_npcs\"" );
+            std::string tail = at == std::string::npos ? std::string() : all.substr( at );
+            tail.erase( std::remove_if( tail.begin(), tail.end(), []( unsigned char ch ) {
+                return std::isspace( ch ) != 0;
+            } ), tail.end() );
+            return tail;
+        };
+        const std::string fa0 = factions_json();
+        const std::string gl0 = globals_json();
+        const std::size_t gl0_n = get_globals().get_global_values().size();
+        const std::string un0 = unique_npcs_json();
+        std::string fab;
+        std::string glb;
+        std::size_t glb_n = 0;
+        std::string unb;
+        {
+            server_zone::zone_scope s( zb2 );
+            fab = factions_json();
+            glb = globals_json();
+            glb_n = get_globals().get_global_values().size();
+            unb = unique_npcs_json();
+        }
+        const auto diff = []( const std::string & a, const std::string & b ) {
+            if( a == b ) {
+                return std::string( "equal=yes bytes=" ) + std::to_string( a.size() );
+            }
+            std::size_t i = 0;
+            while( i < a.size() && i < b.size() && a[i] == b[i] ) {
+                ++i;
+            }
+            const std::size_t from = i > 40 ? i - 40 : 0;
+            return "equal=no bytes zone0=" + std::to_string( a.size() ) + " zoneB=" +
+                   std::to_string( b.size() ) + " first_diff_at=" + std::to_string( i ) + " zone0[...]=\"" +
+                   a.substr( from, 100 ) + "\" zoneB[...]=\"" + b.substr( from, 100 ) + "\"";
+        };
+        std::printf( "[zones-selftest] report factions %s\n", diff( fa0, fab ).c_str() );
+        std::printf( "[zones-selftest] report eoc_global_vars entries zone0=%zu zoneB=%zu %s\n", gl0_n,
+                     glb_n, diff( gl0, glb ).c_str() );
+        std::printf( "[zones-selftest] report unique_npcs %s\n", diff( un0, unb ).c_str() );
+        std::fflush( stdout );
+    }
+
+    // 8. Unique ids across the process (Review Focus 3, TRAP 2): every
+    // character id (both avatars, active NPCs, one new NPC per zone), item uid
+    // and mission id handed out by the two zones is distinct, AND the counters
+    // that zone 0 persists to master.gsav are above all of them (Ruling 2:
+    // after a restart, counters start from master.gsav and must not hand out
+    // an id that already exists in the world).
+    step = 8;
+    std::vector<zone_ids> all_ids;
+    all_ids.push_back( collect_zone_ids( "zone0" ) );
+    {
+        server_zone::zone_scope s( zb2 );
+        all_ids.push_back( collect_zone_ids( "zoneB" ) );
+    }
+    const server_zone::id_counters persisted = server_zone::peek_ids();
+    std::map<int, std::string> seen_characters;
+    std::map<std::int64_t, int> seen_items;
+    std::map<int, int> seen_missions;
+    int max_character = 0;
+    std::int64_t max_item = 0;
+    int max_mission = 0;
+    std::size_t n_characters = 0;
+    std::size_t n_items = 0;
+    for( std::size_t z = 0; z < all_ids.size(); ++z ) {
+        for( const std::pair<int, std::string> &c : all_ids[z].characters ) {
+            const auto ins = seen_characters.emplace( c.first, c.second );
+            if( !ins.second ) {
+                return zones_fail( 8, "character_id " + std::to_string( c.first ) + " repetido: " +
+                                   ins.first->second + " y " + c.second );
+            }
+            max_character = std::max( max_character, c.first );
+            ++n_characters;
+        }
+        for( const std::int64_t uid : all_ids[z].item_uids ) {
+            if( uid == 0 ) {
+                continue;
+            }
+            const auto ins = seen_items.emplace( uid, static_cast<int>( z ) );
+            if( !ins.second ) {
+                return zones_fail( 8, "item uid " + std::to_string( uid ) + " repetido (zonas " +
+                                   std::to_string( ins.first->second ) + " y " + std::to_string( z ) + ")" );
+            }
+            max_item = std::max( max_item, uid );
+            ++n_items;
+        }
+        for( const int mid : all_ids[z].mission_ids ) {
+            if( !seen_missions.emplace( mid, static_cast<int>( z ) ).second ) {
+                return zones_fail( 8, "mission id " + std::to_string( mid ) + " repetido entre zonas" );
+            }
+            max_mission = std::max( max_mission, mid );
+        }
+    }
+    if( persisted.next_npc_id <= max_character || persisted.next_item_uid <= max_item ||
+        persisted.next_mission_id <= max_mission ) {
+        return zones_fail( 8, "los contadores que la zona 0 guarda en master.gsav (" +
+                           ids_str( persisted ) + ") no superan los ids ya repartidos (max character_id=" +
+                           std::to_string( max_character ) + " item_uid=" + std::to_string( max_item ) +
+                           " mission=" + std::to_string( max_mission ) +
+                           "): tras reiniciar se repetirían ids (Ruling 2)" );
+    }
+    std::printf( "[zones-selftest] step 8/10 OK character_ids=%zu distinct (zone0.avatar=%d "
+                 "zoneB.avatar=%d zone0.new_npc=%d zoneB.new_npc=%d) item_uids=%zu distinct "
+                 "missions=%zu distinct | persisted(zone0) %s > max character=%d item_uid=%lld "
+                 "mission=%d\n", n_characters, all_ids[0].characters.front().first,
+                 all_ids[1].characters.front().first, all_ids[0].characters.back().first,
+                 all_ids[1].characters.back().first, n_items, seen_missions.size(),
+                 ids_str( persisted ).c_str(), max_character, static_cast<long long>( max_item ),
+                 max_mission );
+    std::fflush( stdout );
+
+    // 9. Shared world: a terrain change made in one zone is in MAPBUFFER and
+    // is read from the other zone (whose bubble does not cover that tile),
+    // both directions.
+    step = 9;
+    const auto mark_tile = []( tripoint_abs_ms & where, ter_str_id & what ) {
+        map &here = get_map();
+        const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+        for( const tripoint_bub_ms &p : closest_points_first( u_pos, 8 ) ) {
+            if( rl_dist( p, u_pos ) >= 3 && p.z() == u_pos.z() && good_start_tile( here, p ) ) {
+                what = here.ter( p ) == ter_t_metal_floor.id() ? ter_t_rock_floor : ter_t_metal_floor;
+                if( !here.ter_set( p, what.id() ) ) {
+                    return false;
+                }
+                where = here.get_abs( p );
+                here.save();
+                return true;
+            }
+        }
+        return false;
+    };
+    // Terrain at `where` read straight from the shared MAPBUFFER, plus whether
+    // the bubble of the zone in `g` covers it.
+    const auto read_mapbuffer = []( const tripoint_abs_ms & where, bool & covered ) {
+        covered = get_map().inbounds( where );
+        tripoint_abs_sm sm;
+        point_sm_ms local;
+        std::tie( sm, local ) = project_remain<coords::sm>( where );
+        submap *const smp = MAPBUFFER.lookup_submap( sm );
+        return smp == nullptr ? ter_str_id::NULL_ID().id() : smp->get_ter( local );
+    };
+    tripoint_abs_ms mark_a;
+    ter_str_id ter_a;
+    if( !mark_tile( mark_a, ter_a ) ) {
+        return zones_fail( 9, "no se pudo cambiar el terreno junto al avatar de la zona 0" );
+    }
+    tripoint_abs_ms mark_b;
+    ter_str_id ter_b;
+    bool b_marked = false;
+    bool b_covers_a = true;
+    ter_id a_seen_from_b;
+    {
+        server_zone::zone_scope s( zb2 );
+        a_seen_from_b = read_mapbuffer( mark_a, b_covers_a );
+        b_marked = mark_tile( mark_b, ter_b );
+    }
+    if( !b_marked ) {
+        return zones_fail( 9, "no se pudo cambiar el terreno junto al avatar de la zona B" );
+    }
+    bool a_covers_b = true;
+    const ter_id b_seen_from_a = read_mapbuffer( mark_b, a_covers_b );
+    if( a_seen_from_b != ter_a.id() ) {
+        return zones_fail( 9, "la zona B lee en MAPBUFFER " + a_seen_from_b.id().str() + " en " +
+                           pos_str( mark_a ) + ", la zona 0 puso " + ter_a.str() );
+    }
+    if( b_seen_from_a != ter_b.id() ) {
+        return zones_fail( 9, "la zona 0 lee en MAPBUFFER " + b_seen_from_a.id().str() + " en " +
+                           pos_str( mark_b ) + ", la zona B puso " + ter_b.str() );
+    }
+    std::printf( "[zones-selftest] step 9/10 OK zone0 set %s at %s -> zoneB reads %s via MAPBUFFER "
+                 "(zoneB bubble covers it=%s) | zoneB set %s at %s -> zone0 reads %s via MAPBUFFER "
+                 "(zone0 bubble covers it=%s)\n", ter_a.c_str(), pos_str( mark_a ).c_str(),
+                 a_seen_from_b.id().c_str(), b_covers_a ? "yes" : "no", ter_b.c_str(),
+                 pos_str( mark_b ).c_str(), b_seen_from_a.id().c_str(), a_covers_b ? "yes" : "no" );
+    std::fflush( stdout );
+
+    // 10. Weather. Report: what the engine would compute for each zone at its
+    // own avatar position now (the per-zone drift without a policy), and the
+    // zones' weather after all the turns so far under the default policy.
+    // Assertions (the policy is adopted, so it is validated): under
+    // copy_anchor both zones have the same world weather; after making zone
+    // B's weather differ, one turn under per_zone keeps the difference (the
+    // check below is not vacuous) and one turn under copy_anchor removes it.
+    step = 10;
+    struct weather_view {
+        std::string id;
+        double temp_c = 0;
+        int windspeed = 0;
+        int winddirection = 0;
+        int nextweather = 0;
+        bool operator==( const weather_view &o ) const {
+            return id == o.id && temp_c == o.temp_c && windspeed == o.windspeed &&
+                   winddirection == o.winddirection && nextweather == o.nextweather;
+        }
+        std::string str() const {
+            return id + " " + std::to_string( temp_c ) + "C wind=" + std::to_string( windspeed ) + "@" +
+                   std::to_string( winddirection ) + " next_change_turn=" + std::to_string( nextweather );
+        }
+    };
+    const auto zone_weather = []() {
+        const weather_manager &w = get_weather();
+        return weather_view{ w.weather_id.str(), units::to_celsius( w.temperature ), w.windspeed,
+                             w.winddirection, to_turn<int>( w.nextweather ) };
+    };
+    // The engine's own result for the avatar's position of the zone in `g`.
+    const auto engine_weather = []() {
+        const weather_generator &gen = get_weather().get_cur_weather_gen();
+        const w_point p = gen.get_weather( get_avatar().pos_abs(), calendar::turn, g->get_seed() );
+        return weather_view{ gen.get_weather_conditions( p ).str(), units::to_celsius( p.temperature ),
+                             static_cast<int>( p.windpower ), p.winddirection, 0 };
+    };
+    const weather_view w0 = zone_weather();
+    const weather_view e0 = engine_weather();
+    weather_view wb;
+    weather_view eb;
+    {
+        server_zone::zone_scope s( zb2 );
+        wb = zone_weather();
+        eb = engine_weather();
+    }
+    std::printf( "[zones-selftest] report weather engine_at_own_position zone0={%s} zoneB={%s} "
+                 "differ=%s\n", e0.str().c_str(), eb.str().c_str(), e0 == eb ? "no" : "yes" );
+    std::printf( "[zones-selftest] report weather after_turns zone0={%s} zoneB={%s}\n",
+                 w0.str().c_str(), wb.str().c_str() );
+    std::fflush( stdout );
+    if( server_zone::get_weather_policy() != server_zone::weather_policy::copy_anchor ) {
+        return zones_fail( 10, "la política de clima por defecto no es copy_anchor" );
+    }
+    if( !( w0 == wb ) ) {
+        return zones_fail( 10, "con copy_anchor el clima diverge: zona 0 {" + w0.str() + "} zona B {" +
+                           wb.str() + "}" );
+    }
+    {
+        server_zone::zone_scope s( zb2 );
+        weather_manager &w = get_weather();
+        w.temperature = units::from_celsius( units::to_celsius( w.temperature ) + 15.0 );
+        w.windspeed += 9;
+        w.nextweather = calendar::turn + 1_days;
+    }
+    server_zone::set_weather_policy( server_zone::weather_policy::per_zone );
+    reset_zone_b_avatar();
+    if( !server_zone::step_all() ) {
+        return zones_fail( 10, "step_all() devolvió false (per_zone)" );
+    }
+    const weather_view w0_pz = zone_weather();
+    weather_view wb_pz;
+    {
+        server_zone::zone_scope s( zb2 );
+        wb_pz = zone_weather();
+    }
+    server_zone::set_weather_policy( server_zone::weather_policy::copy_anchor );
+    if( w0_pz == wb_pz ) {
+        return zones_fail( 10, "con per_zone y el clima de B alterado las zonas siguen iguales: la "
+                           "comprobación de copy_anchor no demostraría nada" );
+    }
+    reset_zone_b_avatar();
+    if( !server_zone::step_all() ) {
+        return zones_fail( 10, "step_all() devolvió false (copy_anchor)" );
+    }
+    const weather_view w0_ca = zone_weather();
+    weather_view wb_ca;
+    {
+        server_zone::zone_scope s( zb2 );
+        wb_ca = zone_weather();
+    }
+    if( !( w0_ca == wb_ca ) ) {
+        return zones_fail( 10, "copy_anchor no igualó el clima: zona 0 {" + w0_ca.str() + "} zona B {" +
+                           wb_ca.str() + "}" );
+    }
+    std::printf( "[zones-selftest] step 10/10 OK policy=copy_anchor equal_after_turns=yes | "
+                 "zoneB perturbed: per_zone 1 turn -> zone0={%s} zoneB={%s} (differ) ; copy_anchor 1 turn "
+                 "-> equal {%s}\n", w0_pz.str().c_str(), wb_pz.str().c_str(), wb_ca.str().c_str() );
     std::fflush( stdout );
 
     shutdown();

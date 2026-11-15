@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "avatar.h"
+#include "calendar.h"
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "faction.h"
@@ -27,7 +28,12 @@
 #include "point.h"
 #include "server_headless.h"
 #include "server_world_step.h"
+#include "sounds.h"
+#include "type_id.h"
+#include "units.h"
 #include "weather.h"
+#include "weather_gen.h"
+#include "weather_type.h"
 #include "worldfactory.h"
 
 // What a zone owns and what it shares (delivery-1 gate, Task 1).
@@ -50,13 +56,23 @@
 // anchor's copy is written to master.gsav by game::save()): the weather seed
 // and the faction_manager contents.
 //
+// Per-instance state that this module TREATS AS SHARED (Task 3):
+// - id counters (next_npc_id, next_mission_id, next_item_uid): one process
+//   sequence that travels with `g` (see switch_to()).
+// - world weather: zone 0 computes it and step_all() copies it into the other
+//   zones every turn (weather_policy::copy_anchor, the default).
+// Process globals that leaked between zones and are now cut at zone
+// boundaries in step_all(): the sounds:: buffers (see drop_boundary_sounds()).
+// NOT shared, observed and reported only (gate findings): faction_manager,
+// global_variables (EOC "global" variables), unique_npcs, timed events, the
+// explosion_handler queue (process global, absolute positions: not cut).
+//
 // The engine traps handled here (plan "Hechos verificados"):
 // - TRAP 1: game::game() ends with `world_generator = make_unique<worldfactory>()`.
 //   create() moves the global out before constructing the zone and moves it
 //   back right after, discarding the empty worldfactory the constructor made.
-// - TRAP 2: the id counters are per game and start at 1. create() gives every
-//   zone its own disjoint range (PROVISIONAL, see zone_counters(); Task 3 of
-//   the plan decides the final mechanism and tests it).
+// - TRAP 2: the id counters are per game and start at 1. They are handed from
+//   game to game on every zone switch, so all the zones share one sequence.
 
 namespace server_zone
 {
@@ -74,22 +90,62 @@ struct zone_entry {
 std::map<zone_id, zone_entry> zones;
 // Zone whose game is currently held by `g` (-1 before init()).
 zone_id active = -1;
-// Ids are never reused inside a process (they also select the id ranges).
+// Zone ids are never reused inside a process.
 zone_id next_zone_id = 1;
 // Live zone_scope objects that switched or pinned a zone.
 int scope_depth = 0;
 // Bumped by release_all(): scopes from an older registry do nothing.
 std::uint64_t registry_generation = 1;
 
-// PROVISIONAL id ranges (TRAP 2): zone k starts its npc/mission counters at
-// k * 10,000,000 and its item uids at k << 40. The anchor keeps the engine's
-// own counters (saved in master.gsav), far below the first range. Zone ids are
-// never reused inside a process, but ranges ARE reused across restarts.
-constexpr int id_range = 10000000;
-constexpr zone_id max_zone_id = std::numeric_limits<int>::max() / id_range - 1;
+weather_policy current_weather_policy = weather_policy::copy_anchor;
+boundary_stats stats;
 
-// Moves the game of zone `id` into `g` and parks the current one. noexcept:
-// only unique_ptr moves on registry entries that must exist.
+// Takes the id counters out of the game in `g`: consumes one id of each kind,
+// so the returned values are the first ids nobody has received yet.
+id_counters take_ids()
+{
+    id_counters c;
+    c.next_npc_id = g->assign_npc_id().get_value();
+    c.next_mission_id = g->assign_mission_id();
+    c.next_item_uid = g->assign_item_uid();
+    return c;
+}
+
+// Sets the id counters of the game in `g` (game.h must not change: the public
+// master-data reader is the only setter; it reads only the keys present).
+void give_ids( const id_counters &c )
+{
+    g->unserialize_master( json_loader::from_string(
+                               "{\"next_npc_id\":" + std::to_string( c.next_npc_id ) +
+                               ",\"next_mission_id\":" + std::to_string( c.next_mission_id ) +
+                               ",\"next_item_uid\":" + std::to_string( c.next_item_uid ) + "}" ) );
+}
+
+// Moves the game of zone `id` into `g` and parks the current one.
+//
+// ONE ID SEQUENCE FOR THE WHOLE PROCESS (TRAP 2, Review Focus 3): the
+// next_npc_id / next_mission_id / next_item_uid counters travel with `g`.
+// Every id in the engine is handed out through `g` (g->assign_npc_id(),
+// g->assign_mission_id(), generate_next_item_uid() -> g->assign_item_uid()),
+// and only one game is in `g` at a time (single thread), so the counters of
+// the game in `g` are the authoritative ones and the counters of parked games
+// are stale and never read. On every switch the leaving game's counters are
+// taken (consuming one id of each kind, a harmless gap) and given to the
+// entering game. Ids are then unique across all the zones alive in the
+// process, with no ranges and no limit on the number of zones.
+// Restart (Ruling 2): outside any zone_scope `g` is zone 0, so the counters
+// that game::serialize_master() writes to master.gsav are the shared ones,
+// above every id any zone has handed out so far; after a reload zone 0 reads
+// them back and every zone created later receives them on its first switch.
+// What is NOT covered here (Task 4): an avatar file saved AFTER master.gsav
+// (or not saved by the same save_all()) could carry an id >= the saved
+// counter; the reload must raise the counters above the ids of the avatars
+// it reads (give_ids() with the max + 1) before creating zones.
+//
+// noexcept: unique_ptr moves on registry entries that must exist, plus the
+// counter hand-off; give_ids() can only throw on allocation failure (a fixed
+// small JSON document), which terminates the process like any other
+// out-of-memory condition inside a noexcept destructor path.
 void switch_to( zone_id id ) noexcept
 {
     const auto from = zones.find( active );
@@ -97,10 +153,90 @@ void switch_to( zone_id id ) noexcept
     if( from == zones.end() || to == zones.end() || from == to ) {
         return;
     }
+    const id_counters ids = take_ids();
     // g <-> slot of the target zone, then the previous game goes to its own slot.
     std::swap( g, to->second.parked );
     from->second.parked = std::move( to->second.parked );
     active = id;
+    give_ids( ids );
+}
+
+// World weather as computed by the anchor zone (weather_policy::copy_anchor).
+// Only the world-level fields: NOT temperature_cache (keyed by bubble
+// coordinates, cleared every turn by each zone) and NOT snow_depth_map (per
+// overmap tile, updated by each zone around its own avatar).
+struct weather_snapshot {
+    units::temperature temperature = 0_K;
+    bool lightning_active = false;
+    weather_type_id weather_id = WEATHER_NULL;
+    int winddirection = 0;
+    int windspeed = 0;
+    bool weather_changed = false;
+    std::optional<units::temperature> forced_temperature;
+    w_point precise;
+    std::optional<int> wind_direction_override;
+    std::optional<int> windspeed_override;
+    weather_type_id weather_override = WEATHER_NULL;
+    time_point nextweather;
+};
+
+weather_snapshot take_weather()
+{
+    const weather_manager &w = get_weather();
+    weather_snapshot s;
+    s.temperature = w.temperature;
+    s.lightning_active = w.lightning_active;
+    s.weather_id = w.weather_id;
+    s.winddirection = w.winddirection;
+    s.windspeed = w.windspeed;
+    s.weather_changed = w.weather_changed;
+    s.forced_temperature = w.forced_temperature;
+    s.precise = *w.weather_precise;
+    s.wind_direction_override = w.wind_direction_override;
+    s.windspeed_override = w.windspeed_override;
+    s.weather_override = w.weather_override;
+    s.nextweather = w.nextweather;
+    return s;
+}
+
+void apply_weather( const weather_snapshot &s )
+{
+    weather_manager &w = get_weather();
+    w.temperature = s.temperature;
+    w.lightning_active = s.lightning_active;
+    w.weather_id = s.weather_id;
+    w.winddirection = s.winddirection;
+    w.windspeed = s.windspeed;
+    w.weather_changed = s.weather_changed;
+    w.forced_temperature = s.forced_temperature;
+    *w.weather_precise = s.precise;
+    w.wind_direction_override = s.wind_direction_override;
+    w.windspeed_override = s.windspeed_override;
+    w.weather_override = s.weather_override;
+    w.nextweather = s.nextweather;
+}
+
+// sounds:: keeps its buffers in file-static globals keyed by bubble
+// coordinates (sounds.cpp: recent_sounds, sounds_since_last_turn,
+// sound_markers), shared by every game in the process. Whatever a zone leaves
+// there after its own sounds::process_sounds() (monmove(), u.process_turn()...)
+// or whatever is emitted between step_all() calls would be consumed by the
+// NEXT zone processed, at the same bubble coordinates in another part of the
+// world (phantom sounds; it also signals hordes at the wrong place). The
+// buffers cannot be saved and restored per zone without changing sounds.cpp,
+// so with several zones they are emptied at every zone boundary: each zone
+// hears only the sounds made during its own processing up to its
+// process_sounds(). Cost (documented for the gate): late-turn sounds are lost
+// instead of being heard on the next turn. With one zone nothing changes.
+void drop_boundary_sounds()
+{
+    const std::size_t left = sounds::get_monster_sounds().first.size();
+    ++stats.boundaries;
+    stats.sound_events_dropped += static_cast<std::int64_t>( left );
+    if( left > 0 ) {
+        ++stats.boundaries_with_sounds;
+    }
+    sounds::reset_sounds();
 }
 
 // Destroys a zone's game that is not in `g`. It is moved into `g` and released
@@ -120,27 +256,19 @@ void free_game( std::unique_ptr<game> victim ) noexcept
     g = std::move( keep );
 }
 
-std::string zone_master_json( zone_id id, unsigned int seed, const std::string &factions )
-{
-    const long long base = static_cast<long long>( id ) * id_range;
-    const long long item_base = static_cast<long long>( id ) << 40;
-    return "{\"seed\":" + std::to_string( seed ) +
-           ",\"next_npc_id\":" + std::to_string( base ) +
-           ",\"next_mission_id\":" + std::to_string( base ) +
-           ",\"next_item_uid\":" + std::to_string( item_base ) +
-           ",\"factions\":" + factions + "}";
-}
-
 // Per-zone part of the new-world bootstrap (server_headless start_fresh_state()),
 // run with `g` = the new zone. No static/core/mod data is loaded again (global,
-// loaded once by boot()) and the shared calendar is not restarted.
-bool setup_zone( zone_id id, const std::string &avatar_name, const tripoint_abs_ms &avatar_pos,
+// loaded once by boot()) and the shared calendar is not restarted. The id
+// counters are NOT set here: the zone_scope that runs this already handed the
+// process-wide counters to the new zone (switch_to()).
+bool setup_zone( const std::string &avatar_name, const tripoint_abs_ms &avatar_pos,
                  unsigned int seed, const std::string &factions, std::string &err )
 {
     g->new_game = true;
-    // Counters, seed and factions through the public master-data reader
-    // (game.h must not change); only the keys present are read.
-    g->unserialize_master( json_loader::from_string( zone_master_json( id, seed, factions ) ) );
+    // Seed and factions through the public master-data reader (game.h must
+    // not change); only the keys present are read.
+    g->unserialize_master( json_loader::from_string( "{\"seed\":" + std::to_string( seed ) +
+                           ",\"factions\":" + factions + "}" ) );
 
     avatar &u = get_avatar();
     if( !u.create( character_type::NOW ) ) {
@@ -213,8 +341,8 @@ zone_id create( const std::string &avatar_name, const tripoint_abs_ms &avatar_po
         err = "create() debe llamarse con g = zona 0 (fuera de un zone_scope de otra zona)";
         return -1;
     }
-    if( next_zone_id > max_zone_id ) {
-        err = "se agotaron los rangos de ids de zona";
+    if( next_zone_id == std::numeric_limits<zone_id>::max() ) {
+        err = "se agotaron los ids de zona";
         return -1;
     }
     const zone_id id = next_zone_id++;
@@ -252,7 +380,7 @@ zone_id create( const std::string &avatar_name, const tripoint_abs_ms &avatar_po
         bool ok = false;
         try {
             zone_scope scope( id );
-            ok = setup_zone( id, avatar_name, avatar_pos, seed, factions.str(), err );
+            ok = setup_zone( avatar_name, avatar_pos, seed, factions.str(), err );
         } catch( const std::exception &e ) {
             err = std::string( "excepción al preparar la zona: " ) + e.what();
         }
@@ -358,17 +486,62 @@ bool step_all()
         ids.push_back( entry.first );
     }
     server_world::advance_world_clock();
+    const bool several = ids.size() > 1;
+    // Zone 0 is always first (std::map order): its weather after its turn is
+    // the world weather for the other zones in this turn.
+    std::optional<weather_snapshot> anchor_weather;
     bool keep_running = true;
     for( const zone_id id : ids ) {
         if( zones.find( id ) == zones.end() ) {
             continue;
         }
         zone_scope scope( id );
+        const bool copy_weather = id != 0 && anchor_weather &&
+                                  current_weather_policy == weather_policy::copy_anchor;
+        if( several ) {
+            drop_boundary_sounds();
+        }
+        // Before: the zone simulates this turn with the world weather (its own
+        // update_weather() does not fire, nextweather is the anchor's, which
+        // is already in the future). After: undoes the recomputation the
+        // engine does on a zone's first turn (g->new_game -> set_nextweather()
+        // at this zone's avatar position).
+        if( copy_weather ) {
+            apply_weather( *anchor_weather );
+        }
         if( !server_world::process_zone() ) {
             keep_running = false;
         }
+        if( copy_weather ) {
+            apply_weather( *anchor_weather );
+        }
+        if( id == 0 ) {
+            anchor_weather = take_weather();
+        }
     }
     return keep_running;
+}
+
+void set_weather_policy( weather_policy policy )
+{
+    current_weather_policy = policy;
+}
+
+weather_policy get_weather_policy()
+{
+    return current_weather_policy;
+}
+
+boundary_stats get_boundary_stats()
+{
+    return stats;
+}
+
+id_counters peek_ids()
+{
+    const id_counters c = take_ids();
+    give_ids( c );
+    return c;
 }
 
 int count()

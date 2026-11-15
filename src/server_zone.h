@@ -65,11 +65,50 @@ class zone_scope
 // then, for each registered zone in id order (zone 0 first), a zone_scope on it
 // and server_world::process_zone(). Every zone is processed even if an earlier
 // one reports game over; returns false if any zone did (true otherwise).
+// With several zones it also empties the global sounds:: buffers before each
+// zone (boundary_stats) and applies the weather policy (weather_policy).
 // Exceptions propagate (the caller catches, as with server_world::step()):
 // `g` is restored by the zone_scope, the clock has already advanced and the
 // zones after the failing one are not processed in that turn.
 // Throws std::logic_error if init() was not called.
 bool step_all();
+
+// The id counters of the game currently in `g`: the next character id (avatars
+// and NPCs), mission id and item uid it will hand out. For zone 0 outside any
+// zone_scope these are the values game::serialize_master() writes to
+// master.gsav.
+struct id_counters {
+    int next_npc_id = 0;
+    int next_mission_id = 0;
+    std::int64_t next_item_uid = 0;
+};
+// Reads the counters of `g` without consuming any id. Requires `g`.
+id_counters peek_ids();
+
+// World weather across zones (game::weather is per instance and computed at
+// the zone avatar's position, with its own random change times, so zones
+// drift apart). copy_anchor (the default, design "una zona maestra lo calcula
+// y las demás lo copian cada turno"): in step_all() every other zone gets zone
+// 0's world-level weather (type, temperature, wind, lightning, precise point,
+// overrides, next change time) before and after its turn. per_zone: each zone
+// keeps the engine's own computation (used by the autotest to measure).
+enum class weather_policy : int {
+    per_zone,
+    copy_anchor
+};
+void set_weather_policy( weather_policy policy );
+weather_policy get_weather_policy();
+
+// What step_all() found at zone boundaries in the process-global sounds::
+// buffers (the monster-sound list, as sounds::get_monster_sounds() reports
+// it) and dropped instead of letting the next zone consume it. Counted only
+// when there are several zones. Process lifetime totals.
+struct boundary_stats {
+    std::int64_t boundaries = 0;
+    std::int64_t boundaries_with_sounds = 0;
+    std::int64_t sound_events_dropped = 0;
+};
+boundary_stats get_boundary_stats();
 
 // Number of registered zones (0 before init()).
 int count();
