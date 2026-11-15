@@ -1500,17 +1500,30 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     // back exactly once after destroy() + create() with the same avatar spot.
     step = 4;
     std::optional<tripoint_abs_ms> zombie_abs;
+    mtype_id zombie_type = mon_zombie;
     int monsters_in_b = 0;
     {
         server_zone::zone_scope s( zb );
         map &here = get_map();
         const tripoint_bub_ms u_pos = get_avatar().pos_bub();
         for( const tripoint_bub_ms &p : closest_points_first( u_pos, 12 ) ) {
-            if( rl_dist( p, u_pos ) >= 8 && p.z() == u_pos.z() && good_start_tile( here, p ) &&
-                g->place_critter_at( mon_zombie, p ) != nullptr ) {
-                zombie_abs = here.get_abs( p );
-                break;
+            if( rl_dist( p, u_pos ) < 8 || p.z() != u_pos.z() || !good_start_tile( here, p ) ) {
+                continue;
             }
+            monster *const z = g->place_critter_at( mon_zombie, p );
+            if( z == nullptr ) {
+                continue;
+            }
+            // Ruling 7: the recreation loads the zombie through
+            // monster::on_load(), which runs try_upgrade() and may evolve it
+            // (its upgrade day is past on a world started late in the
+            // season). Run that same engine call now, as step 11 does
+            // (try_upgrade() loops until its next upgrade day is in the
+            // future), and expect the resulting type: the check stays exact.
+            z->try_upgrade( false );
+            zombie_abs = here.get_abs( p );
+            zombie_type = z->type->id;
+            break;
         }
         monsters_in_b = bubble_monster_count();
     }
@@ -1536,7 +1549,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         for( const monster &critter : g->all_monsters() ) {
             if( critter.pos_abs() == *zombie_abs ) {
                 ++at_zombie_pos;
-                if( critter.type->id == mon_zombie ) {
+                if( critter.type->id == zombie_type ) {
                     ++zombies_at_pos;
                 }
             }
@@ -1547,11 +1560,12 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( at_zombie_pos != 1 || zombies_at_pos != 1 ) {
         return zones_fail( 4, "en " + pos_str( *zombie_abs ) + " hay " +
                            std::to_string( at_zombie_pos ) + " monstruos (" +
-                           std::to_string( zombies_at_pos ) + " mon_zombie), se esperaba exactamente 1" );
+                           std::to_string( zombies_at_pos ) + " " + zombie_type.str() +
+                           "), se esperaba exactamente 1" );
     }
-    std::printf( "[zones-selftest] step 4/11 OK zombie_at=%s monsters_at_pos=1 "
+    std::printf( "[zones-selftest] step 4/11 OK zombie_at=%s type=%s monsters_at_pos=1 "
                  "zoneB_monsters_before=%d after=%d zoneB_avatar_before=%s after=%s\n",
-                 pos_str( *zombie_abs ).c_str(), monsters_in_b, monsters_in_b2,
+                 pos_str( *zombie_abs ).c_str(), zombie_type.c_str(), monsters_in_b, monsters_in_b2,
                  pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
     std::fflush( stdout );
 
