@@ -22,6 +22,11 @@ Se apoya en `2026-11-14-zones-gate-findings.md` (informe del gate de varias zona
 4. Pendientes de decidir más adelante: qué conjunto de gráficos (tileset) usar en el cliente (el repositorio solo
    trae `ASCIITileset` y `Larwick_Overmap`; los de sprites reales viven en otro repositorio y hay que revisar su
    licencia) y el mecanismo de seguridad de la Etapa 3.
+5. **Primer juego mínimo (decidido por el usuario el 2026-11-15).** El hito 3 (servidor y clientes gráficos
+   corriendo) se entrega primero con un alcance mínimo: el cliente gráfico soporta solo **mover, esperar y atacar
+   cuerpo a cuerpo** y se dibuja con el tileset `ASCIITileset` que ya trae el repositorio. Inventario, recoger,
+   soltar, equipar, usar, crafteo, armas a distancia, sprites reales y el resto de menús se añaden después, por
+   tandas, sobre ese primer juego. Las revisiones de cada tarea **no** se aligeran.
 
 ## Qué se entiende por "final"
 
@@ -102,8 +107,12 @@ Si el gate falla, se vuelve a hablar con el usuario antes de seguir.
    - el bucle del turno se sustituye por "esperar a la actualización del servidor, dibujar, enviar la entrada";
    - `handle_action` se intercepta en un punto central: cada acción soportada se envía al servidor en lugar de
      ejecutarse; las no soportadas se desactivan con un mensaje claro;
-   - los menús (inventario, mapa) leen la copia local del personaje;
-   - se dibuja con un tileset (decisión pendiente) y se muestran los otros jugadores a la vista.
+   - **alcance del primer juego (decisión del usuario):** las acciones soportadas son solo mover, esperar y atacar
+     cuerpo a cuerpo; todo lo demás se desactiva con un mensaje claro y se añade en tandas posteriores;
+   - los menús (inventario, mapa) leen la copia local del personaje (los menús de inventario llegan en una tanda
+     posterior al primer juego);
+   - se dibuja con el tileset `ASCIITileset` del repositorio (el tileset con sprites reales es una decisión
+     pendiente para una tanda posterior) y se muestran los otros jugadores a la vista.
 6. **Prueba de la etapa.** Servidor y dos clientes reales: conectan, se ven, uno es atacado y el otro lo ayuda,
    uno se desconecta y reconecta, otro muere y reaparece, y se reinicia el servidor sin perder nada.
    Más un cliente de prueba sin pantalla (`cataclysm-probe`) para automatizar todo esto.
@@ -156,8 +165,10 @@ Cada trabajo con su propio gate (el informe del gate explica el motivo de cada u
 
 - **E1-G:** dos avatares en un `game`; un zombi persigue y ataca al segundo avatar; guardado y recarga; el juego
   de un jugador igual.
-- **Etapa 1:** la prueba con dos clientes reales y el cliente de prueba descrita arriba; autotests y el juego de
-  un jugador sin regresiones; guardado con dos avatares; reinicio del servidor; sin warnings nuevos.
+- **Etapa 1 (primer juego mínimo):** la prueba con dos clientes reales y el cliente de prueba descrita arriba, con
+  el alcance del primer juego (mover, esperar y atacar cuerpo a cuerpo, tileset ASCII); autotests y el juego de un
+  jugador sin regresiones; guardado con dos avatares; reinicio del servidor; sin warnings nuevos. Las demás
+  acciones del cliente tienen su propia verificación en cada tanda posterior.
 - **Etapa 2:** cada trabajo con su prueba (sonido con dos zonas, guardado sin pérdidas con zonas vivas, un NPC
   del solape simulado una sola vez, recentrado de un grupo que se mueve, pausa de guardado dentro de la
   tolerancia de ENet) y la prueba de dos clientes separándose y reencontrándose.
