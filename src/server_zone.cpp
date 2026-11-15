@@ -25,6 +25,7 @@
 #include "line.h"
 #include "map.h"
 #include "map_scale_constants.h"
+#include "mapbuffer.h"
 #include "monster.h"
 #include "npc.h"
 #include "overmapbuffer.h"
@@ -433,11 +434,34 @@ bool park_bubble()
 // reloads its NPCs and takes its monsters back from the hordes. Its map
 // pointed to submaps freed by MAPBUFFER.save(); map::load() replaces every
 // grid pointer without reading the old ones.
-void reload_bubble( bool was_in_vehicle )
+// testing::fail_next_reload(): zone whose next reload fails (-1 = none).
+zone_id fail_reload_of = -1;
+
+// Throws (the zone is then lost, see save_all()) if the bubble could not be
+// reloaded: the test hook, or a submap of the bubble missing from MAPBUFFER
+// after game::load_map() (map::loadn() returns early, without throwing and
+// leaving the old grid pointer, when it fails to generate a submap; map.cpp
+// "failed to generate a submap").
+void reload_bubble( zone_id id, bool was_in_vehicle )
 {
+    if( fail_reload_of == id ) {
+        fail_reload_of = -1;
+        throw std::runtime_error( "fallo de recarga forzado por testing::fail_next_reload()" );
+    }
     map &here = get_map();
     const tripoint_abs_sm origin = here.get_abs_sub();
     g->load_map( origin );
+    const int size = here.getmapsize();
+    for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
+        for( int x = 0; x < size; ++x ) {
+            for( int y = 0; y < size; ++y ) {
+                const tripoint_abs_sm sm( origin.x() + x, origin.y() + y, z );
+                if( !MAPBUFFER.submap_exists( sm ) ) {
+                    throw std::runtime_error( "el submapa " + sm.to_string() + " no se recargó" );
+                }
+            }
+        }
+    }
     here.invalidate_map_cache( origin.z() );
     here.build_map_cache( origin.z() );
     g->load_npcs();
@@ -691,20 +715,22 @@ void raise_ids( const id_counters &at_least )
     give_ids( c );
 }
 
-bool save_all( std::string &err )
+save_report save_all()
 {
+    save_report report;
     if( zones.empty() || !g ) {
-        err = "server_zone::init() no se llamó";
-        return false;
+        report.err = "server_zone::init() no se llamó";
+        return report;
     }
     if( active != 0 || scope_depth > 0 ) {
-        err = "save_all() debe llamarse con g = zona 0, fuera de cualquier zone_scope";
-        return false;
+        report.err = "save_all() debe llamarse con g = zona 0, fuera de cualquier zone_scope";
+        return report;
     }
     // Zones that left their bubble (also partially): all of them are
     // reloaded below, whatever happens in between.
     std::vector<std::pair<zone_id, bool>> parked;
-    bool ok = true;
+    bool parked_all = true;
+    std::string save_err;
     for( const auto &entry : zones ) {
         if( entry.first == 0 ) {
             continue;
@@ -714,39 +740,65 @@ bool save_all( std::string &err )
             parked.emplace_back( entry.first, false );
             parked.back().second = park_bubble();
         } catch( const std::exception &e ) {
-            err = "excepción al descargar la zona " + std::to_string( entry.first ) + ": " + e.what();
-            ok = false;
+            save_err = "excepción al descargar la zona " + std::to_string( entry.first ) + ": " +
+                       e.what() + "; no se guardó nada";
+            parked_all = false;
             break;
         }
     }
-    if( ok ) {
+    if( parked_all ) {
         try {
             // Zone 0 (outside any zone_scope): its avatar file with its active
             // monsters, master.gsav with the shared id counters (they travel
             // with `g`), overmaps with the hordes, MAPBUFFER (which frees every
             // submap outside zone 0's bubble).
-            if( !g->save() ) {
-                err = "game::save() falló (ver " + PATH_INFO::debug().generic_u8string() + ")";
-                ok = false;
+            if( g->save() ) {
+                report.disk_ok = true;
+            } else {
+                save_err = "game::save() falló (ver " + PATH_INFO::debug().generic_u8string() + ")";
             }
         } catch( const std::exception &e ) {
-            err = std::string( "excepción al guardar: " ) + e.what();
-            ok = false;
+            save_err = std::string( "excepción al guardar: " ) + e.what();
         }
     }
+    std::string lost_err;
     for( const std::pair<zone_id, bool> &p : parked ) {
+        std::string why;
         try {
             zone_scope scope( p.first );
-            reload_bubble( p.second );
+            reload_bubble( p.first, p.second );
+            continue;
         } catch( const std::exception &e ) {
-            if( ok ) {
-                err = "excepción al recargar la zona " + std::to_string( p.first ) + ": " + e.what();
-            }
-            ok = false;
+            why = e.what();
         }
+        // Lost zone: `g` is zone 0 again (the scope restored it). Its map may
+        // point at freed submaps, so it is freed now without unloading or
+        // saving anything (map cleanup disabled in free_game()).
+        const auto it = zones.find( p.first );
+        if( it != zones.end() ) {
+            std::unique_ptr<game> victim = std::move( it->second.parked );
+            zones.erase( it );
+            free_game( std::move( victim ) );
+        }
+        report.lost_zones.push_back( p.first );
+        lost_err += ( lost_err.empty() ? "" : "; " ) + std::string( "la zona " ) + std::to_string(
+                        p.first ) + " no pudo recargar su burbuja y se liberó (inutilizable): " + why;
     }
-    return ok;
+    report.err = save_err;
+    if( !lost_err.empty() ) {
+        report.err += ( report.err.empty() ? std::string( report.disk_ok ? "disco OK; " : "" ) :
+                        std::string( "; " ) ) + lost_err;
+    }
+    return report;
 }
+
+namespace testing
+{
+void fail_next_reload( zone_id id )
+{
+    fail_reload_of = id;
+}
+} // namespace testing
 
 int count()
 {

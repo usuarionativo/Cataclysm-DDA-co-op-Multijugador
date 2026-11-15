@@ -155,8 +155,14 @@ static void log_line( const std::string &line ) {
     if( do_save ) {
         log_line( "[server] saving world..." );
         std::string err;
-        if( server_headless::save_world( err ) ) {
+        std::vector<int> lost_zones;
+        if( server_headless::save_world( err, &lost_zones ) ) {
             log_line( "[server] world saved" );
+            // The disk is fine; zones that failed to reload are gone (only
+            // possible with several server_zone zones).
+            if( !lost_zones.empty() ) {
+                std::fprintf( stderr, "[server] zones lost after the save: %s\n", err.c_str() );
+            }
         } else {
             std::fprintf( stderr, "[server] save failed: %s\n", err.c_str() );
             rc = 1;
@@ -455,8 +461,9 @@ int main( int argc, char *argv[] ) {
             if( autosave_minutes > 0 && now - last_autosave >= autosave_period ) {
                 last_autosave = now;
                 std::string save_err;
+                std::vector<int> lost_zones;
                 const wall_clock::time_point save_start = wall_clock::now();
-                const bool saved = server_headless::save_world( save_err );
+                const bool saved = server_headless::save_world( save_err, &lost_zones );
                 const wall_clock::time_point save_end = wall_clock::now();
                 const long long save_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                               save_end - save_start ).count();
@@ -465,6 +472,11 @@ int main( int argc, char *argv[] ) {
                     log_line( "[server] autosave OK turn=" +
                               std::to_string( to_turn<int>( calendar::turn ) ) + " ms=" +
                               std::to_string( save_ms ) );
+                    if( !lost_zones.empty() ) {
+                        // Disk OK; the lost zones were freed by save_all().
+                        std::fprintf( stderr, "[server] autosave: zones lost after the save: %s\n",
+                                      save_err.c_str() );
+                    }
                 } else {
                     std::fprintf( stderr, "[server] autosave failed: %s (ms=%lld)\n",
                                   save_err.c_str(), save_ms );

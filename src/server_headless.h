@@ -30,7 +30,11 @@ bool boot( const std::string &world_name, const std::string &user_dir, bool crea
 // Saves map, overmaps, MAPBUFFER, calendar and the placeholder avatar. With
 // several server_zone zones alive it calls server_zone::save_all() instead
 // (with one zone, or without server_zone, it is game::save() as before).
-bool save_world( std::string &err );
+// Returns whether the world reached the disk. `lost_zones` (optional) gets
+// the zones that could not reload their bubble after the save and were freed
+// (server_zone::save_report): the disk can be fine while zones are lost, and
+// `err` then describes the lost zones although the result is true.
+bool save_world( std::string &err, std::vector<int> *lost_zones = nullptr );
 
 // Releases the engine. Safe to call even if boot() was never called.
 void shutdown();

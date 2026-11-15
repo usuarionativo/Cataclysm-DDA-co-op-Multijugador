@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "coords_fwd.h"
 
@@ -105,8 +106,35 @@ void raise_ids( const id_counters &at_least );
 // bubble), i.e. the submaps the other zones' maps point to; and the engine
 // keeps a bubble's active monsters only in the avatar file of the game being
 // saved. Zone avatars are NOT saved here (accounts: delivery 2).
-// Returns false and fills `err` on failure; the zones are reloaded in any case.
-bool save_all( std::string &err );
+//
+// The zones are reloaded whatever happened to the save. A zone that cannot
+// reload its bubble (its map would keep pointing at freed submaps) is LOST: it
+// is freed at once, without unloading or saving anything more, and its id is
+// unregistered, so zone_scope, step_all(), save_all(), destroy() and get()
+// treat it as an unknown zone. Not fatal: what the save wrote stays valid
+// (its creatures are already in the hordes and its submaps on disk; only
+// what it had taken back before failing is lost from memory) and the other
+// zones are intact.
+struct save_report {
+    // game::save() wrote the world (map, overmaps, MAPBUFFER, master.gsav).
+    bool disk_ok = false;
+    // Zones lost while reloading after the save (now unregistered).
+    std::vector<zone_id> lost_zones;
+    // Empty when disk_ok and no zone was lost.
+    std::string err;
+    bool ok() const {
+        return disk_ok && lost_zones.empty();
+    }
+};
+save_report save_all();
+
+// Test hooks (autotest only).
+namespace testing
+{
+// The next save_all() fails to reload zone `id`, before it loads anything (as
+// if game::load_map() had thrown), so the lost-zone path can be checked.
+void fail_next_reload( zone_id id );
+} // namespace testing
 
 // World weather across zones (game::weather is per instance and computed at
 // the zone avatar's position, with its own random change times, so zones
