@@ -7,8 +7,10 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "avatar.h"
 #include "coordinates.h"
@@ -24,6 +26,7 @@
 #include "npc.h"
 #include "point.h"
 #include "server_headless.h"
+#include "server_world_step.h"
 #include "weather.h"
 #include "worldfactory.h"
 
@@ -340,6 +343,32 @@ zone_scope::~zone_scope()
     }
     --scope_depth;
     switch_to( previous );
+}
+
+bool step_all()
+{
+    if( zones.empty() ) {
+        throw std::logic_error( "server_zone::step_all() sin server_zone::init()" );
+    }
+    // Snapshot of the ids: process_zone() never creates or destroys zones,
+    // but the loop must not depend on that.
+    std::vector<zone_id> ids;
+    ids.reserve( zones.size() );
+    for( const auto &entry : zones ) {
+        ids.push_back( entry.first );
+    }
+    server_world::advance_world_clock();
+    bool keep_running = true;
+    for( const zone_id id : ids ) {
+        if( zones.find( id ) == zones.end() ) {
+            continue;
+        }
+        zone_scope scope( id );
+        if( !server_world::process_zone() ) {
+            keep_running = false;
+        }
+    }
+    return keep_running;
 }
 
 int count()

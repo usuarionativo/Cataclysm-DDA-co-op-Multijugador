@@ -61,6 +61,16 @@ class zone_scope
         std::uint64_t generation = 0;
 };
 
+// One world turn for every zone: server_world::advance_world_clock() ONCE,
+// then, for each registered zone in id order (zone 0 first), a zone_scope on it
+// and server_world::process_zone(). Every zone is processed even if an earlier
+// one reports game over; returns false if any zone did (true otherwise).
+// Exceptions propagate (the caller catches, as with server_world::step()):
+// `g` is restored by the zone_scope, the clock has already advanced and the
+// zones after the failing one are not processed in that turn.
+// Throws std::logic_error if init() was not called.
+bool step_all();
+
 // Number of registered zones (0 before init()).
 int count();
 // The game of zone `id`, or nullptr if there is no such zone.

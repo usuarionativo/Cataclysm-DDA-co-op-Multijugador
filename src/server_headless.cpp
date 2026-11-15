@@ -933,7 +933,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         return zones_fail( 1, "count() = " + std::to_string( server_zone::count() ) +
                            " tras init, se esperaba 1" );
     }
-    std::printf( "[zones-selftest] step 1/4 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
+    std::printf( "[zones-selftest] step 1/6 OK zones=1 anchor_avatar_at=%s anchor_sub=%s\n",
                  pos_str( get_avatar().pos_abs() ).c_str(), sub_str( get_map().get_abs_sub() ).c_str() );
     std::fflush( stdout );
 
@@ -963,7 +963,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                              world_generator->active_world == nullptr ? "active_world nulo" :
                              "active_world distinto" ) );
     }
-    std::printf( "[zones-selftest] step 2/4 OK zones=2 zoneB=%d requested_at=%s "
+    std::printf( "[zones-selftest] step 2/6 OK zones=2 zoneB=%d requested_at=%s "
                  "world_generator_same_object=%s active_world=%s\n", zb, pos_str( zone_b_pos ).c_str(),
                  world_generator.get() == wg ? "yes" : "no", aw->world_name.c_str() );
     std::fflush( stdout );
@@ -1010,7 +1010,7 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
     if( g.get() != g0 ) {
         return zones_fail( 3, "tras una excepción dentro de zone_scope g no es la zona ancla" );
     }
-    std::printf( "[zones-selftest] step 3/4 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
+    std::printf( "[zones-selftest] step 3/6 OK zoneB_avatar=%s at=%s zoneB_sub=%s anchor_sub=%s "
                  "restored_after_exception=yes\n", b_name.c_str(), pos_str( b_avatar_pos ).c_str(),
                  sub_str( sub_b ).c_str(), sub_str( sub0 ).c_str() );
     std::fflush( stdout );
@@ -1068,10 +1068,66 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
                            std::to_string( at_zombie_pos ) + " monstruos (" +
                            std::to_string( zombies_at_pos ) + " mon_zombie), se esperaba exactamente 1" );
     }
-    std::printf( "[zones-selftest] step 4/4 OK zombie_at=%s monsters_at_pos=1 "
+    std::printf( "[zones-selftest] step 4/6 OK zombie_at=%s monsters_at_pos=1 "
                  "zoneB_monsters_before=%d after=%d zoneB_avatar_before=%s after=%s\n",
                  pos_str( *zombie_abs ).c_str(), monsters_in_b, monsters_in_b2,
                  pos_str( b_avatar_pos ).c_str(), pos_str( b2_avatar_pos ).c_str() );
+    std::fflush( stdout );
+
+    // Moves of zone B's avatar (nobody controls it, so they only grow when
+    // zone B is processed). Informational only, not a check.
+    const auto zone_b_moves = [zb2]() {
+        server_zone::zone_scope s( zb2 );
+        return get_avatar().get_moves();
+    };
+
+    // 5. One shared calendar (Review Focus 4): with zones 0 and B alive, 60
+    // step_all() calls advance calendar::turn by exactly 60, not 60 per zone.
+    step = 5;
+    const int b_moves_before_all = zone_b_moves();
+    const int turn_before_all = to_turn<int>( calendar::turn );
+    for( int i = 1; i <= 60; ++i ) {
+        if( !server_zone::step_all() ) {
+            return zones_fail( 5, "step_all() devolvió false en la llamada " + std::to_string( i ) );
+        }
+        if( g.get() != g0 ) {
+            return zones_fail( 5, "tras step_all() g no es la zona ancla (llamada " +
+                               std::to_string( i ) + ")" );
+        }
+    }
+    const int delta_all = to_turn<int>( calendar::turn ) - turn_before_all;
+    if( delta_all != 60 ) {
+        return zones_fail( 5, "60 step_all() con " + std::to_string( server_zone::count() ) +
+                           " zonas avanzaron el calendario " + std::to_string( delta_all ) +
+                           " turnos: " + std::to_string( delta_all ) + " != 60" );
+    }
+    std::printf( "[zones-selftest] step 5/6 OK zones=%d step_all_calls=60 turn_delta=%d "
+                 "zoneB_avatar_moves %d -> %d\n", server_zone::count(), delta_all,
+                 b_moves_before_all, zone_b_moves() );
+    std::fflush( stdout );
+
+    // 6. step() still processes only the current zone (zone 0 here, outside
+    // any zone_scope) and advances exactly one turn per call.
+    step = 6;
+    const int b_moves_before_step = zone_b_moves();
+    const int turn_before_step = to_turn<int>( calendar::turn );
+    for( int i = 1; i <= 60; ++i ) {
+        if( !server_world::step() ) {
+            return zones_fail( 6, "step() devolvió false en la llamada " + std::to_string( i ) );
+        }
+    }
+    const int delta_step = to_turn<int>( calendar::turn ) - turn_before_step;
+    if( delta_step != 60 ) {
+        return zones_fail( 6, "60 step() sobre la zona 0 avanzaron el calendario " +
+                           std::to_string( delta_step ) + " turnos: " + std::to_string( delta_step ) +
+                           " != 60" );
+    }
+    if( g.get() != g0 ) {
+        return zones_fail( 6, "tras step() g no es la zona ancla" );
+    }
+    std::printf( "[zones-selftest] step 6/6 OK step_calls=60 turn_delta=%d "
+                 "zoneB_avatar_moves %d -> %d turn=%d\n", delta_step, b_moves_before_step,
+                 zone_b_moves(), to_turn<int>( calendar::turn ) );
     std::fflush( stdout );
 
     shutdown();

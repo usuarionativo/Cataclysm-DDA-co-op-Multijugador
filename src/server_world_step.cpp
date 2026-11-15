@@ -265,11 +265,109 @@ void overmap_npc_move()
 
 } // namespace
 
-// SYNC: mirror of do_turn() from src/do_turn.cpp:468-797 @ commit 81309a5, same
-// order, with the input/UI/sound/autosave/screenshot parts left out.
+// SYNC: step() below is the mirror of do_turn() from src/do_turn.cpp:468-797 @
+// commit 81309a5, same order, with the input/UI/sound/autosave/screenshot parts
+// left out. Since delivery 1 (multi-zone gate, Task 2) the world turn is split
+// in two:
+//   - advance_world_clock(): do_turn.cpp:488 (calendar::turn += 1_turns), the
+//     only once-per-world-turn part (classification below);
+//   - process_zone(): everything else of the mirror (do_turn.cpp:470-487 and
+//     490-788) on the zone in `g`, without the clock.
+// Both still run from the single body of step(), which keeps the do_turn()
+// order: step() calls advance_world_clock() at the do_turn.cpp:488 position
+// unless process_zone() asked it to skip the clock (step_skips_clock). The
+// body cannot move to another function: src/game.h only befriends
+// server_world::step() (game::is_game_over(), gamemode and npcs_dirty are
+// private) and editing game.h would rebuild ~500 objects.
+// server_zone::step_all() = advance_world_clock() once + process_zone() for
+// every zone.
 // MANTENER EN SINCRONÍA con do_turn.cpp: si esa función cambia, actualizar esta copia.
 // TODO: merge both into one shared function once do_turn.cpp may be modified
 // (Step 2 of the co-op project or later).
+//
+// WHAT IS ONCE PER WORLD TURN AND WHAT IS PER ZONE (delivery-1 gate, Task 2).
+// Criterion: what each callee actually reads and mutates. A call goes to
+// advance_world_clock() only if it touches process-wide state alone; if it
+// reads or writes anything reached through `g` (map, avatar, creature
+// tracker, weather, scent, timed events...) it stays per zone, even when it
+// also writes shared storage.
+//
+//   ONCE PER WORLD TURN (advance_world_clock):
+//     calendar::turn += 1_turns           process global; nothing else.
+//
+//   PER ZONE, but writes SHARED storage (overmap_buffer / mission storage):
+//     overmap_buffer.process_mongroups()  overmapbuffer.cpp:714: only the
+//         overmaps within MAPSIZE*2 submaps of get_player_character() = g->u.
+//         Run once with the anchor avatar, the overmaps around the other
+//         zones would never be processed. Cost: an overmap near two zones
+//         gets its dying groups decayed twice on that day (not guarded).
+//     overmap_buffer.move_hordes()        overmapbuffer.cpp:724 /
+//         overmap.cpp:1566: same avatar-centred overmap selection, and a
+//         horde entity stepping into the bubble is placed with
+//         g->place_critter_around() on get_map(), i.e. into THIS zone.
+//         Double movement is guarded per entity (last_processed ==
+//         calendar::turn), so running it per zone is safe; but an entity
+//         processed by zone A that steps into zone B's bubble stays in the
+//         overmap layer (B's call skips it this turn).
+//     overmap_buffer.move_nemesis()       gated by the zone avatar's
+//         HAS_NEMESIS trait; walks every overmap (would run once per zone
+//         whose avatar has the trait).
+//     overmap_npc_move()                  NPCs travelling within 600 submaps
+//         of THIS zone's avatar (get_npcs_near_player) and then
+//         g->reload_npcs(). Two zones within range of the same travelling
+//         NPC move it twice per time_between_npc_OM_moves.
+//     overmap_buffer.set_scent()          this zone's avatar scent.
+//     mission::process_all()              world_missions is process global,
+//         but mission::fail()/wrap_up()/is_complete() use get_avatar(). The
+//         first zone that sees an expired deadline fails it (status guard:
+//         later zones skip it), so the owner is only notified if it is the
+//         avatar of that zone; wrap_up() of a giver-less mission happens in
+//         the owner's zone, which is correct only per zone.
+//     g->perhaps_add_random_npc()         spawn chance around THIS avatar,
+//         inserted into overmap_buffer: the hourly spawn rate scales with the
+//         number of zones.
+//
+//   PER ZONE (game instance state): placeholder heal, g->is_game_over(),
+//     g->new_game weather setup, g->gamemode, swapping_dimensions, weather
+//     (temperature_cache, update_weather, handle_weather_effects),
+//     g->load_npcs(), get_timed_events() (game::timed_events), the avatar
+//     (update_body, activity, process_turn, bodytemp, morale, power), light
+//     level, lightmap/floor/map/visibility caches, scent map, falling,
+//     vehicles, fields, items, monmove() (monsters + active NPCs), furniture
+//     and terrain field emission.
+//
+//   PROCESS GLOBAL BUFFERS used per zone (NOT moved, NOT made per zone):
+//     sounds:: (recent_sounds and sounds_since_last_turn are global and keyed
+//     by tripoint_bub_ms) and the explosion_handler queue (global, absolute
+//     positions). Whatever one zone leaves in them after its own
+//     process_sounds()/process_explosions() is consumed by the next zone
+//     processed. Listed in the Task 2 report for the gate.
+void advance_world_clock()
+{
+    calendar::turn += 1_turns;
+}
+
+namespace
+{
+
+// True only while process_zone() runs step(): step() then leaves the clock to
+// the caller (server_zone::step_all()).
+bool step_skips_clock = false;
+
+} // namespace
+
+bool process_zone()
+{
+    // Reset on every path, also when step() throws.
+    struct reset_flag {
+        ~reset_flag() {
+            step_skips_clock = false;
+        }
+    } reset;
+    step_skips_clock = true;
+    return step();
+}
+
 bool step()
 {
     avatar &u = get_avatar();
@@ -284,6 +382,8 @@ bool step()
     // The placeholder CAN still die inside a step (e.g. a zombie hit in
     // monmove()); that is not undone: its killer, time_died and any missions
     // failed by Character::die() remain. The next step only heals it back.
+    // Only the avatar with the placeholder name (the anchor zone's) is kept
+    // alive: avatars of other zones are NOT healed and keep their moves.
     if( u.name == server_headless::placeholder_avatar_name ) {
         for( const bodypart_id &bp : u.get_all_body_parts() ) {
             u.set_part_hp_cur( bp, u.get_part_hp_max( bp ) );
@@ -299,9 +399,12 @@ bool step()
 
     weather_manager &weather = get_weather();
     if( g->new_game ) {
-        // First turn after boot: same weather setup as do_turn(). Unlike
-        // do_turn(), the calendar still advances so that every step() is
-        // exactly one turn.
+        // First turn after boot (or after server_zone::create()): same weather
+        // setup as do_turn(). Unlike do_turn(), the calendar still advances
+        // so that every step() / step_all() is exactly one turn. Under
+        // step_all() the clock has already advanced here, so nextweather is
+        // set to the new turn (update_weather() below still fires: it runs
+        // when calendar::turn >= nextweather).
         g->new_game = false;
         if( get_option<std::string>( "ETERNAL_WEATHER" ) != "normal" ) {
             weather.weather_override = static_cast<weather_type_id>
@@ -315,7 +418,12 @@ bool step()
     if( g->gamemode ) {
         g->gamemode->per_turn();
     }
-    calendar::turn += 1_turns;
+    // The once-per-world-turn part. Skipped under process_zone(): there the
+    // caller (server_zone::step_all()) has advanced the clock once for all
+    // the zones before processing any of them.
+    if( !step_skips_clock ) {
+        advance_world_clock();
+    }
 
     //used for dimension swapping
     if( g->swapping_dimensions ) {
