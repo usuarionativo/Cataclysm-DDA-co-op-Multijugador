@@ -17,8 +17,8 @@ medidas de tiempo y memoria son n=1** (una sola ejecución): no hay repeticiones
 
 ## 0. Resumen ejecutivo
 
-- **Veredicto del gate: PASS.** `--zones-selftest`, `--headless-selftest` y `--world-selftest` terminan en
-  `RESULT: PASS`, `exit=0`, en dos ejecuciones. Las comprobaciones B1-B4 del plan pasan: dos `game` en un
+- **Veredicto del gate: PASS.** `--zones-selftest` y `--world-selftest` terminan en `RESULT: PASS`, `exit=0`, en
+  dos ejecuciones cada uno, y `--headless-selftest` en su única ejecución. Las comprobaciones B1-B4 del plan pasan: dos `game` en un
   proceso, reloj único, mundo compartido, y guardado y recarga de dos zonas.
 - **La memoria no es el límite.** Cada zona extra suma unos 35 MB de working set y 52-56 MB de memoria
   comprometida (privada). Con 4 zonas el pico del proceso fue de 957,80 MB, lejos del tope de 5500 MB.
@@ -36,7 +36,10 @@ medidas de tiempo y memoria son n=1** (una sola ejecución): no hay repeticiones
   - **Un NPC dentro de la franja quedó activo en las dos zonas a la vez como el mismo objeto** (mismo
     `character_id`) en 30 de 30 turnos, también tras `save_all` y tras destruir la zona B. Además siguió en los
     dos trackers después de salir de la franja.
-  - Los zombis vivos sembrados en cada zona no se perdieron ni cambiaron de zona.
+  - Los 12 zombis vivos sembrados en la zona 0 siguieron siendo 12 tras los turnos, tras `save_all` y tras
+    `destroy` (120, 90 y 60 tiles). La población de B no se sigue: cambió sin explicar (190 → 192, 184 → 183).
+    Que ningún zombi cambiara de zona no se midió directamente; `same_object=0` junto con el conteo constante de la
+    zona 0 solo es consistente con ello.
   - No hubo caídas.
 - **Solape: lo que NO se puede descartar.** El experimento no estaba construido para disparar la duplicación de
   monstruos (ver §3.2): las dos poblaciones sembradas nunca llegaron a encontrarse, no hubo entidades de horda en
@@ -46,8 +49,9 @@ medidas de tiempo y memoria son n=1** (una sola ejecución): no hay repeticiones
   vehículos de los submapas compartidos. **Que no aparecieran monstruos duplicados no significa que no los
   haya.**
 - **Contradicción con el diseño:** el NPC duplicado incumple la regla "ninguna criatura puede ser simulada por
-  dos zonas". Además, la regla "nunca solapar + fusionar con histéresis" no tiene banda de histéresis posible
-  (§11(a)).
+  dos zonas". Además, la regla "nunca solapar + fusionar con histéresis" no tiene banda de histéresis posible:
+  con burbujas alineadas a submapas, en el peor caso un solo paso cruza el umbral (desfase 10 ↔ 11) a 1-4 s por
+  transición. Ningún esquema evita a la vez el thrashing y la doble simulación sin cambiar el motor (§11(a)).
 - **Sonidos:** con dos o más zonas se pierde todo sonido producido después de `process_sounds()`, también en
   la zona 0. Arreglarlo exige cambiar el motor (`sounds.cpp`).
 
@@ -240,8 +244,9 @@ en la franja desde la zona 0 antes de crear B.
        velocidad efectiva no se midió.
      - `destroy(B)` le llamó `on_unload()` mientras la zona 0 lo tenía activo (server_zone.cpp, cuerpo de
        `destroy`). La zona 0 lo conservó (`npc_in_zone0_after_destroy=1`, medido).
-3. **Los zombis vivos sembrados no se perdieron ni cambiaron de zona:** la zona 0 tenía 12 al crear B y 12 tras
-   los turnos, tras `save_all` y tras `destroy` en las pruebas de 120, 90 y 60 tiles.
+3. **Los zombis vivos sembrados en la zona 0 no se perdieron:** la zona 0 tenía 12 al crear B y 12 tras los
+   turnos, tras `save_all` y tras `destroy` en las pruebas de 120, 90 y 60 tiles. Que no cambiaran de zona solo es
+   consistente con `same_object=0` y ese conteo; no se midió directamente.
 4. **Sin caídas** en ninguna de las cinco pruebas.
 5. **Inexplicado:** a 120 tiles la población de B pasó de 190 a 192 monstruos durante los 30 turnos (a 90 tiles,
    de 184 a 183). Puede ser entrada desde las hordas o spawn del motor; no se midió el origen.
@@ -254,8 +259,9 @@ en la franja desde la zona 0 antes de crear B.
      message will follow backtrace)` y `(continued from above) ERROR : ...`. Por eso contó 3 líneas en la
      prueba de 140 tiles y 1 más en la del NPC (4 líneas = 3 mensajes).
    - El registro del motor agrupa repeticiones y escribe la última línea más tarde, de ahí que esa línea cayera
-     en la ventana del NPC. **Por la hora, los tres mensajes pertenecen a la prueba de 140 tiles** (sin solape,
-     zona B recién creada con 218 monstruos).
+     en la ventana del NPC. **Inferencia:** por la hora, los tres mensajes pertenecen a la prueba de 140 tiles (sin
+     solape, zona B recién creada con 218 monstruos). El log de medición no tiene marcas de tiempo por prueba: la
+     atribución sale de comparar las horas del debug.log con la duración acumulada de las fases medidas.
    - Ninguno ocurrió en pruebas con solape. Su relación con las zonas no está verificada.
 
 ### 3.2 Lo que el experimento NO puede descartar (mismo peso que lo anterior)
@@ -421,13 +427,23 @@ clientes reales.
   servidor no atiende ningún paquete ni responde a los pings de ENet.
 - **Timeout de ENet.** Ni `src/net_server.cpp` ni `src/net_client.cpp` llaman a `enet_peer_timeout`, así que
   rigen los valores por defecto: `ENET_PEER_TIMEOUT_LIMIT=32`, `MINIMUM=5000` ms, `MAXIMUM=30000` ms (enet.h:229-231).
-  - ENet desconecta un par cuando un comando fiable lleva sin confirmación al menos `timeoutMinimum`, si su
-    retransmisión ya alcanzó 32 veces el RTT, o `timeoutMaximum` en cualquier caso (protocol.c:1354-1358).
+  - Cuándo desconecta ENet a un par:
+    - Al enviar un comando fiable, su `roundTripTimeout` inicial es `peer->roundTripTime + 4 *
+      peer->roundTripTimeVariance`, y su límite es `roundTripTimeoutLimit = timeoutLimit * roundTripTimeout`, es
+      decir 32 veces ese valor inicial (protocol.c:1469-1472).
+    - Cada retransmisión duplica `roundTripTimeout` (protocol.c:1370).
+    - ENet desconecta cuando el comando más antiguo sin confirmar lleva al menos `timeoutMinimum` y su
+      `roundTripTimeout` ya alcanzó ese límite, o cuando lleva `timeoutMaximum` en cualquier caso
+      (protocol.c:1354-1358).
   - El cliente envía pings fiables de ENet cada 500 ms (`ENET_PEER_PING_INTERVAL`).
-  - Con un RTT bajo (LAN), el límite de 32×RTT se alcanza enseguida, así que **el cliente daría por muerto al
-    servidor a los ~5 s de silencio**. Con un RTT alto, entre 5 y 30 s.
+  - Con un RTT y una varianza bajos (LAN), el límite de 32 veces el timeout inicial se alcanza tras pocas
+    duplicaciones, así que **el cliente daría por muerto al servidor a los ~5 s de silencio**. Con RTT alto, entre
+    5 y 30 s.
   - Consecuencia: un guardado de 4,3-5,0 s (2 zonas) está en el límite, y uno de 6,4 s (3 zonas) o de 8,1 s
     (4 zonas) desconectaría probablemente a los clientes de LAN.
+- **`create` también para la red.** Una creación de zona tarda 1,0-4,2 s (medido: `create_ms` de 1013,34 a
+  4222,88) en el mismo hilo, así que crear una zona (por ejemplo al dividir un grupo) también puede acercarse a
+  la ventana de unos 5 s de ENet. **Inferencia.**
 - **El cierre en Windows.** Al cerrar la consola, cerrar sesión o apagar, el manejador de consola espera a que
   `finish()` guarde, pero Windows mata el proceso cuando vence su propio plazo, de unos 5 s
   (server_main.cpp:93-99).
@@ -453,59 +469,114 @@ medido.
 
 ### (a) Franja de solape (120 a 132 tiles)
 
-**Geometría.**
+**Geometría del motor (con cita de código).**
 
-- Una burbuja mide 132 tiles de lado (11 submapas de 12 tiles), centrada en el submapa del avatar.
-- Dos zonas separadas **no solapan con seguridad solo si d ≥ 132**: el desfase entre los submapas de los avatares
-  es al menos ⌊d/12⌋ y hacen falta 11. Medido: a 140 tiles franja 0×0, a 120 tiles 12×132.
-- Una zona fusionada contiene a dos avatares separados d con un margen m hasta el borde exterior solo si
-  **d ≤ 132 − 2m**. Margen exterior de cada avatar con el centrado en el grupo: (132 − d)/2.
+- Una burbuja tiene `MAPSIZE` = 11 submapas de `SEEX` = 12 tiles por lado, es decir 132 tiles
+  (map_scale_constants.h:11 y :16, `MAPSIZE_X = SEEX * MAPSIZE` en :19). Su rejilla está **alineada a submapas**:
+  el origen (`get_abs_sub()`) es siempre un submapa entero.
+- **Dónde queda el origen:**
+  - Al moverse, `game::update_map()` (game.cpp:10162-10183) desplaza la burbuja de submapa en submapa hasta que
+    la x de burbuja del avatar queda en `[HALF_MAPSIZE_X, HALF_MAPSIZE_X + SEEX)`. Es decir, el avatar siempre
+    está en el submapa central (índice `HALF_MAPSIZE` = 5) y el origen es su submapa − 5.
+  - `server_zone::create` hace lo mismo al crear: `g->load_map( centre - point( HALF_MAPSIZE, HALF_MAPSIZE ) )`
+    (server_zone.cpp, `setup_zone`).
+  - Por eso, para dos zonas separadas, **el desfase entre los orígenes de las burbujas es igual al desfase entre
+    los submapas de los avatares**.
+- **Definición que uso:** k = diferencia de índices de submapa entre los dos avatares en el eje en que se separan,
+  con submapa = ⌊x/12⌋. Para una distancia d en tiles, k vale entre ⌊d/12⌋ y ⌊(d + 11)/12⌋ según dónde caiga cada
+  avatar dentro de su submapa:
+  - k = 11 **puede darse desde d = 121** y está garantizado con d ≥ 132.
+  - k ≤ 10 está garantizado con d ≤ 120.
+  - k ≤ 9 está garantizado con d ≤ 108 y es posible hasta d = 119.
+- **Zonas separadas:** cada burbuja ocupa las columnas [sub − 5, sub + 5], así que se solapan en 11 − k columnas
+  de submapa (ninguna con k ≥ 11). Medido: a 120 tiles el solape fue de 12×132 tiles (1 columna, k = 10); a
+  140 tiles, 0×0.
+- **Zona fusionada:** una sola burbuja de 11 columnas en un origen elegido contiene a los dos avatares solo si
+  **k ≤ 10**. Le sobran e = 10 − k columnas para repartir entre los dos lados.
+  - El margen exterior de un avatar (tiles hasta el borde de la burbuja por su lado) es 12 × (columnas sobrantes
+    de su lado) + su posición dentro de su submapa hacia ese borde (**0 a 11 tiles**, según la alineación).
+  - Para comparar: un jugador solo, con `update_map`, tiene siempre al menos 60 tiles (5 columnas) por cada lado,
+    lo mismo que el radio de visión de 60.
 
-| d (tiles) | Margen exterior | Comentario |
+| k (desfase en submapas) | d posible (tiles) | Columnas sobrantes e | Margen exterior de cada avatar fusionado (reparto equilibrado) | Solape si están separados |
+|---|---|---|---|---|
+| 2 | 13-35 | 8 | 48-59 y 48-59 | 9 columnas |
+| 4 | 37-59 | 6 | 36-47 y 36-47 | 7 columnas |
+| 6 | 61-83 | 4 | 24-35 y 24-35 | 5 columnas |
+| 8 | 85-107 | 2 | 12-23 y 12-23 | 3 columnas |
+| 9 | 97-119 | 1 | 12-23 y **0-11** | 2 columnas |
+| 10 | 109-131 | 0 | **0-11 y 0-11** | 1 columna |
+| 11 | 121-143 | — (no cabe: división forzada) | — | 0 |
+
+El modelo continuo de la versión anterior (margen (132 − d)/2, "6 tiles a 120") era una idealización: con desfase
+10 el margen real es la posición dentro del submapa, **de 0 a 11 tiles, y puede ser 0**. Además, mientras la zona
+sigue fusionada en toda la banda 109-131, el margen cae a 0-11 tiles, no a una cifra fija.
+
+**(i) "Nunca solapar + fusionar" se reduce a un único umbral y puede oscilar.**
+
+- Separadas sin solape exige k ≥ 11; fusionadas exige k ≤ 10. No hay ningún desfase en que ambos estados sean
+  válidos, así que no cabe histéresis.
+- Además, k cambia en 1 cada vez que un avatar cruza un borde de submapa. **En el peor caso de alineación**, los
+  dos avatares están junto a bordes de submapa: un solo paso de uno lleva k de 10 a 11 (división forzada) y el paso
+  de vuelta lo devuelve a 10 (fusión). Dos jugadores que se mueven cerca de esa distancia pueden provocar una
+  transición **en cada paso**.
+
+**(i-bis) Incluso tolerando una columna de solape, el peor caso sigue oscilando.**
+
+- Esquema: fusionar con k ≤ 9, tolerar estando separados una columna de solape con k = 10, y dividir forzosamente
+  con k ≥ 11. La banda tiene un submapa de ancho en k, pero **en tiles puede ser de solo 2**: si un avatar está en
+  el último tile de su submapa y el otro en el primero, un paso de cada uno en sentidos opuestos cambia k en 2 (de
+  9 a 11), y los pasos inversos lo devuelven.
+- Para que la banda mida al menos N tiles de movimiento relativo hay que fijar los umbrales en tiles, no en
+  submapas, y aceptar más columnas de solape. Si se fusiona con d ≤ d_f, la división forzada llega como pronto a
+  d = 121, y estando separados el solape puede llegar a 11 − ⌊(d_f + 1)/12⌋ columnas:
+
+| Fusionar con d ≤ | Banda mínima de histéresis (peor caso) | Solape máximo tolerado estando separados |
 |---|---|---|
-| 12 | 60 | igual al radio de visión |
-| 60 | 36 | |
-| 90 | 21 | |
-| 120 | 6 | |
-| 131 | 0,5 | |
+| 119 (k ≤ 9 posible) | 2 tiles | 1 columna (12×132) |
+| 108 (k ≤ 9 garantizado) | 13 tiles | 2 columnas |
+| 96 | 25 tiles | 3 columnas |
+| 60 | 61 tiles | 6 columnas |
 
-**(i) "Nunca solapar + fusionar" no tiene banda de histéresis.** Las zonas separadas solo son válidas con d ≥ 132
-y la fusionada solo con d ≤ 132 − 2m. Para cualquier m > 0 hay un **hueco (132 − 2m, 132) donde ningún estado es
-válido**, y no hay una banda donde ambos lo sean. El esquema se reduce a un único umbral en d ≈ 132 con m ≈ 0. La
-versión anterior de este informe ("dividir solo a ≥ 144 tiles") era geométricamente imposible: un avatar a
-132-143 tiles del otro quedaría fuera del mapa de su propia zona fusionada.
+- **Coste de cada oscilación** (cifras medidas, n=1):
+  - Una división es un `create`: 1013-4223 ms en las mediciones (`create_ms` de 1013,34 a 4222,88).
+  - Una fusión es un `destroy` (6,41-21,89 ms) más recentrar la burbuja superviviente. Esto último es del orden de
+    otro `create`, porque hoy solo se puede con `load_map`. **Inferencia, no medido.**
+  - Si alguna transición guardara, se sumaría un `save_all` (4,3-5,0 s con 2 zonas).
+  - En el peor caso, una oscilación por paso = **1-4 s de mundo y red parados por cada paso** de los jugadores, con
+    la ventana de 5 s de ENet cerca (§10). **El riesgo de thrashing es real con cualquier banda de menos de un
+    submapa entero en tiles.**
 
-Costes de ese umbral único:
+**(ii) La alternativa real: tolerar el solape con propiedad exclusiva de las criaturas de la franja.**
 
-- **Oscilación:** dos jugadores caminando a unos 132 tiles cruzarían el umbral cada pocos pasos. Frecuencia **no
-  medida** (exige jugadores en movimiento, entrega 3).
-- **Cada transición cuesta lo medido:** `create` 1,0-4,2 s más `destroy` 6-22 ms, y la zona fusionada debe
-  recargar su mapa con el nuevo centro (del orden de un `create`, inferencia). Son varios segundos con el mundo y
-  la red parados (ver §10), en cada cruce.
-- **Visión:** justo por debajo del umbral, la zona fusionada deja a cada avatar a 0-6 tiles de su borde exterior
-  (d = 120-131), frente a un radio de visión de 60. Más allá del borde no hay mapa, ni monstruos ni terreno
-  simulados, aunque el cliente los esperaría ver.
-
-**(ii) La alternativa real: tolerar el solape con propiedad exclusiva de las criaturas de la franja.** Las zonas
-siguen separadas hasta que d sea pequeño (por ejemplo, fusionar con d ≤ 60, margen 36). Entre 60 y 132 se solapan,
-y cada criatura de la franja pertenece a una sola zona. Comparación con lo medido:
+- Las zonas siguen separadas, cada avatar centrado en su burbuja, y cada criatura de la franja pertenece a una sola
+  zona.
+- Fusionar y dividir se eligen por margen, no por geometría forzada, y los umbrales se fijan **en tiles**: un
+  umbral expresado en k también puede cruzarse con 2 tiles de movimiento en el peor caso. Por ejemplo:
+  - fusionar con d ≤ 30 (entonces k ≤ ⌊41/12⌋ = 3, e ≥ 7, margen ≥ 36 tiles por lado);
+  - dividir con d ≥ 60 (mientras siguen fusionados, d ≤ 59, k ≤ ⌊70/12⌋ = 5, e ≥ 5, margen mínimo de 24 tiles);
+  - la banda de histéresis mide 30 tiles de movimiento relativo, y estando separados con d > 30 se toleran hasta
+    11 − ⌊31/12⌋ = 9 columnas de solape.
+- Comparación con lo medido:
 
 | | Nunca solapar + fusionar | Tolerar solape con propiedad exclusiva |
 |---|---|---|
-| Histéresis | imposible (umbral único ≈ 132) | posible (fusionar a d ≤ 60, separar a d ≥ 132, solapar en medio) |
-| Coste de transición | 1-4 s por cruce, posiblemente frecuentes | raras (solo al cruzar 60 o 132 con histéresis) |
-| Visión | margen 0-6 tiles cerca del umbral | normal: cada avatar centrado en su burbuja |
+| Umbrales | único: fusionada con k ≤ 10, separadas con k ≥ 11 | libres, en tiles: p. ej. fusionar con d ≤ 30, dividir con d ≥ 60, solapar estando separados |
+| Banda de histéresis (peor caso, en tiles) | ninguna; una transición por paso es posible | la elegida (30 tiles en el ejemplo) |
+| Coste de transición | 1-4 s por cruce (medido: `create` 1,0-4,2 s), posiblemente en cada paso | el mismo por cruce, pero raros |
+| Visión | margen 0-11 tiles con k = 10 (puede ser 0) | separados: normal (≥ 60, cada avatar centrado); fusionados: ≥ 24 tiles con los umbrales del ejemplo (≥ 36 al fusionar) |
 | Doble simulación | ninguna (si nunca hay solape) | **es justo el riesgo medido**: hoy un NPC de la franja queda activo en las dos zonas como el mismo objeto (30/30 turnos, más allá de la franja, tras guardar y tras destruir); además, campos, objetos y vehículos de la franja se procesarían dos veces (inferencia, no verificado) |
 | Coherencia para los jugadores | completa | un jugador no ve ni puede atacar a las criaturas de la franja que pertenecen a la otra zona (los trackers están separados; inferencia de código) |
 | Trabajo de motor | grande (abajo) | grande (abajo) |
 
 **(iii) Prerrequisitos de motor de cada camino.**
 
-- **Fusionar** (ninguno está hecho ni verificado):
+- **Fusionar** (necesario en los dos caminos, porque ambos fusionan en algún momento; nada está hecho ni
+  verificado):
   - Una burbuja centrada en el centro del grupo en lugar de `game::update_map( u )`, que sigue a un único avatar.
-    El diseño lo exige (diseño:128-129). No está comprobado si se puede hacer desde el servidor con la API pública
-    (`load_map` en un origen elegido recarga la burbuja entera, del orden de un `create`) o si hace falta un
-    desplazamiento incremental nuevo.
+    El diseño lo exige (diseño:128-129). Hoy solo puede centrarse con granularidad de submapa. No está comprobado
+    si se puede hacer desde el servidor con la API pública (`load_map` en un origen elegido recarga la burbuja
+    entera, del orden de un `create`) o si hace falta un desplazamiento incremental nuevo.
   - **Dos avatares humanos en un mismo `game`.** El motor tiene un solo `g->u`. El diseño propone `swap_avatar`,
     pero no se ha verificado que el avatar no activo sea visible, atacable y procesado por monstruos y NPC (no
     está en el creature tracker).
@@ -516,18 +587,35 @@ y cada criatura de la franja pertenece a una sola zona. Comparación con lo medi
     franja que no son suyos.
   - La visibilidad cruzada de criaturas entre zonas para los jugadores de la franja (sin solución identificada).
 
-**(iv) Recomendación.** **Ninguna opción es satisfactoria con el motor tal cual.** "Nunca solapar" choca con la
-geometría (no hay histéresis) y con el coste medido de cada transición. "Tolerar el solape" choca con la doble
-simulación que ya se midió.
+**(iv) Recomendación.** **Ningún esquema evita a la vez el thrashing y la doble simulación sin cambiar el motor.**
 
-La opción menos mala:
+- "Nunca solapar" no tiene histéresis posible y en el peor caso de alineación transita en cada paso, a 1-4 s por
+  transición.
+- Cualquier banda útil (13 tiles o más en el peor caso) exige tolerar 2 o más columnas de solape. Con el motor tal
+  cual, cualquier solape duplica NPC (medido) y probablemente el procesado de los submapas compartidos
+  (inferencia).
 
-- Separar a d ≥ 132 y fusionar a d ≤ 120, y en la banda 120-132 tolerar un solape acotado de como máximo una
-  columna de submapas (12×132 tiles, medido a 120 tiles).
-- Exige, como mínimo, la exclusividad de activación de NPC (`load_npcs` o un filtro del servidor tras cargar) y
-  que los submapas de la franja se procesen en una sola zona.
-- La fusión a 120 deja 6 tiles de margen exterior, un coste de visión que hay que aceptar o reducir bajando el
-  umbral de fusión, lo que ensancha la franja tolerada.
+Lo recomendado:
+
+1. **Camino preferido: tolerar el solape con propiedad exclusiva**, con umbrales en tiles elegidos por margen
+   (del orden de fusionar con d ≤ 30 y dividir con d ≥ 60; los valores exactos los fija la prueba de la
+   entrega 3). Como mínimo exige:
+   - los dos prerrequisitos de fusión: burbuja centrada en el grupo y dos avatares humanos por `game`;
+   - exclusividad de activación de NPC (`load_npcs` o un filtro del servidor tras cargar);
+   - exclusividad de spawn y recolocación de monstruos (`spawn_monster`, `place_critter_around`,
+     `restore_bubble_monsters`, `npc::is_active`);
+   - que los submapas de la franja los procese una sola zona (campos, objetos activos, vehículos);
+   - la visibilidad de criaturas entre zonas para los jugadores de la franja, que **no tiene solución
+     identificada**.
+2. **Alternativa por cambio de motor que elimina el problema geométrico:** una burbuja por zona de tamaño
+   variable, es decir `MAPSIZE` por instancia de `map`. Hoy es una constante global (map_scale_constants.h:11),
+   y subirla para todas las zonas multiplica los submapas cargados (con 21, unas 3,6 veces). Una zona fusionada
+   podría crecer y contener al grupo con margen, y la división ocurriría muy por encima del alcance de visión. El
+   centrado con granularidad de tile no es posible sin cambiar la estructura del mapa (rejilla de submapas), así
+   que no lo recomiendo.
+3. **Si no se hace ningún cambio de motor:** limitar el co-op a "una zona por grupo con jugadores atados" (el
+   riesgo 1 del diseño), o aceptar el thrashing en el peor caso. Ninguna de las dos es satisfactoria.
+
 
 **Qué NO se sabe todavía** y qué prueba lo decidiría:
 
@@ -569,7 +657,7 @@ Ninguna de estas propuestas está probada.
 | Propuesta | Efecto esperado | Coste / viabilidad |
 |---|---|---|
 | **Subir el timeout de ENet** (`enet_peer_timeout` en servidor y cliente, p. ej. mínimo 15 s y máximo 30 s) | los clientes sobreviven a pausas de hasta unos 15 s: 4 zonas medidas (8,1 s) con margen | trivial (código de red del servidor y del cliente); a cambio, una desconexión real tarda más en detectarse |
-| **Atender la red entre fases dentro de `save_all`** (un callback que llame a `server.poll(0)` entre el aparcado de cada zona, `g->save()` y la recarga de cada zona) | las pausas sin red bajan al tramo más largo: una recarga de zona o `g->save()`, unos 1,4-3,4 s según lo medido (inferencia) | código del servidor (`server_zone`), sin tocar el motor; mientras dura no hay turnos y los paquetes de acciones deben encolarse, no aplicarse |
+| **Atender la red entre fases dentro de `save_all`** (un callback que llame a `server.poll(0)` entre el aparcado de cada zona, `g->save()` y la recarga de cada zona) | las pausas sin red bajan al tramo más largo, una recarga de zona o `g->save()`. Ninguna fase se midió por separado. Una recarga de zona estaría en torno a 1,6-3,4 s (diferencia por zona extra de `save_all`, inferencia). `g->save()` con zonas aparcadas escribe también los submapas de esas zonas, así que dura más que los 1,42 s medidos con 1 zona, y **su duración real, y con ella la cota inferior de la pausa, no se conoce** | código del servidor (`server_zone`), sin tocar el motor; mientras dura no hay turnos y los paquetes de acciones deben encolarse, no aplicarse |
 | **Escalonar el guardado por zona a lo largo de varios ticks** | — | **No es posible sin cambiar el motor:** `MAPBUFFER.save()` libera todo lo que está fuera de la burbuja del `g` actual, así que todas las zonas extra deben estar aparcadas durante el único `g->save()` y recargarse después. El guardado es de golpe. Lo que sí se puede repartir es la recarga de cada zona en ticks posteriores, dejando esas zonas congeladas hasta recargarse (otra forma de pausa por zona) |
 | **Tope de zonas ligado a la pausa objetivo** | ver §10: P < 5 s → 1 zona; P ≤ 10 s → 4 zonas | trivial; rechazar crear zonas por encima del tope |
 | **Guardado de cierre dentro de la ventana de Windows (~5 s)** | evitar que el sistema mate el proceso a mitad de guardado | en el cierre no hace falta recargar: bastaría con `destroy` de las zonas extra (6-22 ms cada una, medido) y un único `game::save()` (1,42 s con 1 zona, medido; con los submapas de las zonas destruidas pendientes de escribir costaría más, no medido). Alternativa: aceptar el cierre solo tras un autoguardado reciente y no guardar al salir |
@@ -589,7 +677,8 @@ Para sopesar; ninguno se hizo.
 | Pérdida de sonidos | buffers de `sounds::` por zona (`sounds.cpp`) |
 | NPC activo en dos zonas; criaturas que pasan entre zonas por las hordas; apilado entre zonas | `load_npcs()`, `overmapbuffer::spawn_monster`, `place_critter_around` y `npc::is_active()` con zona propietaria, o un registro global "criatura activa en zona N" |
 | Doble procesado de campos, objetos y vehículos en submapas compartidos (inferencia) | marcar cada submapa con su zona procesadora y saltarlo en `process_fields`, objetos activos y vehículos de las demás |
-| **Fusión: burbuja centrada en el grupo** | alternativa a `game::update_map( u )` que centre la burbuja en un punto arbitrario con desplazamiento incremental |
+| **Fusión: burbuja centrada en el grupo** | alternativa a `game::update_map( u )` que centre la burbuja en un punto arbitrario con desplazamiento incremental (granularidad de submapa) |
+| **Thrashing en la franja por la cuantización a submapas** | burbuja de tamaño por zona (`MAPSIZE` por instancia de `map`; hoy es una constante global, map_scale_constants.h:11), para que una zona fusionada crezca con el grupo |
 | **Fusión: varios avatares humanos en un `game`** | que los avatares no activos estén en el creature tracker (visibles, atacables) o un `swap_avatar` que lo garantice |
 | Explosiones entre zonas | cola de explosiones por `game` |
 | Facciones, EOC globales y `unique_npcs` divergentes y no guardados | moverlos a estado de mundo o a un gestor compartido con punteros estables |
@@ -605,7 +694,10 @@ Para sopesar; ninguno se hizo.
 1. **"Ninguna criatura puede ser simulada por dos zonas"** no se cumple si las zonas solapan: medido con un NPC,
    activo en las dos zonas en 30 de 30 turnos y fuera de la franja. El motor no lo impide.
 2. **"Fusión y división con histéresis"** es geométricamente imposible si a la vez se exige "nunca solapar"
-   (§11(a)): o se tolera un solape acotado, o el umbral es único y oscila.
+   (§11(a)). Con burbujas alineadas a submapas, la zona fusionada solo vale con desfase ≤ 10 y las separadas sin
+   solape con ≥ 11. En el peor caso de alineación, un paso basta para cruzar el umbral, a 1-4 s por transición.
+   Una banda de 13 tiles o más exige tolerar 2 o más columnas de solape, que con el motor actual duplican NPC
+   (medido).
 3. **"Fusión y división son costosas y raras"**: el **guardado** es igual de costoso y no es raro (8,1 s con 4
    zonas). Con la red en el mismo hilo y el timeout de ENet por defecto, desconectaría probablemente a los
    clientes (inferencia de código, no probado).
