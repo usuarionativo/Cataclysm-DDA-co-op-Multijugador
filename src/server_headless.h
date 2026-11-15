@@ -105,6 +105,15 @@ int run_zones_selftest( const std::string &user_dir, const std::string &self_exe
 // once, both avatars and that new ids do not collide with saved ones.
 int run_zones_selftest_phase2( const std::string &user_dir, const std::string &expect );
 
+// Multi-zone measurements (--zones-measure, a report without assertions):
+// boots world "ZonesMeasure" and prints "[zones-measure] key=value" lines with
+// the process memory and the step_all() time with 1..4 zones (the ramp stops
+// above a 5500 MB working set), create/destroy/save_all times, step_all() with
+// hundreds of monsters (1 and 2 zones), and the overlap experiment (zone B at
+// 140/120/90/60 tiles from zone 0: creatures present in both zones, terrain
+// mismatches, debug.log errors). Returns 0 once it ran to the end.
+int run_zones_measure( const std::string &user_dir );
+
 // Building blocks of the new-world bootstrap, shared with server_zone.
 // Need a booted engine; they use the current `g`.
 namespace internal

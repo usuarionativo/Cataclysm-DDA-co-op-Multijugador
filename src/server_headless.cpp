@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -75,6 +76,13 @@
 #include "weather_gen.h"
 #include "weather_type.h"
 #include "worldfactory.h"
+
+#if defined(_WIN32)
+#if 1 // HACK: Hack to prevent reordering of #include "platform_win.h" by IWYU
+#include "platform_win.h"
+#endif
+#include <psapi.h> // K32GetProcessMemoryInfo (--zones-measure)
+#endif
 
 static const mod_id MOD_INFORMATION_dda( "dda" );
 
@@ -3088,7 +3096,674 @@ int run_zones_phase2_impl( const std::string &user_dir, const std::string &expec
     return 0;
 }
 
+// ---- --zones-measure (Task 5): measurements and the overlap experiment ----
+// A report, not a test: nothing here is asserted. Every result is a line
+// "[zones-measure] key=value ...", flushed at once, so a process killed half
+// way still leaves the numbers it reached.
+
+using zone_ids_list = std::vector<server_zone::zone_id>;
+using measure_clock = std::chrono::steady_clock;
+
+// Ruling 1: the zone ramp stops above this process working set.
+constexpr double measure_ws_limit_mb = 5500.0;
+
+void mline( const std::string &s )
+{
+    std::printf( "[zones-measure] %s\n", s.c_str() );
+    std::fflush( stdout );
+}
+
+std::string f2( double v )
+{
+    char buf[64];
+    std::snprintf( buf, sizeof( buf ), "%.2f", v );
+    return buf;
+}
+
+double ms_since( measure_clock::time_point t0 )
+{
+    return std::chrono::duration<double, std::milli>( measure_clock::now() - t0 ).count();
+}
+
+struct mem_sample {
+    double working_set_mb = -1.0;
+    double peak_working_set_mb = -1.0;
+    // Private committed bytes (PagefileUsage).
+    double commit_mb = -1.0;
+};
+
+// Process memory from the Windows API (GetProcessMemoryInfo, kernel32);
+// -1 elsewhere or if the call fails.
+mem_sample process_memory()
+{
+    mem_sample s;
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    pmc.cb = sizeof( pmc );
+    if( K32GetProcessMemoryInfo( GetCurrentProcess(), &pmc, sizeof( pmc ) ) ) {
+        const double mb = 1024.0 * 1024.0;
+        s.working_set_mb = static_cast<double>( pmc.WorkingSetSize ) / mb;
+        s.peak_working_set_mb = static_cast<double>( pmc.PeakWorkingSetSize ) / mb;
+        s.commit_mb = static_cast<double>( pmc.PagefileUsage ) / mb;
+    }
+#endif
+    return s;
+}
+
+std::string mem_str( const mem_sample &m )
+{
+    return "working_set_mb=" + f2( m.working_set_mb ) + " peak_working_set_mb=" +
+           f2( m.peak_working_set_mb ) + " commit_mb=" + f2( m.commit_mb );
+}
+
+// Uncontrolled zone avatars: the engine only heals the anchor's placeholder,
+// and a dead avatar takes the engine's game-over path. Full HP and moves 0
+// for every zone's avatar, outside the timed region.
+void keep_avatars_alive( const zone_ids_list &ids )
+{
+    for( const server_zone::zone_id id : ids ) {
+        server_zone::zone_scope s( id );
+        avatar &u = get_avatar();
+        for( const bodypart_id &bp : u.get_all_body_parts() ) {
+            u.set_part_hp_cur( bp, u.get_part_hp_max( bp ) );
+        }
+        u.set_moves( 0 );
+    }
+}
+
+int zone_monsters( server_zone::zone_id id )
+{
+    server_zone::zone_scope s( id );
+    return bubble_monster_count();
+}
+
+std::string monsters_per_zone( const zone_ids_list &ids, int *total = nullptr )
+{
+    std::string out;
+    int sum = 0;
+    for( const server_zone::zone_id id : ids ) {
+        const int n = zone_monsters( id );
+        sum += n;
+        out += ( out.empty() ? "" : "," ) + std::to_string( id ) + ":" + std::to_string( n );
+    }
+    if( total != nullptr ) {
+        *total = sum;
+    }
+    return out;
+}
+
+void clear_monsters( const zone_ids_list &ids )
+{
+    for( const server_zone::zone_id id : ids ) {
+        server_zone::zone_scope s( id );
+        g->clear_zombies();
+    }
+}
+
+// Up to `n` mon_zombie in the zone in `g`, on good tiles of the avatar's level
+// with even absolute x and y, at least `min_dist` tiles from the avatar,
+// closest first (`in_rect`, if given, limits them to an absolute rectangle).
+int place_zombies( int n, int min_dist,
+                   const std::optional<std::pair<point_abs_ms, point_abs_ms>> &in_rect = std::nullopt )
+{
+    map &here = get_map();
+    const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+    int placed = 0;
+    for( const tripoint_bub_ms &p : closest_points_first( u_pos, 66 ) ) {
+        if( placed >= n ) {
+            break;
+        }
+        if( rl_dist( p, u_pos ) < min_dist || p.z() != u_pos.z() || !good_start_tile( here, p ) ) {
+            continue;
+        }
+        const tripoint_abs_ms a = here.get_abs( p );
+        if( a.x() % 2 != 0 || a.y() % 2 != 0 ) {
+            continue;
+        }
+        if( in_rect && ( a.x() < in_rect->first.x() || a.x() >= in_rect->second.x() ||
+                         a.y() < in_rect->first.y() || a.y() >= in_rect->second.y() ) ) {
+            continue;
+        }
+        if( g->place_critter_at( mon_zombie, p ) != nullptr ) {
+            ++placed;
+        }
+    }
+    return placed;
+}
+
+struct step_timing {
+    int turns = 0;
+    double mean_ms = 0.0;
+    double max_ms = 0.0;
+    int false_returns = 0;
+};
+
+// `turns` calls of server_zone::step_all(); only the call itself is timed.
+step_timing time_step_all( const zone_ids_list &ids, int turns )
+{
+    step_timing t;
+    double total = 0.0;
+    for( int i = 0; i < turns; ++i ) {
+        keep_avatars_alive( ids );
+        const measure_clock::time_point t0 = measure_clock::now();
+        const bool ok = server_zone::step_all();
+        const double ms = ms_since( t0 );
+        total += ms;
+        t.max_ms = std::max( t.max_ms, ms );
+        if( !ok ) {
+            ++t.false_returns;
+        }
+        ++t.turns;
+    }
+    t.mean_ms = turns > 0 ? total / turns : 0.0;
+    return t;
+}
+
+void report_step_all( const zone_ids_list &ids, const std::string &monsters_label, int turns )
+{
+    int before = 0;
+    const std::string per_zone_before = monsters_per_zone( ids, &before );
+    const step_timing t = time_step_all( ids, turns );
+    int after = 0;
+    const std::string per_zone_after = monsters_per_zone( ids, &after );
+    mline( "step_all zones=" + std::to_string( ids.size() ) + " monsters=" + monsters_label +
+           " turns=" + std::to_string( t.turns ) + " mean_ms=" + f2( t.mean_ms ) + " max_ms=" +
+           f2( t.max_ms ) + " false_returns=" + std::to_string( t.false_returns ) +
+           " monsters_before=" + std::to_string( before ) + " (" + per_zone_before + ")" +
+           " monsters_after=" + std::to_string( after ) + " (" + per_zone_after + ")" );
+}
+
+void report_save_all( const zone_ids_list &ids, const std::string &label )
+{
+    const measure_clock::time_point t0 = measure_clock::now();
+    const server_zone::save_report r = server_zone::save_all();
+    const double ms = ms_since( t0 );
+    mline( "save_all zones=" + std::to_string( ids.size() ) + " " + label + " ms=" + f2( ms ) +
+           " disk_ok=" + ( r.disk_ok ? "yes" : "no" ) + " lost_zones=" +
+           std::to_string( r.lost_zones.size() ) + ( r.err.empty() ? "" : " err='" + r.err + "'" ) );
+}
+
+// ---- overlap experiment helpers ----
+
+std::uintmax_t debug_log_size()
+{
+    std::error_code ec;
+    const std::uintmax_t s = std::filesystem::file_size( PATH_INFO::debug().get_unrelative_path(),
+                             ec );
+    return ec ? 0 : s;
+}
+
+// Lines appended to debug.log since byte `from` that carry an ERROR (every
+// debugmsg is logged as ERROR); `first` gets the first one (shortened).
+int debug_log_errors_since( std::uintmax_t from, std::string &first )
+{
+    std::ifstream in( PATH_INFO::debug().get_unrelative_path(), std::ios::binary );
+    if( !in ) {
+        return -1;
+    }
+    in.seekg( static_cast<std::streamoff>( from ) );
+    int n = 0;
+    std::string line;
+    while( std::getline( in, line ) ) {
+        if( line.find( "ERROR " ) != std::string::npos ) {
+            if( n == 0 ) {
+                first = line.substr( 0, 300 );
+            }
+            ++n;
+        }
+    }
+    return n;
+}
+
+// The creatures of one zone, for comparing two zones.
+struct zone_creatures {
+    // Absolute positions of monsters and NPCs (avatar excluded).
+    std::vector<tripoint_abs_ms> positions;
+    // Addresses of the monster / npc objects.
+    std::vector<const Creature *> objects;
+    std::vector<int> npc_ids;
+    int monsters = 0;
+    int npcs = 0;
+    int in_rect = 0;
+};
+
+struct abs_rect {
+    point_abs_ms lo;
+    point_abs_ms hi; // exclusive
+    bool contains( const tripoint_abs_ms &p ) const {
+        return p.x() >= lo.x() && p.x() < hi.x() && p.y() >= lo.y() && p.y() < hi.y();
+    }
+    int width() const {
+        return std::max( 0, hi.x() - lo.x() );
+    }
+    int height() const {
+        return std::max( 0, hi.y() - lo.y() );
+    }
+};
+
+abs_rect bubble_rect( server_zone::zone_id id )
+{
+    server_zone::zone_scope s( id );
+    const map &here = get_map();
+    const tripoint_abs_ms o = project_to<coords::ms>( here.get_abs_sub() );
+    const int size = here.getmapsize() * SEEX;
+    return abs_rect{ o.xy(), o.xy() + point_rel_ms( size, size ) };
+}
+
+zone_creatures creatures_of( server_zone::zone_id id, const abs_rect &strip )
+{
+    zone_creatures c;
+    server_zone::zone_scope s( id );
+    for( const monster &critter : g->all_monsters() ) {
+        c.positions.push_back( critter.pos_abs() );
+        c.objects.push_back( &critter );
+        ++c.monsters;
+        if( strip.contains( critter.pos_abs() ) ) {
+            ++c.in_rect;
+        }
+    }
+    for( const npc &guy : g->all_npcs() ) {
+        c.positions.push_back( guy.pos_abs() );
+        c.objects.push_back( &guy );
+        c.npc_ids.push_back( guy.getID().get_value() );
+        ++c.npcs;
+        if( strip.contains( guy.pos_abs() ) ) {
+            ++c.in_rect;
+        }
+    }
+    std::sort( c.positions.begin(), c.positions.end() );
+    std::sort( c.objects.begin(), c.objects.end() );
+    std::sort( c.npc_ids.begin(), c.npc_ids.end() );
+    return c;
+}
+
+template<typename T>
+int common_count( const std::vector<T> &a, const std::vector<T> &b )
+{
+    std::vector<T> out;
+    std::set_intersection( a.begin(), a.end(), b.begin(), b.end(), std::back_inserter( out ) );
+    return static_cast<int>( out.size() );
+}
+
+struct overlap_dups {
+    int same_pos = 0;
+    int same_object = 0;
+    int same_npc_id = 0;
+    int total() const {
+        return same_pos + same_object + same_npc_id;
+    }
+};
+
+overlap_dups compare_zones( server_zone::zone_id a, server_zone::zone_id b, const abs_rect &strip,
+                            zone_creatures *ca_out = nullptr, zone_creatures *cb_out = nullptr )
+{
+    const zone_creatures ca = creatures_of( a, strip );
+    const zone_creatures cb = creatures_of( b, strip );
+    overlap_dups d;
+    d.same_pos = common_count( ca.positions, cb.positions );
+    d.same_object = common_count( ca.objects, cb.objects );
+    d.same_npc_id = common_count( ca.npc_ids, cb.npc_ids );
+    if( ca_out != nullptr ) {
+        *ca_out = ca;
+    }
+    if( cb_out != nullptr ) {
+        *cb_out = cb;
+    }
+    return d;
+}
+
+std::string dups_str( const overlap_dups &d )
+{
+    return "same_pos=" + std::to_string( d.same_pos ) + " same_object=" + std::to_string(
+               d.same_object ) + " same_npc_id=" + std::to_string( d.same_npc_id );
+}
+
+// Terrain and furniture of every tile of `strip` at level `z`, read through
+// the map of zone `a` and of zone `b`: tiles that differ.
+int terrain_mismatches( server_zone::zone_id a, server_zone::zone_id b, const abs_rect &strip,
+                        int z, int &compared )
+{
+    std::vector<std::pair<ter_id, furn_id>> seen_a;
+    compared = 0;
+    {
+        server_zone::zone_scope s( a );
+        map &here = get_map();
+        for( int x = strip.lo.x(); x < strip.hi.x(); ++x ) {
+            for( int y = strip.lo.y(); y < strip.hi.y(); ++y ) {
+                const tripoint_bub_ms p = here.get_bub( tripoint_abs_ms( x, y, z ) );
+                seen_a.emplace_back( here.ter( p ), here.furn( p ) );
+            }
+        }
+    }
+    int mismatches = 0;
+    server_zone::zone_scope s( b );
+    map &here = get_map();
+    std::size_t i = 0;
+    for( int x = strip.lo.x(); x < strip.hi.x(); ++x ) {
+        for( int y = strip.lo.y(); y < strip.hi.y(); ++y ) {
+            const tripoint_bub_ms p = here.get_bub( tripoint_abs_ms( x, y, z ) );
+            if( seen_a[i] != std::make_pair( here.ter( p ), here.furn( p ) ) ) {
+                ++mismatches;
+            }
+            ++i;
+            ++compared;
+        }
+    }
+    return mismatches;
+}
+
+abs_rect intersect( const abs_rect &a, const abs_rect &b )
+{
+    abs_rect r{ point_abs_ms( std::max( a.lo.x(), b.lo.x() ), std::max( a.lo.y(), b.lo.y() ) ),
+                point_abs_ms( std::min( a.hi.x(), b.hi.x() ), std::min( a.hi.y(), b.hi.y() ) ) };
+    if( r.width() == 0 || r.height() == 0 ) {
+        r.hi = r.lo;
+    }
+    return r;
+}
+
+std::string rect_str( const abs_rect &r )
+{
+    return "x[" + std::to_string( r.lo.x() ) + "," + std::to_string( r.hi.x() ) + ") y[" +
+           std::to_string( r.lo.y() ) + "," + std::to_string( r.hi.y() ) + ") " +
+           std::to_string( r.width() ) + "x" + std::to_string( r.height() );
+}
+
+// One overlap run: zone B with its avatar `dist` tiles east of zone 0's,
+// `seed_each` zombies placed in the overlap strip from each zone, `turns`
+// step_all() calls counting creatures present in both zones, optionally a
+// save_all() and a recount, then zone B destroyed. With `with_npc` an NPC is
+// first added to zone 0 inside the future strip (no zombies are seeded).
+void overlap_run( int dist, int turns, int seed_each, bool with_save, bool with_npc,
+                  zone_ids_list &ids )
+{
+    const std::string tag = "overlap dist=" + std::to_string( dist ) + ( with_npc ? " npc_run" : "" );
+    const std::uintmax_t log_from = debug_log_size();
+    std::string err;
+    clear_monsters( ids );
+    const tripoint_abs_ms p0 = get_avatar().pos_abs();
+    const tripoint_abs_ms wanted = p0 + tripoint_rel_ms( dist, 0, 0 );
+    const abs_rect r0 = bubble_rect( 0 );
+    int npc_id = 0;
+    if( with_npc ) {
+        // The future strip seen from zone 0: its bubble east of x = p0 + dist - 66.
+        map &here = get_map();
+        const tripoint_bub_ms u_pos = get_avatar().pos_bub();
+        for( const tripoint_bub_ms &p : closest_points_first( u_pos, 66 ) ) {
+            const tripoint_abs_ms a = here.get_abs( p );
+            if( p.z() != u_pos.z() || a.x() < wanted.x() - 50 || a.x() > wanted.x() - 30 ||
+                !good_start_tile( here, p ) ) {
+                continue;
+            }
+            shared_ptr_fast<npc> guy = make_shared_fast<npc>();
+            guy->normalize();
+            guy->randomize();
+            guy->set_fac( faction_id( "no_faction" ) );
+            guy->spawn_at_precise( a );
+            overmap_buffer.insert_npc( guy );
+            g->load_npcs();
+            npc_id = guy->getID().get_value();
+            break;
+        }
+        mline( tag + " npc_added_to_zone0=" + std::to_string( npc_id ) + " zone0_has_it=" +
+               std::to_string( tracked_npc( npc_id ) ) );
+    }
+    const measure_clock::time_point tc = measure_clock::now();
+    const server_zone::zone_id zb = server_zone::create( "overlap" + std::to_string( dist ), wanted,
+                                    err );
+    const double create_ms = ms_since( tc );
+    if( zb < 0 ) {
+        mline( tag + " create_failed err='" + err + "'" );
+        return;
+    }
+    ids.push_back( zb );
+    const abs_rect rb = bubble_rect( zb );
+    const abs_rect strip = intersect( r0, rb );
+    tripoint_abs_ms pb;
+    {
+        server_zone::zone_scope s( zb );
+        pb = get_avatar().pos_abs();
+    }
+    if( with_npc ) {
+        server_zone::zone_scope s( zb );
+        g->clear_zombies();
+    }
+    int seeded0 = 0;
+    int seededb = 0;
+    if( seed_each > 0 && strip.width() > 0 ) {
+        const std::optional<std::pair<point_abs_ms, point_abs_ms>> rect( std::make_pair( strip.lo,
+                strip.hi ) );
+        seeded0 = place_zombies( seed_each, 3, rect );
+        server_zone::zone_scope s( zb );
+        seededb = place_zombies( seed_each, 3, rect );
+    }
+    zone_creatures c0;
+    zone_creatures cb;
+    const overlap_dups d0 = compare_zones( 0, zb, strip, &c0, &cb );
+    mline( tag + " create_ms=" + f2( create_ms ) + " avatar_dx=" + std::to_string( pb.x() - p0.x() ) +
+           " avatar_dy=" + std::to_string( pb.y() - p0.y() ) + " avatar_dist=" + std::to_string( rl_dist(
+                       pb, p0 ) ) + " strip=" + rect_str( strip ) + " seeded_zone0=" + std::to_string( seeded0 ) +
+           " seeded_zoneB=" + std::to_string( seededb ) + " t0: zone0 monsters=" + std::to_string(
+               c0.monsters ) + " npcs=" + std::to_string( c0.npcs ) + " in_strip=" + std::to_string(
+                   c0.in_rect ) + " | zoneB monsters=" + std::to_string( cb.monsters ) + " npcs=" + std::to_string(
+                           cb.npcs ) + " in_strip=" + std::to_string( cb.in_rect ) + " | " + dups_str( d0 ) );
+    int turns_with_dups = 0;
+    overlap_dups max_d;
+    overlap_dups last;
+    int npc_in_zone0_count = 0;
+    for( int t = 0; t < turns; ++t ) {
+        keep_avatars_alive( ids );
+        server_zone::step_all();
+        last = compare_zones( 0, zb, strip, &c0, &cb );
+        if( last.total() > 0 ) {
+            ++turns_with_dups;
+        }
+        max_d.same_pos = std::max( max_d.same_pos, last.same_pos );
+        max_d.same_object = std::max( max_d.same_object, last.same_object );
+        max_d.same_npc_id = std::max( max_d.same_npc_id, last.same_npc_id );
+    }
+    if( with_npc && npc_id != 0 ) {
+        npc_in_zone0_count = tracked_npc( npc_id );
+    }
+    int compared = 0;
+    const int ter_bad = strip.width() > 0 ? terrain_mismatches( 0, zb, strip, p0.z(), compared ) : 0;
+    mline( tag + " after_turns=" + std::to_string( turns ) + " turns_with_dups=" + std::to_string(
+               turns_with_dups ) + " max: " + dups_str( max_d ) + " | last: " + dups_str( last ) +
+           " | zone0 monsters=" + std::to_string( c0.monsters ) + " npcs=" + std::to_string( c0.npcs ) +
+           " in_strip=" + std::to_string( c0.in_rect ) + " | zoneB monsters=" + std::to_string(
+               cb.monsters ) + " npcs=" + std::to_string( cb.npcs ) + " in_strip=" + std::to_string(
+                   cb.in_rect ) + " | terrain_furniture_mismatches=" + std::to_string( ter_bad ) + "/" +
+           std::to_string( compared ) + ( with_npc ? " npc_in_zone0=" + std::to_string(
+                       npc_in_zone0_count ) : "" ) );
+    if( with_save ) {
+        const measure_clock::time_point ts = measure_clock::now();
+        const server_zone::save_report r = server_zone::save_all();
+        const double save_ms = ms_since( ts );
+        const overlap_dups ds = compare_zones( 0, zb, strip, &c0, &cb );
+        mline( tag + " after_save_all ms=" + f2( save_ms ) + " disk_ok=" + ( r.disk_ok ? "yes" : "no" ) +
+               " lost_zones=" + std::to_string( r.lost_zones.size() ) + " | " + dups_str( ds ) +
+               " | zone0 monsters=" + std::to_string( c0.monsters ) + " npcs=" + std::to_string( c0.npcs ) +
+               " in_strip=" + std::to_string( c0.in_rect ) + " | zoneB monsters=" + std::to_string(
+                   cb.monsters ) + " npcs=" + std::to_string( cb.npcs ) + " in_strip=" + std::to_string(
+                       cb.in_rect ) );
+        if( !r.lost_zones.empty() ) {
+            ids.pop_back();
+            mline( tag + " zoneB lost after save_all; skipping destroy" );
+            std::string first;
+            const int errors = debug_log_errors_since( log_from, first );
+            mline( tag + " debug_log_errors=" + std::to_string( errors ) + ( first.empty() ? "" :
+                    " first='" + first + "'" ) );
+            return;
+        }
+    }
+    const measure_clock::time_point td = measure_clock::now();
+    const bool destroyed = server_zone::destroy( zb, err );
+    const double destroy_ms = ms_since( td );
+    if( destroyed ) {
+        ids.pop_back();
+    }
+    std::string first;
+    const int errors = debug_log_errors_since( log_from, first );
+    mline( tag + " destroy_ms=" + f2( destroy_ms ) + " destroyed=" + ( destroyed ? "yes" :
+            "no err='" + err + "'" ) + " zone0_monsters_after=" + std::to_string( zone_monsters( 0 ) ) +
+           ( with_npc ? " npc_in_zone0_after_destroy=" + std::to_string( tracked_npc( npc_id ) ) : "" ) +
+           " debug_log_errors=" + std::to_string( errors ) + ( first.empty() ? "" : " first='" + first +
+                   "'" ) );
+}
+
+int run_zones_measure_impl( const std::string &user_dir )
+{
+    std::string err;
+    mline( "phase=start before_boot " + mem_str( process_memory() ) );
+    const measure_clock::time_point tb = measure_clock::now();
+    if( !boot( "ZonesMeasure", user_dir, true, err ) ) {
+        mline( "error boot: " + err );
+        shutdown();
+        return 1;
+    }
+    const double boot_ms = ms_since( tb );
+    if( !server_zone::init( err ) ) {
+        mline( "error server_zone::init: " + err );
+        shutdown();
+        return 1;
+    }
+    const tripoint_abs_ms p0 = get_avatar().pos_abs();
+    mline( "boot_ms=" + f2( boot_ms ) + " anchor_at=" + pos_str( p0 ) );
+    mline( "memory zones=1 (after boot) " + mem_str( process_memory() ) );
+
+    // 1. Ramp 1 -> 4 clean zones: memory, create time, step_all time.
+    zone_ids_list ids{ 0 };
+    clear_monsters( ids );
+    report_step_all( ids, "clean", 60 );
+    const std::vector<tripoint_rel_ms> offsets = {
+        tripoint_rel_ms( 480, 0, 0 ), tripoint_rel_ms( 0, 480, 0 ), tripoint_rel_ms( 480, 480, 0 )
+    };
+    bool aborted = false;
+    for( const tripoint_rel_ms &off : offsets ) {
+        const measure_clock::time_point tc = measure_clock::now();
+        const server_zone::zone_id z = server_zone::create( "measure" + std::to_string( ids.size() ),
+                                       p0 + off, err );
+        const double create_ms = ms_since( tc );
+        if( z < 0 ) {
+            mline( "create_failed zones=" + std::to_string( ids.size() + 1 ) + " err='" + err + "'" );
+            break;
+        }
+        ids.push_back( z );
+        const mem_sample m = process_memory();
+        mline( "create zones=" + std::to_string( ids.size() ) + " zone=" + std::to_string( z ) +
+               " create_ms=" + f2( create_ms ) + " spawned_monsters=" + std::to_string( zone_monsters( z ) ) );
+        mline( "memory zones=" + std::to_string( ids.size() ) + " " + mem_str( m ) );
+        if( m.working_set_mb > measure_ws_limit_mb ) {
+            mline( "aborted ramp: working_set_mb=" + f2( m.working_set_mb ) + " limit_mb=" + f2(
+                       measure_ws_limit_mb ) + " zones=" + std::to_string( ids.size() ) );
+            aborted = true;
+            break;
+        }
+        clear_monsters( ids );
+        report_step_all( ids, "clean", 60 );
+    }
+    const int ramp_max = static_cast<int>( ids.size() );
+    mline( "memory after ramp zones=" + std::to_string( ramp_max ) + " " + mem_str(
+               process_memory() ) );
+
+    // 2. save_all with N, N-1 ... 1 zones, destroying one zone between saves.
+    while( true ) {
+        report_save_all( ids, "monsters=clean" );
+        if( ids.size() <= 1 ) {
+            break;
+        }
+        const server_zone::zone_id z = ids.back();
+        const measure_clock::time_point td = measure_clock::now();
+        const bool ok = server_zone::destroy( z, err );
+        const double destroy_ms = ms_since( td );
+        if( !ok ) {
+            mline( "destroy_failed zone=" + std::to_string( z ) + " err='" + err + "'" );
+            break;
+        }
+        ids.pop_back();
+        mline( "destroy zone=" + std::to_string( z ) + " destroy_ms=" + f2( destroy_ms ) +
+               " zones_left=" + std::to_string( ids.size() ) + " " + mem_str( process_memory() ) );
+    }
+
+    // 3. Hundreds of monsters, 1 and 2 zones only (Ruling 1).
+    if( ids.size() == 1 ) {
+        clear_monsters( ids );
+        const int placed0 = place_zombies( 300, 12 );
+        mline( "monsters placed zone=0 count=" + std::to_string( placed0 ) );
+        report_step_all( ids, "hundreds", 60 );
+        mline( "memory zones=1 monsters=hundreds " + mem_str( process_memory() ) );
+        const measure_clock::time_point tc = measure_clock::now();
+        const server_zone::zone_id z = server_zone::create( "measureM", p0 + offsets[0], err );
+        const double create_ms = ms_since( tc );
+        if( z < 0 ) {
+            mline( "create_failed (monsters phase) err='" + err + "'" );
+        } else {
+            ids.push_back( z );
+            int placedb = 0;
+            {
+                server_zone::zone_scope s( z );
+                g->clear_zombies();
+                placedb = place_zombies( 300, 12 );
+            }
+            const mem_sample m = process_memory();
+            mline( "create zones=2 zone=" + std::to_string( z ) + " create_ms=" + f2( create_ms ) +
+                   " (second create on an already generated area) monsters placed zone=" +
+                   std::to_string( z ) + " count=" + std::to_string( placedb ) );
+            mline( "memory zones=2 monsters=hundreds " + mem_str( m ) );
+            if( m.working_set_mb > measure_ws_limit_mb ) {
+                mline( "aborted ramp: working_set_mb=" + f2( m.working_set_mb ) + " limit_mb=" + f2(
+                           measure_ws_limit_mb ) + " zones=2 (monsters phase)" );
+                aborted = true;
+            } else {
+                report_step_all( ids, "hundreds", 60 );
+                report_save_all( ids, "monsters=hundreds" );
+            }
+            const measure_clock::time_point td = measure_clock::now();
+            const bool ok = server_zone::destroy( z, err );
+            const double destroy_ms = ms_since( td );
+            if( ok ) {
+                ids.pop_back();
+            }
+            mline( "destroy zone=" + std::to_string( z ) + " (with hundreds of monsters) destroy_ms=" +
+                   f2( destroy_ms ) + " ok=" + ( ok ? "yes" : "no err='" + err + "'" ) );
+        }
+    }
+
+    // 4. Overlap experiment (zones with avatars 140, 120, 90 and 60 tiles
+    // apart), then one run with an NPC inside the strip.
+    if( ids.size() == 1 ) {
+        for( const int dist : {
+                 140, 120, 90, 60
+             } ) {
+            overlap_run( dist, 30, 12, dist <= 90, false, ids );
+        }
+        overlap_run( 60, 30, 0, true, true, ids );
+    } else {
+        mline( "overlap skipped: zones alive=" + std::to_string( ids.size() ) );
+    }
+    const server_zone::boundary_stats bs = server_zone::get_boundary_stats();
+    mline( "boundary_stats boundaries=" + std::to_string( bs.boundaries ) + " with_sounds=" +
+           std::to_string( bs.boundaries_with_sounds ) + " sound_events_dropped=" + std::to_string(
+               bs.sound_events_dropped ) );
+    mline( "memory end " + mem_str( process_memory() ) );
+    mline( std::string( "RESULT: done zones_measured=" ) + std::to_string( ramp_max ) +
+           " ramp_aborted=" + ( aborted ? "yes" : "no" ) );
+    shutdown();
+    return 0;
+}
+
 } // namespace
+
+int run_zones_measure( const std::string &user_dir )
+{
+    try {
+        return run_zones_measure_impl( user_dir );
+    } catch( const std::exception &e ) {
+        mline( std::string( "error exception: " ) + e.what() );
+        shutdown();
+        return 1;
+    }
+}
 
 int run_zones_selftest_phase2( const std::string &user_dir, const std::string &expect )
 {

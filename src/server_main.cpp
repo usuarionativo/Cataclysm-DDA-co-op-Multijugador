@@ -125,7 +125,8 @@ static void print_usage( const char *prog ) {
     printf( "Usage: %s --world NAME [--create-world] [--autosave-minutes N] [--port PORT]"
             " [--players MAX] [--user-dir DIR]\n"
             "       %s --list-worlds [--user-dir DIR]\n"
-            "       %s --headless-selftest | --world-selftest | --zones-selftest [--user-dir DIR]\n",
+            "       %s --headless-selftest | --world-selftest | --zones-selftest | --zones-measure"
+            " [--user-dir DIR]\n",
             prog, prog, prog );
     printf( "  --world             World to run (required unless --list-worlds)\n" );
     printf( "  --create-world      Create the world if it does not exist\n" );
@@ -138,6 +139,8 @@ static void print_usage( const char *prog ) {
     printf( "  --world-selftest    Boot headless, run 180 world turns (zombie test) and exit\n" );
     printf( "  --zones-selftest    Boot headless, run the multi-zone gate checks (save and reload\n"
             "                      of two zones in a child process included) and exit\n" );
+    printf( "  --zones-measure     Boot headless, print multi-zone memory/time measurements and\n"
+            "                      the zone overlap experiment ([zones-measure] lines) and exit\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -199,6 +202,7 @@ int main( int argc, char *argv[] ) {
     bool world_selftest = false;
     bool zones_selftest = false;
     bool zones_phase2 = false;
+    bool zones_measure = false;
     int expect_turn = 0;
     std::string expect_marker;
     std::string expect_zones;
@@ -240,6 +244,8 @@ int main( int argc, char *argv[] ) {
             world_selftest = true;
         } else if( std::strcmp( argv[i], "--zones-selftest" ) == 0 ) {
             zones_selftest = true;
+        } else if( std::strcmp( argv[i], "--zones-measure" ) == 0 ) {
+            zones_measure = true;
         } else if( std::strcmp( argv[i], "--zones-selftest-phase2" ) == 0 ) {
             // Internal: launched by --zones-selftest itself.
             zones_phase2 = true;
@@ -269,9 +275,12 @@ int main( int argc, char *argv[] ) {
         user_dir += '/';
     }
 
-    if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ) {
+    if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ||
+        zones_measure ) {
         int rc = 0;
-        if( selftest_phase2 ) {
+        if( zones_measure ) {
+            rc = server_headless::run_zones_measure( user_dir );
+        } else if( selftest_phase2 ) {
             rc = server_headless::run_selftest_phase2( user_dir, expect_turn, expect_marker );
         } else if( zones_phase2 ) {
             rc = server_headless::run_zones_selftest_phase2( user_dir, expect_zones );
