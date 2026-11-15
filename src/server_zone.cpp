@@ -431,17 +431,32 @@ bool park_bubble()
 // save_all(), after the shared save: the zone in `g` loads its bubble again
 // at the same place from the storage just written (game::load_map(), the
 // second half of game::place_player_overmap()), rebuilds its map cache,
-// reloads its NPCs and takes its monsters back from the hordes. Its map
-// pointed to submaps freed by MAPBUFFER.save(); map::load() replaces every
-// grid pointer without reading the old ones.
-// testing::fail_next_reload(): zone whose next reload fails (-1 = none).
+// reloads its NPCs and takes its monsters back from the hordes.
+//
+// Its map still points to submaps (and their vehicles) freed by
+// MAPBUFFER.save(). map::load() overwrites a grid pointer only in loadn()
+// (setsubmap), and loadn() returns BEFORE that when it fails to generate a
+// missing quad (map.cpp "failed to generate a submap"); map::load() then runs
+// actualize() on every grid cell, which reads the grid pointer and walks its
+// vehicles (map.cpp map::load / map::actualize). So the zone first gets a
+// FRESH map (every grid pointer null, map::map()), as server_headless's
+// start_fresh_state() does: after any early return the cell is null, and
+// actualize() checks null before using it, so nothing freed can be read.
+// A pre-check with MAPBUFFER.submap_exists() before load_map() is NOT used:
+// MAPBUFFER.save() frees all-uniform quads without writing them (mapbuffer.cpp
+// save_quad "Nothing to save"), so they are legitimately missing on disk until
+// loadn() regenerates them, and such a check would lose every zone.
+//
+// testing hooks: zone whose next reload fails before loading (-1 = none), and
+// a (zone, submap) that the post-load check treats as missing.
 zone_id fail_reload_of = -1;
+zone_id fail_submap_zone = -1;
+tripoint_abs_sm fail_submap_at;
 
 // Throws (the zone is then lost, see save_all()) if the bubble could not be
-// reloaded: the test hook, or a submap of the bubble missing from MAPBUFFER
-// after game::load_map() (map::loadn() returns early, without throwing and
-// leaving the old grid pointer, when it fails to generate a submap; map.cpp
-// "failed to generate a submap").
+// reloaded: the first hook, or, after game::load_map(), a submap of the bubble
+// missing from MAPBUFFER (what loadn()'s early return leaves; with the fresh
+// map the cell is null, not freed memory) or the second hook.
 void reload_bubble( zone_id id, bool was_in_vehicle )
 {
     if( fail_reload_of == id ) {
@@ -450,14 +465,18 @@ void reload_bubble( zone_id id, bool was_in_vehicle )
     }
     map &here = get_map();
     const tripoint_abs_sm origin = here.get_abs_sub();
+    here = map();
     g->load_map( origin );
     const int size = here.getmapsize();
+    const bool hooked = fail_submap_zone == id;
+    fail_submap_zone = hooked ? -1 : fail_submap_zone;
     for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; ++z ) {
         for( int x = 0; x < size; ++x ) {
             for( int y = 0; y < size; ++y ) {
                 const tripoint_abs_sm sm( origin.x() + x, origin.y() + y, z );
-                if( !MAPBUFFER.submap_exists( sm ) ) {
-                    throw std::runtime_error( "el submapa " + sm.to_string() + " no se recargó" );
+                if( ( hooked && sm == fail_submap_at ) || !MAPBUFFER.submap_exists( sm ) ) {
+                    throw std::runtime_error( "el submapa " + sm.to_string() +
+                                              " de la burbuja no está en MAPBUFFER tras recargar" );
                 }
             }
         }
@@ -797,6 +816,12 @@ namespace testing
 void fail_next_reload( zone_id id )
 {
     fail_reload_of = id;
+}
+
+void fail_submap_check( zone_id id, const tripoint_abs_sm &sm )
+{
+    fail_submap_zone = id;
+    fail_submap_at = sm;
 }
 } // namespace testing
 

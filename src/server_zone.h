@@ -107,8 +107,10 @@ void raise_ids( const id_counters &at_least );
 // keeps a bubble's active monsters only in the avatar file of the game being
 // saved. Zone avatars are NOT saved here (accounts: delivery 2).
 //
-// The zones are reloaded whatever happened to the save. A zone that cannot
-// reload its bubble (its map would keep pointing at freed submaps) is LOST: it
+// The zones are reloaded whatever happened to the save. Each reload starts
+// from a fresh map (all grid pointers null), so the engine never reads the
+// freed submaps, and after game::load_map() every submap of the bubble must be
+// in MAPBUFFER. A zone that fails that (or throws while reloading) is LOST: it
 // is freed at once, without unloading or saving anything more, and its id is
 // unregistered, so zone_scope, step_all(), save_all(), destroy() and get()
 // treat it as an unknown zone. Not fatal: what the save wrote stays valid
@@ -131,9 +133,14 @@ save_report save_all();
 // Test hooks (autotest only).
 namespace testing
 {
-// The next save_all() fails to reload zone `id`, before it loads anything (as
-// if game::load_map() had thrown), so the lost-zone path can be checked.
+// The next save_all() fails to reload zone `id` at the very start of the
+// reload, before its map is reset or loaded (a throw before anything is read),
+// so the lost-zone path can be checked.
 void fail_next_reload( zone_id id );
+// In the next reload of zone `id`, the post-load check treats submap `sm` as
+// missing from MAPBUFFER after game::load_map() (what map::loadn() leaves when
+// it fails to generate a quad, which cannot be provoked from outside).
+void fail_submap_check( zone_id id, const tripoint_abs_sm &sm );
 } // namespace testing
 
 // World weather across zones (game::weather is per instance and computed at

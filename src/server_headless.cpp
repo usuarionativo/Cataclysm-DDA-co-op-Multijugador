@@ -2205,6 +2205,59 @@ int run_zones_selftest_impl( const std::string &user_dir, const std::string &sel
         std::fflush( stdout );
     }
 
+    // 11a-2. Lost zone through the post-load check (fix round 2): a zone D at
+    // C's former place reloads from a fresh map, and after game::load_map()
+    // one submap of its bubble is reported missing from MAPBUFFER (test hook:
+    // the real cause, map::loadn() failing to generate a quad, cannot be
+    // provoked from outside). The error names that submap, D is freed and
+    // unregistered, the disk result is OK and zones 0 and B keep working.
+    {
+        const tripoint_abs_ms zone_d_pos = u0->pos_abs() + tripoint_rel_ms( 0, 480, 0 );
+        const server_zone::zone_id zd = server_zone::create( "zoneD", zone_d_pos, err );
+        if( zd < 0 ) {
+            return zones_fail( 11, "create( zoneD ) falló: " + err );
+        }
+        tripoint_abs_sm missing_sm;
+        {
+            server_zone::zone_scope s( zd );
+            missing_sm = get_map().get_abs_sub() + point( HALF_MAPSIZE, HALF_MAPSIZE );
+        }
+        server_zone::testing::fail_submap_check( zd, missing_sm );
+        const server_zone::save_report rep = server_zone::save_all();
+        game *inside_d = nullptr;
+        {
+            server_zone::zone_scope s( zd );
+            inside_d = g.get();
+        }
+        if( !rep.disk_ok || rep.lost_zones.size() != 1 || rep.lost_zones.front() != zd ||
+            rep.err.find( missing_sm.to_string() ) == std::string::npos ) {
+            return zones_fail( 11, "save_all con el submapa " + missing_sm.to_string() +
+                               " de D ausente tras recargar devolvió disk_ok=" + std::string( rep.disk_ok ? "yes" :
+                                       "no" ) + " lost=" + std::to_string( rep.lost_zones.size() ) + " err=\"" + rep.err + "\"" );
+        }
+        if( server_zone::count() != 2 || server_zone::get( zd ) != nullptr ||
+            server_zone::get( zb2 ) == nullptr || g.get() != g0 || inside_d != g0 ) {
+            return zones_fail( 11, "la zona D perdida sigue alcanzable o el registro quedó mal: count=" +
+                               std::to_string( server_zone::count() ) );
+        }
+        reset_zone_b_avatar();
+        const int turn_before_d = to_turn<int>( calendar::turn );
+        if( !server_zone::step_all() ) {
+            return zones_fail( 11, "step_all() devolvió false tras perder la zona D" );
+        }
+        const int b_moves = zone_b_moves();
+        const int d_delta = to_turn<int>( calendar::turn ) - turn_before_d;
+        if( b_moves <= 0 || d_delta != 1 ) {
+            return zones_fail( 11, "tras perder la zona D, step_all() avanzó " + std::to_string( d_delta ) +
+                               " turnos y la zona B tiene moves=" + std::to_string( b_moves ) );
+        }
+        std::printf( "[zones-selftest] step 11a-2/11 OK lost zone (post-load MAPBUFFER check): save_all "
+                     "disk_ok=yes lost=[%d] err=\"%s\" | count=%d get(D)=null zone_scope(D) keeps zone 0 | "
+                     "step_all after: turn +%d, zoneB processed (moves=%d)\n", zd, rep.err.c_str(),
+                     server_zone::count(), d_delta, b_moves );
+        std::fflush( stdout );
+    }
+
     // raise_ids(), directly: below the counters it changes nothing, above it
     // sets them exactly.
     {
