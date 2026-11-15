@@ -143,8 +143,11 @@ static void print_usage( const char *prog ) {
             "                      the zone overlap experiment ([zones-measure] lines) and exit\n" );
     printf( "  --headless-mode-selftest\n"
             "                      Boot with headless_mode (no test_mode), check debugmsg, query_yn,\n"
-            "                      uilist and dispose_item, one world step, compare the boot time\n"
-            "                      with the old test_mode boot (child process) and exit\n" );
+            "                      uilist, dispose_item and handle_all_liquid, one world step,\n"
+            "                      compare the boot time with the old test_mode boot (child\n"
+            "                      process) and exit. Creates/reloads the worlds\n"
+            "                      \"HeadlessModeSelfTest\" and \"HeadlessModeSelfTestLegacy\": use a\n"
+            "                      new --user-dir, or the boot times are skewed\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 

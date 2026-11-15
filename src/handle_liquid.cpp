@@ -119,7 +119,15 @@ void handle_all_liquid( item liquid, const int radius, const item *const avoid )
         // set charges to 0. This allows terminating the loop.
         // The result of handle_liquid is ignored, the player *has* to handle all the liquid.
         liquid_dest_opt liquid_target;
-        handle_liquid( liquid, liquid_target, avoid, radius );
+        if( !handle_liquid( liquid, liquid_target, avoid, radius ) && headless_mode ) {
+            // Headless server: nobody can answer the liquid menu, which is
+            // cancelled every time, so this loop would never end. A player
+            // who has to handle all the liquid ends up pouring it out: spill
+            // the rest on the ground at the character's tile, as
+            // handle_npc_liquid() does when no container fits.
+            get_map().add_item_or_charges( get_player_character().pos_bub(), liquid );
+            liquid.charges = 0;
+        }
     }
 }
 
