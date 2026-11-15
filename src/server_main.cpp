@@ -148,6 +148,10 @@ static void print_usage( const char *prog ) {
             "                      process) and exit. Creates/reloads the worlds\n"
             "                      \"HeadlessModeSelfTest\" and \"HeadlessModeSelfTestLegacy\": use a\n"
             "                      new --user-dir, or the boot times are skewed\n" );
+    printf( "  --avatars-selftest  Boot headless (world \"AvatarsSelfTest\"), add a second avatar,\n"
+            "                      check swap_avatar (nested, exceptions), remove_avatar with\n"
+            "                      nested swaps, remove/recreate and a liquid spill under a swap,\n"
+            "                      and exit\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -212,6 +216,7 @@ int main( int argc, char *argv[] ) {
     bool zones_measure = false;
     bool headless_mode_selftest = false;
     bool headless_mode_legacy_boot = false;
+    bool avatars_selftest = false;
     int expect_turn = 0;
     std::string expect_marker;
     std::string expect_zones;
@@ -257,6 +262,8 @@ int main( int argc, char *argv[] ) {
             zones_measure = true;
         } else if( std::strcmp( argv[i], "--headless-mode-selftest" ) == 0 ) {
             headless_mode_selftest = true;
+        } else if( std::strcmp( argv[i], "--avatars-selftest" ) == 0 ) {
+            avatars_selftest = true;
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
             headless_mode_legacy_boot = true;
@@ -290,9 +297,11 @@ int main( int argc, char *argv[] ) {
     }
 
     if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ||
-        zones_measure || headless_mode_selftest || headless_mode_legacy_boot ) {
+        zones_measure || headless_mode_selftest || headless_mode_legacy_boot || avatars_selftest ) {
         int rc = 0;
-        if( headless_mode_legacy_boot ) {
+        if( avatars_selftest ) {
+            rc = server_headless::run_avatars_selftest( user_dir );
+        } else if( headless_mode_legacy_boot ) {
             rc = server_headless::run_headless_mode_legacy_boot( user_dir );
         } else if( headless_mode_selftest ) {
             rc = server_headless::run_headless_mode_selftest( user_dir, argv[0] );

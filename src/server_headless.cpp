@@ -35,7 +35,9 @@
 #include "color.h"
 #include "compatibility.h"
 #include "coordinates.h"
+#include "current_avatar.h"
 #include "crash.h"
+#include "creature_tracker.h"
 #include "debug.h"
 #include "faction.h"
 #include "filesystem.h"
@@ -75,6 +77,7 @@
 #include "units.h"
 #include "veh_type.h"
 #include "vehicle.h"
+#include "viewer.h"
 #include "visitable.h"
 #include "vpart_position.h"
 #include "weather.h"
@@ -386,6 +389,61 @@ bool boot( const std::string &world_name, const std::string &user_dir, bool crea
     } catch( const std::exception &e ) {
         err = std::string( "excepción al arrancar el motor: " ) + e.what();
         return false;
+    }
+}
+
+avatar *add_extra_avatar( const std::string &name, std::string &err )
+{
+    if( !engine_booted || !g ) {
+        err = "el motor no está arrancado";
+        return nullptr;
+    }
+    try {
+        std::unique_ptr<avatar> fresh = std::make_unique<avatar>();
+        {
+            // What start_fresh_state() does for the primary, but on a new
+            // object. Swapped in so that anything avatar::create() reaches
+            // through get_avatar() works on the new avatar, not the primary.
+            swap_avatar as_fresh( *fresh );
+            if( !fresh->create( character_type::NOW ) ) {
+                err = "avatar::create( NOW ) falló";
+                return nullptr;
+            }
+        }
+        fresh->setID( g->assign_npc_id(), false );
+        fresh->name = name;
+
+        // Free passable tile closest to the primary avatar. good_start_tile()
+        // uses g->is_empty(), which only knows get_avatar() among the avatars
+        // (creature_tracker, Task 5), so the tiles of every registered avatar
+        // are skipped explicitly.
+        map &here = get_map();
+        const std::vector<avatar *> avatars = g->all_avatars();
+        const tripoint_bub_ms centre = avatars.front()->pos_bub();
+        std::optional<tripoint_bub_ms> spot;
+        for( const tripoint_bub_ms &p : closest_points_first( centre, SEEX * 2 ) ) {
+            if( p.z() != centre.z() || !internal::good_start_tile( here, p ) ) {
+                continue;
+            }
+            const bool taken = std::any_of( avatars.begin(), avatars.end(),
+            [&p]( const avatar * a ) {
+                return a->pos_bub() == p;
+            } );
+            if( !taken ) {
+                spot = p;
+                break;
+            }
+        }
+        if( !spot ) {
+            err = "no hay casilla libre y transitable a menos de " + std::to_string( SEEX * 2 ) +
+                  " casillas del avatar primario";
+            return nullptr;
+        }
+        fresh->setpos( here, *spot );
+        return &g->add_avatar( std::move( fresh ) );
+    } catch( const std::exception &e ) {
+        err = std::string( "excepción al crear el avatar: " ) + e.what();
+        return nullptr;
     }
 }
 
@@ -3795,7 +3853,9 @@ long long hm_now_ms()
 class hm_watchdog
 {
     public:
-        explicit hm_watchdog( const char *label ) : label_( label ) {
+        // `tag` prefixes the FAIL line (the selftest's own tag).
+        explicit hm_watchdog( const char *label, const char *tag = hm_tag ) : label_( label ),
+            tag_( tag ) {
             thread_ = std::thread( [this]() {
                 run();
             } );
@@ -3824,7 +3884,7 @@ class hm_watchdog
                 const long long deadline = deadline_ms_.load();
                 if( deadline != 0 && hm_now_ms() > deadline ) {
                     std::printf( "%s FAIL step %d: WATCHDOG: %s no terminó en %d s (bloqueado esperando "
-                                 "entrada o colgado); se aborta el proceso\n", hm_tag, step_.load(), label_,
+                                 "entrada o colgado); se aborta el proceso\n", tag_, step_.load(), label_,
                                  budget_s_.load() );
                     std::fflush( stdout );
                     std::_Exit( 3 );
@@ -3834,6 +3894,7 @@ class hm_watchdog
         }
 
         const char *label_;
+        const char *tag_;
         std::atomic<bool> stop_{ false };
         std::atomic<int> step_{ 0 };
         std::atomic<int> budget_s_{ 0 };
@@ -4154,7 +4215,435 @@ int run_headless_mode_legacy_boot_impl( const std::string &user_dir )
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// --avatars-selftest (stage-1 gate, Task 3): avatar registry and swap_avatar.
+
+const char *const av_tag = "[avatars-selftest]";
+constexpr int av_steps = 6;
+
+void av_line( const std::string &line )
+{
+    std::printf( "%s %s\n", av_tag, line.c_str() );
+    std::fflush( stdout );
+}
+
+int av_fail( int step, const std::string &reason )
+{
+    std::printf( "%s FAIL step %d: %s\n", av_tag, step, reason.c_str() );
+    std::fflush( stdout );
+    shutdown();
+    return 1;
+}
+
+// For a failure after which the accessors may return a destroyed avatar: the
+// normal shutdown could touch it, so the process ends here.
+[[noreturn]] void av_abort( int step, const std::string &reason )
+{
+    std::printf( "%s FAIL step %d: %s (process aborted without shutdown: the accessors would "
+                 "return a destroyed avatar)\n", av_tag, step, reason.c_str() );
+    std::fflush( stdout );
+    std::_Exit( 1 );
+}
+
+std::string av_ok( int step, const std::string &what )
+{
+    return "step " + std::to_string( step ) + "/" + std::to_string( av_steps ) + " OK " + what;
+}
+
+int av_item_count( const Character &c )
+{
+    int n = 0;
+    c.visit_items( [&n]( const item *, const item * ) {
+        ++n;
+        return VisitResponse::NEXT;
+    } );
+    return n;
+}
+
+int av_count_items_of( const Character &c, const itype_id &type )
+{
+    int n = 0;
+    c.visit_items( [&n, &type]( const item * it, const item * ) {
+        if( it->typeId() == type ) {
+            ++n;
+        }
+        return VisitResponse::NEXT;
+    } );
+    return n;
+}
+
+// The fields of an avatar the steps compare before and after.
+struct av_snapshot {
+    tripoint_abs_ms pos;
+    int hp = 0;
+    std::string name;
+    int items = 0;
+    int id = 0;
+};
+
+av_snapshot av_take( const avatar &a )
+{
+    av_snapshot s;
+    s.pos = a.pos_abs();
+    s.hp = a.get_hp();
+    s.name = a.name;
+    s.items = av_item_count( a );
+    s.id = a.getID().get_value();
+    return s;
+}
+
+std::string av_describe( const av_snapshot &s )
+{
+    return "pos=" + pos_str( s.pos ) + " hp=" + std::to_string( s.hp ) + " name=\"" + s.name +
+           "\" items=" + std::to_string( s.items ) + " id=" + std::to_string( s.id );
+}
+
+bool av_same( const av_snapshot &a, const av_snapshot &b )
+{
+    return a.pos == b.pos && a.hp == b.hp && a.name == b.name && a.items == b.items &&
+           a.id == b.id;
+}
+
+// Whether the three accessors all return `who`.
+bool av_accessors_are( const avatar &who )
+{
+    const Character &c = who;
+    const viewer &v = who;
+    return &get_avatar() == &who && &get_player_character() == &c && &get_player_view() == &v;
+}
+
+std::string av_accessors_str()
+{
+    return "get_avatar()=\"" + get_avatar().name + "\" get_player_character()=\"" +
+           get_player_character().name + "\"";
+}
+
+bool av_registered( const avatar *who )
+{
+    const std::vector<avatar *> all = g->all_avatars();
+    return std::find( all.begin(), all.end(), who ) != all.end();
+}
+
+int run_avatars_selftest_impl( const std::string &user_dir, int &step )
+{
+    std::string err;
+    hm_watchdog watchdog( "el paso", av_tag );
+
+    // 1. Boot: one avatar, the primary, and the three accessors return it.
+    step = 1;
+    watchdog.arm( 1, 900 );
+    if( !boot( "AvatarsSelfTest", user_dir, true, err ) ) {
+        return av_fail( 1, err );
+    }
+    watchdog.arm( 1, 60 );
+    avatar &primary = get_avatar();
+    {
+        const std::vector<avatar *> all = g->all_avatars();
+        if( all.size() != 1 ) {
+            return av_fail( 1, "all_avatars().size() = " + std::to_string( all.size() ) +
+                            " tras arrancar (se esperaba 1)" );
+        }
+        if( all.front() != &primary || !av_accessors_are( primary ) ) {
+            return av_fail( 1, "all_avatars()[0] o los accesores no son el avatar primario" );
+        }
+        av_line( av_ok( 1, "boot, all_avatars().size()=1, get_avatar()/get_player_character()/"
+                        "get_player_view() are the primary (" + av_describe( av_take( primary ) ) + ")" ) );
+    }
+
+    // 2. The server-side helper adds avatar B ("Juan"): two avatars, distinct
+    // ID, free passable tile, primary unchanged field by field.
+    step = 2;
+    watchdog.arm( 2, 60 );
+    const av_snapshot primary_before = av_take( primary );
+    avatar *b = add_extra_avatar( "Juan", err );
+    if( b == nullptr ) {
+        return av_fail( 2, "add_extra_avatar: " + err );
+    }
+    {
+        map &here = get_map();
+        const std::vector<avatar *> all = g->all_avatars();
+        if( all.size() != 2 || all[0] != &primary || all[1] != b ) {
+            return av_fail( 2, "all_avatars() tiene " + std::to_string( all.size() ) +
+                            " avatares o un orden inesperado (se esperaba {primario, Juan})" );
+        }
+        if( b->name != "Juan" ) {
+            return av_fail( 2, "el avatar nuevo se llama \"" + b->name + "\"" );
+        }
+        if( !b->getID().is_valid() || b->getID() == primary.getID() ) {
+            return av_fail( 2, "ID de personaje inválido o repetido: B=" +
+                            std::to_string( b->getID().get_value() ) + " primario=" +
+                            std::to_string( primary.getID().get_value() ) );
+        }
+        const tripoint_bub_ms bp = b->pos_bub();
+        if( !here.inbounds( bp ) || !here.passable( bp ) || bp == primary.pos_bub() ||
+            bp.z() != primary.pos_bub().z() || get_creature_tracker().creature_at<monster>( bp ) != nullptr ||
+            get_creature_tracker().creature_at<npc>( bp ) != nullptr ) {
+            return av_fail( 2, "la casilla de B " + pos_str( b->pos_abs() ) +
+                            " no es libre y transitable (o es la del primario)" );
+        }
+        const av_snapshot primary_after = av_take( primary );
+        if( !av_same( primary_before, primary_after ) ) {
+            return av_fail( 2, "el primario cambió: antes " + av_describe( primary_before ) +
+                            " después " + av_describe( primary_after ) );
+        }
+        if( !av_accessors_are( primary ) ) {
+            return av_fail( 2, "tras añadir B los accesores ya no son el primario: " +
+                            av_accessors_str() );
+        }
+        av_line( av_ok( 2, "add_extra_avatar(\"Juan\"): all_avatars().size()=2, B " +
+                        av_describe( av_take( *b ) ) + " at distance " + std::to_string( rl_dist( bp,
+                                primary.pos_bub() ) ) + ", primary unchanged (" + av_describe( primary_after ) + ")" ) );
+    }
+
+    // 3. swap_avatar: the three accessors follow the swap and come back to
+    // the primary when the scope ends; nested (LIFO, also back to the primary
+    // inside) and with an exception thrown inside and caught outside.
+    step = 3;
+    watchdog.arm( 3, 60 );
+    {
+        {
+            swap_avatar as_b( *b );
+            if( !av_accessors_are( *b ) || get_avatar().name != "Juan" ) {
+                return av_fail( 3, "dentro de swap_avatar( B ): " + av_accessors_str() );
+            }
+        }
+        if( !av_accessors_are( primary ) ) {
+            return av_fail( 3, "al salir de swap_avatar( B ) no se restauró el primario: " +
+                            av_accessors_str() );
+        }
+        {
+            swap_avatar outer( *b );
+            {
+                swap_avatar inner( primary );
+                if( !av_accessors_are( primary ) ) {
+                    return av_fail( 3, "anidado: dentro de swap_avatar( primario ) " + av_accessors_str() );
+                }
+                {
+                    swap_avatar innermost( *b );
+                    if( !av_accessors_are( *b ) ) {
+                        return av_fail( 3, "anidado: tercer nivel " + av_accessors_str() );
+                    }
+                }
+                if( !av_accessors_are( primary ) ) {
+                    return av_fail( 3, "anidado: al cerrar el tercer nivel " + av_accessors_str() );
+                }
+            }
+            if( !av_accessors_are( *b ) ) {
+                return av_fail( 3, "anidado: al cerrar el segundo nivel no volvió B: " +
+                                av_accessors_str() );
+            }
+        }
+        if( !av_accessors_are( primary ) ) {
+            return av_fail( 3, "anidado: al cerrar el primer nivel no volvió el primario: " +
+                            av_accessors_str() );
+        }
+        bool caught = false;
+        try {
+            swap_avatar as_b( *b );
+            swap_avatar again( *b ); // swapping to the current avatar is a no-op
+            if( !av_accessors_are( *b ) ) {
+                return av_fail( 3, "antes de la excepción: " + av_accessors_str() );
+            }
+            throw std::runtime_error( "avatars-selftest exception" );
+        } catch( const std::runtime_error & ) {
+            caught = true;
+        }
+        if( !caught || !av_accessors_are( primary ) ) {
+            return av_fail( 3, "tras una excepción dentro de swap_avatar no se restauró el primario: " +
+                            av_accessors_str() );
+        }
+        av_line( av_ok( 3, "swap_avatar( B ): the three accessors return \"Juan\" inside and the "
+                        "primary after; nested B -> primary -> B unwinds LIFO; an exception thrown "
+                        "inside restores the primary" ) );
+    }
+
+    // 4. remove_avatar() must not destroy an avatar that a live nested swap
+    // will restore (Task 1 review Important #1). Without the check, the
+    // removal would succeed and the end of the inner swap would put a freed
+    // object back into current_avatar.
+    step = 4;
+    watchdog.arm( 4, 60 );
+    {
+        avatar *c = add_extra_avatar( "Ana", err );
+        if( c == nullptr ) {
+            return av_fail( 4, "add_extra_avatar( \"Ana\" ): " + err );
+        }
+        if( g->all_avatars().size() != 3 ) {
+            return av_fail( 4, "se esperaban 3 avatares tras añadir Ana" );
+        }
+        // (a) swap_avatar s1( B ); swap_avatar s2( C ); remove_avatar( B ).
+        {
+            swap_avatar s1( *b );
+            swap_avatar s2( *c );
+            g->remove_avatar( *b );
+            if( !av_registered( b ) ) {
+                av_abort( 4, "remove_avatar( B ) destruyó a B con swap_avatar( B ) -> "
+                          "swap_avatar( C ) vivos" );
+            }
+            if( !av_accessors_are( *c ) ) {
+                return av_fail( 4, "(a) los accesores cambiaron: " + av_accessors_str() );
+            }
+        }
+        // (b) Chain back to the primary: s1( B ); s2( primary ); remove( B ).
+        // B is not current here, so a check of the current avatar alone
+        // would not see it.
+        {
+            swap_avatar s1( *b );
+            swap_avatar s2( primary );
+            g->remove_avatar( *b );
+            if( !av_registered( b ) ) {
+                av_abort( 4, "remove_avatar( B ) destruyó a B con swap_avatar( B ) -> "
+                          "swap_avatar( primario ) vivos" );
+            }
+        }
+        if( !av_accessors_are( primary ) || b->name != "Juan" || g->all_avatars().size() != 3 ) {
+            return av_fail( 4, "tras los intentos negados: " + av_accessors_str() + ", " +
+                            std::to_string( g->all_avatars().size() ) + " avatares" );
+        }
+        // (c) Not over-broad: an avatar no live swap will restore can be
+        // removed while a swap is alive.
+        {
+            swap_avatar s1( *b );
+            g->remove_avatar( *c );
+            if( av_registered( c ) || g->all_avatars().size() != 2 ) {
+                return av_fail( 4, "(c) remove_avatar( C ) dentro de swap_avatar( B ) no quitó a C" );
+            }
+            if( !av_accessors_are( *b ) ) {
+                return av_fail( 4, "(c) los accesores cambiaron: " + av_accessors_str() );
+            }
+        }
+        if( !av_accessors_are( primary ) ) {
+            return av_fail( 4, "al final: " + av_accessors_str() );
+        }
+        av_line( av_ok( 4, "remove_avatar( B ) refused under swap( B )->swap( C ) and under "
+                        "swap( B )->swap( primary ); remove_avatar( C ) under swap( B ) allowed; "
+                        "accessors valid, all_avatars().size()=2" ) );
+    }
+
+    // 5. remove_avatar( B ) outside any swap, then recreate B: the count goes
+    // back to 1, IDs are not reused and the new B carries nothing of the old.
+    step = 5;
+    watchdog.arm( 5, 60 );
+    {
+        const int old_id = b->getID().get_value();
+        const int rocks_before = av_count_items_of( *b, itype_rock );
+        if( !b->i_add( item( itype_rock ) ) ) {
+            return av_fail( 5, "no se pudo dar una piedra marcadora al viejo B" );
+        }
+        if( av_count_items_of( *b, itype_rock ) != rocks_before + 1 ) {
+            return av_fail( 5, "la piedra marcadora no está en el inventario del viejo B" );
+        }
+        const av_snapshot primary_mid = av_take( primary );
+        g->remove_avatar( *b );
+        b = nullptr;
+        const std::vector<avatar *> after_remove = g->all_avatars();
+        if( after_remove.size() != 1 || after_remove.front() != &primary ) {
+            return av_fail( 5, "tras remove_avatar( B ) hay " + std::to_string( after_remove.size() ) +
+                            " avatares (se esperaba solo el primario)" );
+        }
+        const int highest_seen = g->assign_npc_id().get_value(); // also consumes one ID
+        b = add_extra_avatar( "Juan", err );
+        if( b == nullptr ) {
+            return av_fail( 5, "add_extra_avatar( \"Juan\" ) otra vez: " + err );
+        }
+        const int new_id = b->getID().get_value();
+        const std::vector<avatar *> all = g->all_avatars();
+        if( all.size() != 2 || all[0] != &primary || all[1] != b ) {
+            return av_fail( 5, "tras recrear B all_avatars() no es {primario, B nuevo}" );
+        }
+        if( new_id == old_id || new_id <= highest_seen ) {
+            return av_fail( 5, "el ID se reutilizó o no avanza: viejo=" + std::to_string( old_id ) +
+                            " nuevo=" + std::to_string( new_id ) + " último asignado=" +
+                            std::to_string( highest_seen ) );
+        }
+        const int rocks_new = av_count_items_of( *b, itype_rock );
+        if( rocks_new != rocks_before ) {
+            return av_fail( 5, "el B nuevo tiene " + std::to_string( rocks_new ) +
+                            " piedras (el viejo tenía " + std::to_string( rocks_before ) +
+                            " + 1 marcadora): quedó rastro" );
+        }
+        if( !av_same( primary_mid, av_take( primary ) ) || !av_accessors_are( primary ) ) {
+            return av_fail( 5, "el primario o los accesores cambiaron al quitar/recrear B" );
+        }
+        av_line( av_ok( 5, "remove_avatar( B ) -> 1 avatar; recreated B id=" +
+                        std::to_string( new_id ) + " (old " + std::to_string( old_id ) +
+                        ", not reused), no marker item, primary unchanged" ) );
+    }
+
+    // 6. What an activity of B sees while swapped in: handle_all_liquid works
+    // on get_player_character() (see the inventory document), so under
+    // swap_avatar( B ) the liquid lands at B's tile, not at the primary's.
+    step = 6;
+    watchdog.arm( 6, 60 );
+    {
+        map &here = get_map();
+        const tripoint_bub_ms pp = primary.pos_bub();
+        std::optional<tripoint_bub_ms> far_spot;
+        for( const tripoint_bub_ms &p : closest_points_first( pp, SEEX * 2 ) ) {
+            if( p.z() == pp.z() && rl_dist( p, pp ) >= 6 && internal::good_start_tile( here, p ) ) {
+                far_spot = p;
+                break;
+            }
+        }
+        if( !far_spot ) {
+            return av_fail( 6, "no hay casilla libre a 6 o más casillas del primario para B" );
+        }
+        b->setpos( here, *far_spot );
+        const itype_id water( "water_clean" );
+        const auto water_near = [&here, &water]( const tripoint_bub_ms & centre ) {
+            int charges = 0;
+            for( const tripoint_bub_ms &p : here.points_in_radius( centre, 2 ) ) {
+                for( const item &it : here.i_at( p ) ) {
+                    if( it.typeId() == water ) {
+                        charges += it.charges;
+                    }
+                }
+            }
+            return charges;
+        };
+        const tripoint_bub_ms bp = b->pos_bub();
+        const int near_b_before = water_near( bp );
+        const int near_primary_before = water_near( pp );
+        const item liquid( water, calendar::turn, 5 );
+        {
+            swap_avatar as_b( *b );
+            liquid_handler::handle_all_liquid( liquid, 1 );
+        }
+        const int near_b = water_near( bp ) - near_b_before;
+        const int near_primary = water_near( pp ) - near_primary_before;
+        if( near_b != liquid.charges || near_primary != 0 ) {
+            return av_fail( 6, "bajo swap_avatar( B ) el agua cayó junto a B +" +
+                            std::to_string( near_b ) + " y junto al primario +" +
+                            std::to_string( near_primary ) + " (se esperaba B +" +
+                            std::to_string( liquid.charges ) + ", primario +0)" );
+        }
+        if( !av_accessors_are( primary ) ) {
+            return av_fail( 6, "tras el swap: " + av_accessors_str() );
+        }
+        av_line( av_ok( 6, "handle_all_liquid under swap_avatar( B ) spilled at B's tile (+" +
+                        std::to_string( near_b ) + " charges at distance " + std::to_string( rl_dist( bp,
+                                pp ) ) + " from the primary, +0 near the primary)" ) );
+    }
+
+    watchdog.arm( 6, 120 );
+    shutdown();
+    watchdog.disarm();
+    std::printf( "RESULT: PASS\n" );
+    std::fflush( stdout );
+    return 0;
+}
+
 } // namespace
+
+int run_avatars_selftest( const std::string &user_dir )
+{
+    int step = 0;
+    try {
+        return run_avatars_selftest_impl( user_dir, step );
+    } catch( const std::exception &e ) {
+        return av_fail( step, std::string( "excepción: " ) + e.what() );
+    }
+}
 
 int run_headless_mode_selftest( const std::string &user_dir, const std::string &self_exe )
 {

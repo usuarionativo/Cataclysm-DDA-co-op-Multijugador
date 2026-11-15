@@ -7,6 +7,7 @@
 
 #include "coords_fwd.h"
 
+class avatar;
 class map;
 
 // Boots the full CDDA engine without any window or terminal UI, for the
@@ -129,6 +130,28 @@ int run_headless_mode_selftest( const std::string &user_dir, const std::string &
 // with test_mode (the old way) and writes the boot time in ms to
 // `<user_dir>headless_mode_legacy_boot.txt`. Returns 0 on success.
 int run_headless_mode_legacy_boot( const std::string &user_dir );
+
+// Avatar registry gate (--avatars-selftest): boots world "AvatarsSelfTest" and
+// checks that a second human avatar can be added to the game (distinct ID,
+// free tile, primary unchanged), that swap_avatar redirects get_avatar(),
+// get_player_character() and get_player_view() and restores them (nested and
+// with an exception), that remove_avatar() refuses an avatar a live nested
+// swap would restore, that removing and recreating an avatar leaves no trace,
+// and that handle_all_liquid under a swap works on the swapped-in avatar. A
+// watchdog thread aborts the process if a step blocks. Returns 0 on PASS.
+int run_avatars_selftest( const std::string &user_dir );
+
+// Builds an extra human avatar for the current `g` (character_type::NOW, like
+// the primary in a new world), names it `name`, gives it a character ID from
+// the game's single ID sequence (g->assign_npc_id()), places it on the free
+// passable tile closest to the primary avatar (same z level, not the
+// primary's tile) and registers it with game::add_avatar(). The avatar is
+// created inside a swap_avatar on itself, so engine code reached by
+// avatar::create() that reads get_avatar() sees the new avatar. Returns the
+// registered avatar (owned by the game; valid until game::remove_avatar()),
+// or nullptr with `err` filled. Note: creature_tracker does not know extra
+// avatars yet (Task 5), so is_empty() still reports their tile as empty.
+avatar *add_extra_avatar( const std::string &name, std::string &err );
 
 // Building blocks of the new-world bootstrap, shared with server_zone.
 // Need a booted engine; they use the current `g`.

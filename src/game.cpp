@@ -10727,13 +10727,25 @@ game::npc_range game::all_npcs()
     return npc_range( *this );
 }
 
-// Minimal skeleton (stage-1 gate, Task 1): only stores and removes. ID
-// assignment and placement come with the real implementation (Task 3).
+// Defined in current_avatar.cpp; declared here and not in current_avatar.h
+// only because header edits are batched for the stage-1 second header pass.
+bool avatar_restored_by_live_swap( const current_avatar &owner, const avatar &who );
+
+// The caller builds the avatar (the co-op server: server_headless::
+// add_extra_avatar() creates it, names it, gives it an ID and places it). If
+// it has no character ID yet it gets one from this game's sequence.
 avatar &game::add_avatar( std::unique_ptr<avatar> new_avatar )
 {
     if( !new_avatar ) {
-        debugmsg( "game::add_avatar: null avatar" );
+        // Programming error. The signature returns a reference, so this
+        // returns the primary avatar: the caller must NOT take it for a new
+        // avatar and must never pass it to remove_avatar() (which refuses the
+        // primary anyway).
+        debugmsg( "game::add_avatar: null avatar (programming error); nothing was added" );
         return u;
+    }
+    if( !new_avatar->getID().is_valid() ) {
+        new_avatar->setID( assign_npc_id(), false );
     }
     extra_avatars.emplace_back( std::move( new_avatar ) );
     return *extra_avatars.back();
@@ -10747,6 +10759,15 @@ void game::remove_avatar( avatar &which )
     }
     if( &which == &current_avatar.get_avatar() ) {
         debugmsg( "game::remove_avatar: the current avatar (inside a swap_avatar) cannot be removed" );
+        return;
+    }
+    // Nested swaps: an avatar that is not current now but that a live
+    // swap_avatar will restore when it ends (swap_avatar s1( X ); swap_avatar
+    // s2( Y ); remove_avatar( X ), also with Y == u) would be put back into
+    // current_avatar after being destroyed.
+    if( avatar_restored_by_live_swap( current_avatar, which ) ) {
+        debugmsg( "game::remove_avatar: the avatar is saved by a live (nested) swap_avatar and "
+                  "cannot be removed until that swap ends" );
         return;
     }
     const auto it = std::find_if( extra_avatars.begin(), extra_avatars.end(),
