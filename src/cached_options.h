@@ -48,6 +48,21 @@ enum class test_mode_spilling_action_t {
 };
 extern test_mode_spilling_action_t test_mode_spilling_action;
 
+// headless_mode is not a regular game option either; it's true when the game
+// runs without any window (the dedicated co-op server, cataclysm-server).
+// Unlike test_mode it must NOT change any game rule: it only disables
+// presentation (windows, sound, animations, menus and popups). Defaults to
+// false, so the normal game is unaffected.
+extern bool headless_mode;
+
+// True when nothing can be shown to (or asked of) a human: unit tests or the
+// headless server. Use it ONLY at presentation sites; rule shortcuts that are
+// meant for unit tests alone keep testing test_mode.
+inline bool ui_disabled()
+{
+    return test_mode || headless_mode;
+}
+
 extern bool direct3d_mode;
 
 enum class error_log_format_t {

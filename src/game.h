@@ -70,6 +70,7 @@ class achievements_tracker;
 class avatar;
 class cata_path;
 class creature_tracker;
+class current_avatar;
 class current_map;
 class eoc_events;
 class event_bus;
@@ -177,6 +178,7 @@ class game
         friend class main_menu;
         friend class exosuit_interact;
         friend class swap_map;
+        friend class swap_avatar;
         friend achievements_tracker &get_achievements();
         friend event_bus &get_event_bus();
         friend map &get_map();
@@ -546,6 +548,26 @@ class game
         monster_range all_monsters();
         /// Same as @ref all_creatures but iterators only over npcs.
         npc_range all_npcs();
+
+        /**
+         * Avatar registry (co-op server). The primary avatar is always `u`; the
+         * game may also own extra avatars (other human players).
+         * Adds an extra avatar owned by this game and returns it. Null is
+         * rejected (debugmsg) and returns the primary avatar.
+         */
+        avatar &add_avatar( std::unique_ptr<avatar> new_avatar );
+        /**
+         * Removes (and destroys) an extra avatar previously added with
+         * add_avatar(). The primary avatar and the avatar that is current
+         * (see swap_avatar) cannot be removed (debugmsg, nothing happens).
+         */
+        void remove_avatar( avatar &which );
+        /**
+         * All avatars of this game: the primary one (`u`) always first, then the
+         * extra ones in insertion order. Returned pointers are never null.
+         * With a single avatar this is just { &u }.
+         */
+        std::vector<avatar *> all_avatars();
 
         /**
          * Returns all creatures matching a predicate. Only living ( not dead ) creatures
@@ -1145,6 +1167,7 @@ class game
         // May be a bit hacky, but it's probably better than the header spaghetti
         pimpl<map> map_ptr; // NOLINT(cata-serialize)
         pimpl<::current_map> current_map_ptr; // NOLINT(cata-serialize)
+        pimpl<::current_avatar> current_avatar_ptr; // NOLINT(cata-serialize)
         pimpl<avatar> u_ptr; // NOLINT(cata-serialize)
         pimpl<live_view> liveview_ptr; // NOLINT(cata-serialize)
         live_view &liveview; // NOLINT(cata-serialize)
@@ -1162,6 +1185,12 @@ class game
         map &m; // NOLINT(cata-serialize)
         // 'current_map' will be identical to 'm' as you can save only at the top of the main loop.
         ::current_map &current_map; // NOLINT(cata-serialize)
+        // The avatar returned by get_avatar(), get_player_character() and
+        // get_player_view(): `u` unless a swap_avatar is alive. Swapping it does
+        // NOT change `u`: every use of `u` inside game keeps meaning the
+        // primary avatar. Initialised to this game's own `u` in game::game().
+        ::current_avatar &current_avatar; // NOLINT(cata-serialize)
+        // The primary avatar. Always the first element of all_avatars().
         avatar &u;
         scent_map &scent;
         // scenario is saved in avatar::store
@@ -1248,6 +1277,11 @@ class game
         int mostseen = 0;
     private:
         shared_ptr_fast<Character> u_shared_ptr; // NOLINT(cata-serialize)
+        // Extra avatars added with add_avatar() (never contains `u`). Held as
+        // shared pointers, like monsters and NPCs, so that shared_from(),
+        // Creature_range and monster targeting can hand out (weak) pointers
+        // to them. Not saved with the game: the server persists them itself.
+        std::vector<shared_ptr_fast<avatar>> extra_avatars; // NOLINT(cata-serialize)
 
         catacurses::window w_terrain_ptr; // NOLINT(cata-serialize)
         catacurses::window w_minimap_ptr; // NOLINT(cata-serialize)

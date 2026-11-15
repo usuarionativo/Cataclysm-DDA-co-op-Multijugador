@@ -80,6 +80,7 @@
 #include "coordinates.h"
 #include "creature_tracker.h"
 #include "cuboid_rectangle.h"
+#include "current_avatar.h"
 #include "current_map.h"
 #include "cursesport.h" // IWYU pragma: keep
 #include "damage.h"
@@ -453,6 +454,7 @@ game::game() :
     achievements_tracker_ptr( *stats_tracker_ptr, achievement_attained, achievement_failed, true ),
     m( *map_ptr ),
     current_map( *current_map_ptr ),
+    current_avatar( *current_avatar_ptr ),
     u( *u_ptr ),
     scent( *scent_ptr ),
     timed_events( *timed_event_manager_ptr ),
@@ -467,6 +469,9 @@ game::game() :
     last_mouse_edge_scroll( std::chrono::steady_clock::now() )
 {
     current_map.set( &m );
+    // Every game instance (the server may hold several) starts with its own
+    // primary avatar as the current one.
+    current_avatar.set( &u );
     first_redraw_since_waiting_started = true;
     reset_light_level();
     events().subscribe( &*stats_tracker_ptr );
@@ -10722,6 +10727,50 @@ game::npc_range game::all_npcs()
     return npc_range( *this );
 }
 
+// Minimal skeleton (stage-1 gate, Task 1): only stores and removes. ID
+// assignment and placement come with the real implementation (Task 3).
+avatar &game::add_avatar( std::unique_ptr<avatar> new_avatar )
+{
+    if( !new_avatar ) {
+        debugmsg( "game::add_avatar: null avatar" );
+        return u;
+    }
+    extra_avatars.emplace_back( std::move( new_avatar ) );
+    return *extra_avatars.back();
+}
+
+void game::remove_avatar( avatar &which )
+{
+    if( &which == &u ) {
+        debugmsg( "game::remove_avatar: the primary avatar cannot be removed" );
+        return;
+    }
+    if( &which == &current_avatar.get_avatar() ) {
+        debugmsg( "game::remove_avatar: the current avatar (inside a swap_avatar) cannot be removed" );
+        return;
+    }
+    const auto it = std::find_if( extra_avatars.begin(), extra_avatars.end(),
+    [&which]( const shared_ptr_fast<avatar> &a ) {
+        return a.get() == &which;
+    } );
+    if( it == extra_avatars.end() ) {
+        debugmsg( "game::remove_avatar: avatar not owned by this game" );
+        return;
+    }
+    extra_avatars.erase( it );
+}
+
+std::vector<avatar *> game::all_avatars()
+{
+    std::vector<avatar *> ret;
+    ret.reserve( 1 + extra_avatars.size() );
+    ret.push_back( &u );
+    for( const shared_ptr_fast<avatar> &a : extra_avatars ) {
+        ret.push_back( a.get() );
+    }
+    return ret;
+}
+
 Creature *game::get_creature_if( const std::function<bool( const Creature & )> &pred )
 {
     for( Creature &critter : all_creatures() ) {
@@ -11479,19 +11528,21 @@ achievements_tracker &get_achievements()
     return g->achievements();
 }
 
+// The three accessors return the CURRENT avatar: g->u (the primary one) unless
+// a swap_avatar is alive (see current_avatar.h).
 Character &get_player_character()
 {
-    return g->u;
+    return g->current_avatar.get_avatar();
 }
 
 viewer &get_player_view()
 {
-    return g->u;
+    return g->current_avatar.get_avatar();
 }
 
 avatar &get_avatar()
 {
-    return g->u;
+    return g->current_avatar.get_avatar();
 }
 
 map &get_map()
