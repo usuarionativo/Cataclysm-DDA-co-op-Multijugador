@@ -150,8 +150,10 @@ static void print_usage( const char *prog ) {
             "                      new --user-dir, or the boot times are skewed\n" );
     printf( "  --avatars-selftest  Boot headless (world \"AvatarsSelfTest\"), add a second avatar,\n"
             "                      check swap_avatar (nested, exceptions), remove_avatar with\n"
-            "                      nested swaps, remove/recreate and a liquid spill under a swap,\n"
-            "                      and exit\n" );
+            "                      nested swaps, remove/recreate, a liquid spill under a swap,\n"
+            "                      60 world steps with two avatars (per-avatar processing) and\n"
+            "                      60 with one (same calls as before the registry), and exit\n"
+            "                      (8 steps)\n" );
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 

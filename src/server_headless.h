@@ -120,7 +120,9 @@ int run_zones_measure( const std::string &user_dir );
 // "HeadlessModeSelfTest" and checks, with headless_mode on and test_mode off,
 // that debugmsg only logs, query_yn returns its default answer, a uilist is
 // cancelled at once and logs an error, Character::dispose_item takes its normal
-// (non-test) path, the boot ran without test_mode and one world step completes;
+// (non-test) path, liquid_handler::handle_all_liquid ends (headless spills the
+// rest on the ground instead of looping on a cancelled menu), the boot ran
+// without test_mode and one world step completes;
 // then it relaunches `self_exe` with --headless-mode-selftest-legacy-boot to
 // measure the old test_mode boot (report only). A watchdog thread aborts the
 // process if a step blocks. Returns 0 on PASS.
@@ -137,8 +139,12 @@ int run_headless_mode_legacy_boot( const std::string &user_dir );
 // get_player_character() and get_player_view() and restores them (nested and
 // with an exception), that remove_avatar() refuses an avatar a live nested
 // swap would restore, that removing and recreating an avatar leaves no trace,
-// and that handle_all_liquid under a swap works on the swapped-in avatar. A
-// watchdog thread aborts the process if a step blocks. Returns 0 on PASS.
+// that handle_all_liquid under a swap works on the swapped-in avatar (steps
+// 1-6), that with two avatars 60 world steps advance the calendar exactly 60
+// turns and run the per-avatar processing once per turn for each avatar
+// (step 7), and that with one avatar each world step executes the same
+// blocks in the same order as before the registry (step 8). A watchdog
+// thread aborts the process if a step blocks. Returns 0 on PASS.
 int run_avatars_selftest( const std::string &user_dir );
 
 // Builds an extra human avatar for the current `g` (character_type::NOW, like

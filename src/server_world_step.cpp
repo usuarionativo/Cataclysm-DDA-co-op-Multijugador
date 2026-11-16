@@ -1,6 +1,7 @@
 #include "server_world_step.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "calendar.h"
 #include "coordinates.h"
 #include "creature.h"
+#include "current_avatar.h"
 #include "debug.h"
 #include "enums.h"
 #include "explosion.h"
@@ -267,7 +269,10 @@ void overmap_npc_move()
 
 // SYNC: step() below is the mirror of do_turn() from src/do_turn.cpp:468-797 @
 // commit 81309a5, same order, with the input/UI/sound/autosave/screenshot parts
-// left out. Since delivery 1 (multi-zone gate, Task 2) the world turn is split
+// left out (the only later do_turn.cpp commit, 0c535f2, swapped test_mode for
+// ui_disabled() at presentation sites, none of them mirrored here). Since
+// stage-1 Task 4 the blocks of the single avatar run per avatar
+// (process_avatar(), table below). Since delivery 1 (multi-zone gate, Task 2) the world turn is split
 // in two:
 //   - advance_world_clock(): do_turn.cpp:488 (calendar::turn += 1_turns), the
 //     only once-per-world-turn part (classification below);
@@ -351,14 +356,93 @@ void overmap_npc_move()
 //         faction added to THIS zone's faction_manager and g->load_npcs():
 //         the hourly spawn rate scales with the number of zones.
 //
-//   PER ZONE (game instance state): placeholder heal, g->is_game_over(),
+//   PER ZONE (game instance state): g->is_game_over(),
 //     g->new_game weather setup, g->gamemode, swapping_dimensions, weather
 //     (temperature_cache, update_weather, handle_weather_effects),
-//     g->load_npcs(), get_timed_events() (game::timed_events), the avatar
-//     (update_body, activity, process_turn, bodytemp, morale, power), light
+//     g->load_npcs(), get_timed_events() (game::timed_events), light
 //     level, lightmap/floor/map/visibility caches, scent map, falling,
 //     vehicles, fields, items, monmove() (monsters + active NPCs), furniture
-//     and terrain field emission.
+//     and terrain field emission; and, PER AVATAR of the zone (below), the
+//     blocks that belong to one avatar.
+//
+// PER AVATAR vs WORLD inside a zone (stage-1 gate, Task 4). The SYNC mirror
+// of do_turn() is still a manual copy; what changed is that the blocks that
+// do_turn() runs on its single local `u` now run for every avatar of
+// game::all_avatars() through process_avatar( a, phase ), each phase at the
+// position the block had (so with one avatar the calls and their order are
+// the pre-registry ones: checked at run time by --avatars-selftest step 8).
+// A non-current avatar is processed inside swap_avatar( a ) because the
+// callees read the current avatar (get_avatar()/get_player_character():
+// update_body, activities, handle_liquid, sounds, glare, ...). game::
+// update_map() is never called for a non-primary avatar (it moves the
+// primary), so the reality bubble stays centred on the primary.
+// The world blocks run once per step and the ones the engine centres on "the"
+// avatar are centred on the world anchor (`u` = get_avatar() at entry).
+// "Verified" = callee read for what it touches; "not verified" = classified
+// by name/call site only.
+//
+//   phase / block                          class      notes
+//   uncontrolled: heal + set_moves( 0 )    PER AVATAR provisional policy:
+//       placeholder primary (as before) and every extra avatar (nobody
+//       controls them yet); primaries of other zones untouched (as before).
+//   is_game_over, new_game weather,        WORLD      is_game_over() reads
+//       gamemode, clock, dimensions,                  the member `u` (primary)
+//       temperature_cache, load_npcs,                 only (inventory §6).
+//       timed events, missions,
+//       mongroups, hordes
+//   move_nemesis (HAS_NEMESIS trait)       WORLD      gated by the ANCHOR's
+//       trait only, as before (not verified what it does with 2 avatars).
+//   body: update_body()                    PER AVATAR verified
+//       (character_body.cpp:224-239: needs, stamina, stomach, all on *this;
+//       reads weather/map state, no world mutation).
+//   update_weather, reset_light_level,     WORLD      verified (map/weather).
+//       lightmap dirty
+//   perhaps_add_random_npc                 WORLD      spawn chance around the
+//       anchor (game.cpp:10358); once, or the spawn rate would scale with
+//       the avatar count.
+//   activity: activity.do_turn( a )        PER AVATAR uncontrolled avatars
+//       have 0 moves, so it is a no-op until avatars get input (not verified
+//       per activity type; liquid paths verified under swap, selftest step 6).
+//   NPC process_sound_markers (by          WORLD      NPC-side; gated by the
+//       distance to the anchor)                       distance to the ANCHOR
+//       (running it per avatar would process an NPC's markers twice).
+//   sounds: process_sound_markers( &a )    PER AVATAR verified: clears
+//       sounds_since_last_turn for ANY avatar (sounds.cpp:770-772), so only
+//       the first avatar processed (the primary) hears this turn's sounds.
+//       Engine fix needed (sounds.cpp), listed in the Task 4 report.
+//   sounds::reset_markers()                WORLD      verified (global markers).
+//   scent: scent.set + overmap set_scent   PER AVATAR verified (scent_map.cpp:
+//       108-121: one tile per avatar; `typescent` is map-wide, last avatar
+//       wins).
+//   scent.update( anchor, m )              WORLD      verified: diffusion over
+//       a SCENT_RADIUS square around the centre (scent_map.cpp:169-194); run
+//       per avatar it would diffuse twice. B's trail outside that square
+//       does not diffuse.
+//   floor caches, falling, vehmove,        WORLD      verified (map-wide).
+//       fields, map items, explosions
+//   field: creature_in_field( a )          PER AVATAR verified (one creature).
+//   process_sounds, build_map_cache,       WORLD      build_map_cache builds
+//       monmove(), overmap_npc_move,                  the single seen_cache
+//       furniture/terrain emission                    from the anchor
+//       (inventory §4, Task 5). monmove()'s motion-alarm block (per-avatar
+//       in nature: u's bio_alarm) stays on the anchor: not split (Task 5).
+//   turn: process_turn()                   PER AVATAR verified (character.cpp:
+//       2254-2300: effects, items carried, suffer, moves, scent; on *this).
+//   turn: handle_weather_effects           MIXED      verified (weather.cpp:
+//       459-493): the world half (funnels, decay_fields_and_scent, passive
+//       weather effect on ALL creatures, lightning reset) must run once, the
+//       character half (wet_character, glare) per avatar. The anchor gets the
+//       whole call (as before); other avatars get avatar_weather_effects().
+//   invalidate_visibility_cache            WORLD      verified.
+//   conditions: bodytemp, wetness, wet     PER AVATAR not verified line by
+//       morale, update_morale (1 min)                 line (Character methods
+//       on *this; under swap for any accessor read).
+//   NPC morale (1 min)                     WORLD      NPC-side.
+//   end: check_and_recover_morale (9 t),   PER AVATAR on *this.
+//       volume = 0, power balance
+//   NOT IN THE MIRROR (pre-existing omission since 81309a5, unchanged here so
+//   that one avatar keeps today's calls): do_turn.cpp:508-525 vehicle theft
+//   check, stagger out of walls, mount spook. All per avatar if added.
 //
 //   PROCESS GLOBAL BUFFERS used per zone (NOT moved, NOT made per zone):
 //     sounds:: (recent_sounds and sounds_since_last_turn are global and keyed
@@ -366,17 +450,207 @@ void overmap_npc_move()
 //     positions). Whatever one zone leaves in them after its own
 //     process_sounds()/process_explosions() is consumed by the next zone
 //     processed. Listed in the Task 2 report for the gate.
-void advance_world_clock()
-{
-    calendar::turn += 1_turns;
-}
-
 namespace
 {
 
 // True only while process_zone() runs step(): step() then leaves the clock to
 // the caller (server_zone::step_all()).
 bool step_skips_clock = false;
+
+// Test hooks (server_world_step.h): complete per-avatar passes by character
+// id, and the optional execution trace of step().
+std::map<int, int> process_avatar_counts;
+std::vector<std::string> *step_trace = nullptr;
+
+void trace_world( const char *group )
+{
+    if( step_trace != nullptr ) {
+        step_trace->emplace_back( std::string( "W:" ) + group );
+    }
+}
+
+const char *phase_name( avatar_phase phase )
+{
+    switch( phase ) {
+        case avatar_phase::uncontrolled:
+            return "uncontrolled";
+        case avatar_phase::body:
+            return "body";
+        case avatar_phase::activity:
+            return "activity";
+        case avatar_phase::sounds:
+            return "sounds";
+        case avatar_phase::scent:
+            return "scent";
+        case avatar_phase::field:
+            return "field";
+        case avatar_phase::turn:
+            return "turn";
+        case avatar_phase::conditions:
+            return "conditions";
+        case avatar_phase::end:
+            return "end";
+    }
+    return "?";
+}
+
+// SYNC: the per-character half of handle_weather_effects() from
+// src/weather.cpp:459-493 @ 680dc75 (rain wetting the character and glare),
+// without the world half (fill_water_collectors, decay_fields_and_scent,
+// passive weather field effect on all creatures, lightning_active reset),
+// which handle_weather_effects() runs once for the world anchor.
+// MANTENER EN SINCRONÍA con weather.cpp: si esa función cambia, actualizar esta copia.
+// Runs inside swap_avatar( a ): glare() reads get_player_character().
+void avatar_weather_effects( avatar &a, const weather_type_id &w )
+{
+    map &here = get_map();
+    if( w->rains && w->precip != precip_class::none ) {
+        int wetness = 0;
+        if( w->precip == precip_class::very_light ) {
+            wetness = 5;
+        } else if( w->precip == precip_class::light ) {
+            wetness = 30;
+        } else if( w->precip == precip_class::heavy ) {
+            wetness = 60;
+        }
+        if( calendar::once_every( 6_seconds ) && !here.is_roofed( a.pos_bub() ) ) {
+            wet_character( a, wetness );
+        }
+    }
+    glare( w );
+}
+
+// The body of one phase for one avatar (see the table above step()).
+void run_avatar_phase( avatar &a, avatar_phase phase, const avatar_step_info &info )
+{
+    switch( phase ) {
+        case avatar_phase::uncontrolled:
+            // TEMPORARY - delete in Step 2 of the co-op plan, when avatars get
+            // real input. Nobody controls the placeholder nor (yet) any extra
+            // avatar: keep them alive (full HP, so the engine's death path -
+            // bury_screen(), DEATHCAM query, game over - is never reached for
+            // the placeholder) and make them pass their turn (no input, so
+            // their moves would otherwise grow without bound). Provisional
+            // policy, as in the previous gate.
+            // An avatar CAN still die inside a step (e.g. a zombie hit in
+            // monmove()); that is not undone: its killer, time_died and any
+            // missions failed by Character::die() remain. The next step only
+            // heals it back.
+            // The primary is kept alive only if it is the placeholder (the
+            // anchor zone's): the primaries of other zones are NOT healed and
+            // keep their moves (server_zone), as before the registry.
+            if( a.name == server_headless::placeholder_avatar_name || !info.primary ) {
+                for( const bodypart_id &bp : a.get_all_body_parts() ) {
+                    a.set_part_hp_cur( bp, a.get_part_hp_max( bp ) );
+                }
+                a.set_moves( 0 );
+            }
+            break;
+        case avatar_phase::body:
+            a.update_body();
+            break;
+        case avatar_phase::activity:
+            while( a.get_moves() > 0 && a.activity ) {
+                a.activity.do_turn( a );
+            }
+            break;
+        case avatar_phase::sounds:
+            // Consumes sounds_since_last_turn, which process_sound_markers()
+            // CLEARS for any avatar (sounds.cpp:770-772): only the first
+            // avatar processed hears this turn's sounds (finding, Task 4
+            // report).
+            sounds::process_sound_markers( &a );
+            break;
+        case avatar_phase::scent:
+            // No-scent debug mutation has to be processed here or else it takes time to start working
+            if( !a.has_flag( json_flag_NO_SCENT ) ) {
+                get_scent().set( a.pos_bub(), a.scent, a.get_type_of_scent() );
+                overmap_buffer.set_scent( a.pos_abs_omt(),  a.scent );
+            }
+            break;
+        case avatar_phase::field:
+            get_map().creature_in_field( a );
+            break;
+        case avatar_phase::turn: {
+            a.process_turn();
+            const weather_manager &weather = get_weather();
+            if( info.levz >= 0 && !a.is_underwater() ) {
+                if( info.world_anchor ) {
+                    // World half + this avatar's half, exactly as before.
+                    handle_weather_effects( weather.weather_id );
+                } else {
+                    avatar_weather_effects( a, weather.weather_id );
+                }
+            }
+            break;
+        }
+        case avatar_phase::conditions: {
+            weather_manager &weather = get_weather();
+            a.update_bodytemp();
+            a.update_body_wetness( *weather.weather_precise );
+            a.apply_wetness_morale( weather.temperature );
+            if( calendar::once_every( 1_minutes ) ) {
+                a.update_morale();
+            }
+            break;
+        }
+        case avatar_phase::end:
+            if( calendar::once_every( 9_turns ) ) {
+                a.check_and_recover_morale();
+            }
+            // reset player noise
+            a.volume = 0;
+            // Calculate bionic power balance
+            a.power_balance = a.get_power_level() - a.power_prev_turn;
+            a.power_prev_turn = a.get_power_level();
+            ++process_avatar_counts[a.getID().get_value()];
+            break;
+    }
+}
+
+} // namespace
+
+void process_avatar( avatar &a, avatar_phase phase, const avatar_step_info &info )
+{
+    const bool swapped = &get_avatar() != &a;
+    if( step_trace != nullptr ) {
+        step_trace->emplace_back( std::string( "A:" ) + phase_name( phase ) + ":" +
+                                  std::to_string( a.getID().get_value() ) + ( swapped ? "*" : "" ) );
+    }
+    if( swapped ) {
+        swap_avatar as_a( a );
+        run_avatar_phase( a, phase, info );
+    } else {
+        run_avatar_phase( a, phase, info );
+    }
+}
+
+void advance_world_clock()
+{
+    trace_world( "clock" );
+    calendar::turn += 1_turns;
+}
+
+namespace
+{
+
+// The avatars one step() processes, fixed at the start of the step.
+struct step_avatars {
+    std::vector<avatar *> list;
+    const avatar *primary = nullptr;
+    const avatar *anchor = nullptr;
+    int levz = 0;
+
+    void run( avatar_phase phase ) const {
+        for( avatar *a : list ) {
+            avatar_step_info info;
+            info.primary = a == primary;
+            info.world_anchor = a == anchor;
+            info.levz = levz;
+            process_avatar( *a, phase, info );
+        }
+    }
+};
 
 } // namespace
 
@@ -394,26 +668,25 @@ bool process_zone()
 
 bool step()
 {
+    // The world anchor: the avatar the world blocks are centred on, as the
+    // local `u` of the single-avatar mirror (the primary unless step() runs
+    // inside a swap_avatar).
     avatar &u = get_avatar();
     map &m = get_map();
 
-    // TEMPORARY - delete in Step 2 of the co-op plan, when the placeholder
-    // avatar is replaced by real per-account characters.
-    // Nobody controls the placeholder: keep it alive (full HP, so the engine's
-    // death path - bury_screen(), DEATHCAM query, game over - is never reached)
-    // and make it pass its turn (no input, so its moves would otherwise grow
-    // without bound).
-    // The placeholder CAN still die inside a step (e.g. a zombie hit in
-    // monmove()); that is not undone: its killer, time_died and any missions
-    // failed by Character::die() remain. The next step only heals it back.
-    // Only the avatar with the placeholder name (the anchor zone's) is kept
-    // alive: avatars of other zones are NOT healed and keep their moves.
-    if( u.name == server_headless::placeholder_avatar_name ) {
-        for( const bodypart_id &bp : u.get_all_body_parts() ) {
-            u.set_part_hp_cur( bp, u.get_part_hp_max( bp ) );
-        }
-        u.set_moves( 0 );
+    // Every registered avatar, in game::all_avatars() order (primary first),
+    // fixed for the whole step (nothing in the engine adds or removes
+    // avatars; only the server does, between steps).
+    step_avatars avatars;
+    avatars.list = g->all_avatars();
+    avatars.primary = avatars.list.empty() ? nullptr : avatars.list.front();
+    avatars.anchor = &u;
+    if( std::find( avatars.list.begin(), avatars.list.end(), &u ) == avatars.list.end() ) {
+        avatars.list.insert( avatars.list.begin(), &u );
     }
+
+    avatars.run( avatar_phase::uncontrolled );
+    trace_world( "begin" );
 
     // do_turn() runs cleanup_at_end() (death screen, world deletion queries)
     // here; the server only reports it.
@@ -446,9 +719,9 @@ bool step()
     // caller (server_zone::step_all()) has advanced the clock once for all
     // the zones before processing any of them.
     if( !step_skips_clock ) {
-        advance_world_clock();
-    }
+        advance_world_clock();    }
 
+    trace_world( "events" );
     //used for dimension swapping
     if( g->swapping_dimensions ) {
         g->swapping_dimensions = false;
@@ -476,8 +749,9 @@ bool step()
         }
     }
 
-    u.update_body();
+    avatars.run( avatar_phase::body );
 
+    trace_world( "weather-light-npc" );
     weather.update_weather();
     g->reset_light_level();
     for( int z = -OVERMAP_DEPTH; z <= OVERMAP_HEIGHT; z++ ) {
@@ -485,27 +759,26 @@ bool step()
     }
 
     g->perhaps_add_random_npc( /* ignore_spawn_timers_and_rates = */ false );
-    while( u.get_moves() > 0 && u.activity ) {
-        u.activity.do_turn( u );
-    }
+    avatars.run( avatar_phase::activity );
 
+    trace_world( "npc-sound-markers" );
     // Process NPC sound events before they move or they hear themselves talking
     for( npc &guy : g->all_npcs() ) {
         if( rl_dist( guy.pos_bub(), u.pos_bub() ) < MAX_VIEW_DISTANCE ) {
             sounds::process_sound_markers( &guy );
         }
     }
-    // Consumes sounds_since_last_turn (only cleared for the avatar). Nobody
+    // Consumes sounds_since_last_turn (only cleared for an avatar). Nobody
     // displays the resulting markers, so drop them every turn.
-    sounds::process_sound_markers( &u );
+    avatars.run( avatar_phase::sounds );
+    trace_world( "reset-markers" );
     sounds::reset_markers();
 
     scent_map &scent = get_scent();
-    // No-scent debug mutation has to be processed here or else it takes time to start working
-    if( !u.has_flag( json_flag_NO_SCENT ) ) {
-        scent.set( u.pos_bub(), u.scent, u.get_type_of_scent() );
-        overmap_buffer.set_scent( u.pos_abs_omt(),  u.scent );
-    }
+    avatars.run( avatar_phase::scent );
+    trace_world( "scent-update-map" );
+    // Diffusion: once, centred on the anchor (scent_map::update works on a
+    // SCENT_RADIUS square around its centre).
     scent.update( u.pos_bub(), m );
 
     // We need floor cache before checking falling 'n stuff
@@ -516,11 +789,13 @@ bool step()
     m.process_fields();
     m.process_items();
     explosion_handler::process_explosions();
-    m.creature_in_field( u );
+    avatars.run( avatar_phase::field );
 
+    trace_world( "monsters" );
     // Apply sounds from previous turn to monster and NPC AI.
     sounds::process_sounds();
     const int levz = m.get_abs_sub().z();
+    avatars.levz = levz;
     // Update vision caches for monsters.
     m.build_map_cache( levz, true );
     monmove();
@@ -541,38 +816,44 @@ bool step()
             }
         }
     }
-    u.process_turn();
+    // process_turn() + handle_weather_effects() (whole for the anchor, the
+    // per-character half for the others).
+    avatars.run( avatar_phase::turn );
 
-    if( levz >= 0 && !u.is_underwater() ) {
-        handle_weather_effects( weather.weather_id );
-    }
-
+    trace_world( "visibility" );
     m.invalidate_visibility_cache();
 
-    u.update_bodytemp();
-    u.update_body_wetness( *weather.weather_precise );
-    u.apply_wetness_morale( weather.temperature );
+    // bodytemp, wetness, wetness morale, update_morale() (1 minute).
+    avatars.run( avatar_phase::conditions );
 
+    trace_world( "npc-morale" );
     if( calendar::once_every( 1_minutes ) ) {
-        u.update_morale();
         for( npc &guy : g->all_npcs() ) {
             guy.update_morale();
             guy.check_and_recover_morale();
         }
     }
 
-    if( calendar::once_every( 9_turns ) ) {
-        u.check_and_recover_morale();
-    }
-
-    // reset player noise
-    u.volume = 0;
-
-    // Calculate bionic power balance
-    u.power_balance = u.get_power_level() - u.power_prev_turn;
-    u.power_prev_turn = u.get_power_level();
+    // check_and_recover_morale() (9 turns), noise reset, power balance.
+    avatars.run( avatar_phase::end );
 
     return true;
+}
+
+int process_avatar_count( int character_id )
+{
+    const auto it = process_avatar_counts.find( character_id );
+    return it == process_avatar_counts.end() ? 0 : it->second;
+}
+
+void reset_process_avatar_counts()
+{
+    process_avatar_counts.clear();
+}
+
+void set_step_trace( std::vector<std::string> *out )
+{
+    step_trace = out;
 }
 
 } // namespace server_world

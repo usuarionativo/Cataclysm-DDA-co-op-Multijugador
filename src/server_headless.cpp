@@ -4216,10 +4216,11 @@ int run_headless_mode_legacy_boot_impl( const std::string &user_dir )
 }
 
 // ---------------------------------------------------------------------------
-// --avatars-selftest (stage-1 gate, Task 3): avatar registry and swap_avatar.
+// --avatars-selftest (stage-1 gate, Tasks 3-4): avatar registry, swap_avatar
+// and per-avatar processing in the world step.
 
 const char *const av_tag = "[avatars-selftest]";
-constexpr int av_steps = 6;
+constexpr int av_steps = 8;
 
 void av_line( const std::string &line )
 {
@@ -4241,6 +4242,17 @@ int av_fail( int step, const std::string &reason )
 {
     std::printf( "%s FAIL step %d: %s (process aborted without shutdown: the accessors would "
                  "return a destroyed avatar)\n", av_tag, step, reason.c_str() );
+    std::fflush( stdout );
+    std::_Exit( 1 );
+}
+
+// For a failure inside a live swap_avatar scope: shutdown() frees `g` and the
+// swap's destructor would then restore into the freed game, so the process
+// ends here, before the scope closes.
+[[noreturn]] void av_fail_in_swap( int step, const std::string &reason )
+{
+    std::printf( "%s FAIL step %d: %s (process ended without shutdown: a swap_avatar scope "
+                 "was still open)\n", av_tag, step, reason.c_str() );
     std::fflush( stdout );
     std::_Exit( 1 );
 }
@@ -4324,6 +4336,87 @@ bool av_registered( const avatar *who )
     return std::find( all.begin(), all.end(), who ) != all.end();
 }
 
+// The needs a world turn changes on its own (Character::update_body ->
+// update_stomach, at every 5-minute boundary).
+struct av_needs {
+    int kcal = 0;
+    int hunger = 0;
+    int thirst = 0;
+};
+
+av_needs av_take_needs( const Character &c )
+{
+    av_needs n;
+    n.kcal = c.get_stored_kcal();
+    n.hunger = c.get_hunger();
+    n.thirst = c.get_thirst();
+    return n;
+}
+
+std::string av_needs_delta( const av_needs &before, const av_needs &after )
+{
+    return "kcal " + std::to_string( after.kcal - before.kcal ) + ", hunger " +
+           std::to_string( after.hunger - before.hunger ) + ", thirst " +
+           std::to_string( after.thirst - before.thirst );
+}
+
+bool av_needs_changed( const av_needs &before, const av_needs &after )
+{
+    return before.kcal != after.kcal || before.hunger != after.hunger ||
+           before.thirst != after.thirst;
+}
+
+// The trace one server_world::step() must leave with a single avatar (the
+// primary, character id `id`, no swap): the order of the single-avatar
+// mirror before the registry (server_world_step.cpp at 680dc75), one tag per
+// per-avatar block and per group of world blocks between them.
+std::vector<std::string> av_single_avatar_trace( int id )
+{
+    const std::string s = ":" + std::to_string( id );
+    return {
+        "A:uncontrolled" + s,          // placeholder heal + set_moves( 0 )
+        "W:begin",                     // is_game_over, new_game weather, gamemode
+        "W:clock",                     // calendar::turn += 1
+        "W:events",                    // dimensions .. hordes, nemesis
+        "A:body" + s,                  // u.update_body()
+        "W:weather-light-npc",         // update_weather .. perhaps_add_random_npc
+        "A:activity" + s,              // u.activity.do_turn( u )
+        "W:npc-sound-markers",         // NPC process_sound_markers
+        "A:sounds" + s,                // process_sound_markers( &u )
+        "W:reset-markers",             // sounds::reset_markers()
+        "A:scent" + s,                 // scent.set + overmap_buffer.set_scent
+        "W:scent-update-map",          // scent.update .. process_explosions
+        "A:field" + s,                 // m.creature_in_field( u )
+        "W:monsters",                  // process_sounds .. field emission
+        "A:turn" + s,                  // u.process_turn() + handle_weather_effects
+        "W:visibility",                // invalidate_visibility_cache
+        "A:conditions" + s,            // bodytemp, wetness, wet morale, update_morale
+        "W:npc-morale",                // NPC morale (1 min)
+        "A:end" + s                    // check_and_recover_morale, volume, power
+    };
+}
+
+std::string av_join( const std::vector<std::string> &v )
+{
+    std::string out;
+    for( const std::string &s : v ) {
+        out += ( out.empty() ? "" : " " ) + s;
+    }
+    return out;
+}
+
+// Turns the step trace off on every path out of a step.
+struct av_trace_guard {
+    explicit av_trace_guard( std::vector<std::string> *out ) {
+        server_world::set_step_trace( out );
+    }
+    ~av_trace_guard() {
+        server_world::set_step_trace( nullptr );
+    }
+    av_trace_guard( const av_trace_guard & ) = delete;
+    av_trace_guard &operator=( const av_trace_guard & ) = delete;
+};
+
 int run_avatars_selftest_impl( const std::string &user_dir, int &step )
 {
     std::string err;
@@ -4404,7 +4497,7 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
         {
             swap_avatar as_b( *b );
             if( !av_accessors_are( *b ) || get_avatar().name != "Juan" ) {
-                return av_fail( 3, "dentro de swap_avatar( B ): " + av_accessors_str() );
+                av_fail_in_swap( 3, "dentro de swap_avatar( B ): " + av_accessors_str() );
             }
         }
         if( !av_accessors_are( primary ) ) {
@@ -4416,21 +4509,21 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
             {
                 swap_avatar inner( primary );
                 if( !av_accessors_are( primary ) ) {
-                    return av_fail( 3, "anidado: dentro de swap_avatar( primario ) " + av_accessors_str() );
+                    av_fail_in_swap( 3, "anidado: dentro de swap_avatar( primario ) " + av_accessors_str() );
                 }
                 {
                     swap_avatar innermost( *b );
                     if( !av_accessors_are( *b ) ) {
-                        return av_fail( 3, "anidado: tercer nivel " + av_accessors_str() );
+                        av_fail_in_swap( 3, "anidado: tercer nivel " + av_accessors_str() );
                     }
                 }
                 if( !av_accessors_are( primary ) ) {
-                    return av_fail( 3, "anidado: al cerrar el tercer nivel " + av_accessors_str() );
+                    av_fail_in_swap( 3, "anidado: al cerrar el tercer nivel " + av_accessors_str() );
                 }
             }
             if( !av_accessors_are( *b ) ) {
-                return av_fail( 3, "anidado: al cerrar el segundo nivel no volvió B: " +
-                                av_accessors_str() );
+                av_fail_in_swap( 3, "anidado: al cerrar el segundo nivel no volvió B: " +
+                                 av_accessors_str() );
             }
         }
         if( !av_accessors_are( primary ) ) {
@@ -4442,7 +4535,7 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
             swap_avatar as_b( *b );
             swap_avatar again( *b ); // swapping to the current avatar is a no-op
             if( !av_accessors_are( *b ) ) {
-                return av_fail( 3, "antes de la excepción: " + av_accessors_str() );
+                av_fail_in_swap( 3, "antes de la excepción: " + av_accessors_str() );
             }
             throw std::runtime_error( "avatars-selftest exception" );
         } catch( const std::runtime_error & ) {
@@ -4481,7 +4574,7 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
                           "swap_avatar( C ) vivos" );
             }
             if( !av_accessors_are( *c ) ) {
-                return av_fail( 4, "(a) los accesores cambiaron: " + av_accessors_str() );
+                av_fail_in_swap( 4, "(a) los accesores cambiaron: " + av_accessors_str() );
             }
         }
         // (b) Chain back to the primary: s1( B ); s2( primary ); remove( B ).
@@ -4506,10 +4599,10 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
             swap_avatar s1( *b );
             g->remove_avatar( *c );
             if( av_registered( c ) || g->all_avatars().size() != 2 ) {
-                return av_fail( 4, "(c) remove_avatar( C ) dentro de swap_avatar( B ) no quitó a C" );
+                av_fail_in_swap( 4, "(c) remove_avatar( C ) dentro de swap_avatar( B ) no quitó a C" );
             }
             if( !av_accessors_are( *b ) ) {
-                return av_fail( 4, "(c) los accesores cambiaron: " + av_accessors_str() );
+                av_fail_in_swap( 4, "(c) los accesores cambiaron: " + av_accessors_str() );
             }
         }
         if( !av_accessors_are( primary ) ) {
@@ -4625,7 +4718,158 @@ int run_avatars_selftest_impl( const std::string &user_dir, int &step )
                                 pp ) ) + " from the primary, +0 near the primary)" ) );
     }
 
-    watchdog.arm( 6, 120 );
+    // 7. Two avatars (the primary and B, 6+ tiles apart), 60 server_world::
+    // step(): the calendar advances EXACTLY 60 turns (the clock is not
+    // advanced once per avatar); process_avatar() completes once for each
+    // avatar on every turn (counter checked after each step); a marker
+    // effect loses exactly 60 turns on both (process_turn() ran once per
+    // turn for each); both avatars' needs change at the 5-minute boundary
+    // placed inside the window (update_body() ran for both); and nothing
+    // else of either changed (position, HP, name, items, id).
+    step = 7;
+    watchdog.arm( 7, 600 );
+    {
+        const int pid = primary.getID().get_value();
+        const int bid = b->getID().get_value();
+        // Pre-steps (with both avatars) so that a 5-minute boundary falls
+        // 30 turns into the window.
+        const int period = to_turns<int>( 5_minutes );
+        const int pre = ( period - ( to_turn<int>( calendar::turn ) + 30 ) % period ) % period;
+        for( int i = 0; i < pre; ++i ) {
+            if( !server_world::step() ) {
+                return av_fail( 7, "game over en el paso previo " + std::to_string( i + 1 ) );
+            }
+        }
+        const efftype_id marker( "took_prozac_visible" );
+        primary.add_effect( marker, 3600_turns );
+        b->add_effect( marker, 3600_turns );
+        const time_duration marker_p_before = primary.get_effect_dur( marker );
+        const time_duration marker_b_before = b->get_effect_dur( marker );
+        const av_snapshot p_before = av_take( primary );
+        const av_snapshot b_before = av_take( *b );
+        const av_needs p_needs_before = av_take_needs( primary );
+        const av_needs b_needs_before = av_take_needs( *b );
+        server_world::reset_process_avatar_counts();
+        const time_point t0 = calendar::turn;
+        for( int k = 1; k <= 60; ++k ) {
+            if( !server_world::step() ) {
+                return av_fail( 7, "game over en el paso " + std::to_string( k ) );
+            }
+            const int cp = server_world::process_avatar_count( pid );
+            const int cb = server_world::process_avatar_count( bid );
+            if( cp != k || cb != k ) {
+                return av_fail( 7, "tras " + std::to_string( k ) + " pasos process_avatar se completó " +
+                                std::to_string( cp ) + " veces para el primario y " + std::to_string( cb ) +
+                                " para B (se esperaba " + std::to_string( k ) + " para cada uno)" );
+            }
+        }
+        const int advanced = to_turns<int>( calendar::turn - t0 );
+        if( advanced != 60 ) {
+            return av_fail( 7, "el calendario avanzó " + std::to_string( advanced ) +
+                            " turnos en 60 pasos (se esperaba exactamente 60)" );
+        }
+        const int marker_p = to_turns<int>( marker_p_before - primary.get_effect_dur( marker ) );
+        const int marker_b = to_turns<int>( marker_b_before - b->get_effect_dur( marker ) );
+        if( marker_p != 60 || marker_b != 60 ) {
+            return av_fail( 7, "el efecto marcador perdió " + std::to_string( marker_p ) +
+                            " turnos en el primario y " + std::to_string( marker_b ) +
+                            " en B (se esperaba 60 en cada uno: process_turn() una vez por turno)" );
+        }
+        const av_needs p_needs_after = av_take_needs( primary );
+        const av_needs b_needs_after = av_take_needs( *b );
+        if( !av_needs_changed( p_needs_before, p_needs_after ) ||
+            !av_needs_changed( b_needs_before, b_needs_after ) ) {
+            return av_fail( 7, "las necesidades no cambiaron en el límite de 5 minutos: primario (" +
+                            av_needs_delta( p_needs_before, p_needs_after ) + "), B (" +
+                            av_needs_delta( b_needs_before, b_needs_after ) + ")" );
+        }
+        // HP is not compared for equality: the policy heals both to their
+        // CURRENT max at the start of every step and the max itself is
+        // recalculated during the turn (observed: the primary 981 -> 1002),
+        // so it is a turn effect. Both must be alive.
+        const av_snapshot p_after = av_take( primary );
+        const av_snapshot b_after = av_take( *b );
+        const bool both_alive = p_after.hp > 0 && b_after.hp > 0 && !primary.is_dead_state() &&
+                                !b->is_dead_state();
+        av_snapshot p_cmp = p_after;
+        av_snapshot b_cmp = b_after;
+        p_cmp.hp = p_before.hp;
+        b_cmp.hp = b_before.hp;
+        if( !both_alive || !av_same( p_before, p_cmp ) || !av_same( b_before, b_cmp ) ) {
+            return av_fail( 7, "cambió algo más que los efectos del turno: primario antes " +
+                            av_describe( p_before ) + " después " + av_describe( p_after ) + "; B antes " +
+                            av_describe( b_before ) + " después " + av_describe( b_after ) );
+        }
+        if( !av_accessors_are( primary ) || g->all_avatars().size() != 2 ) {
+            return av_fail( 7, "tras los pasos: " + av_accessors_str() + ", " +
+                            std::to_string( g->all_avatars().size() ) + " avatares" );
+        }
+        av_line( av_ok( 7, "2 avatars, " + std::to_string( pre ) + " pre-steps + 60 step(): calendar +" +
+                        std::to_string( advanced ) + ", process_avatar completed k times for each "
+                        "avatar after every step k (primary " + std::to_string(
+                            server_world::process_avatar_count( pid ) ) + ", B " + std::to_string(
+                            server_world::process_avatar_count( bid ) ) + "), marker effect -" +
+                        std::to_string( marker_p ) + "/-" + std::to_string( marker_b ) +
+                        " turns, needs at the 5-minute boundary: primary (" +
+                        av_needs_delta( p_needs_before, p_needs_after ) + "), B (" +
+                        av_needs_delta( b_needs_before, b_needs_after ) +
+                        "), position/name/items/id unchanged and alive for both (hp primary " +
+                        std::to_string( p_before.hp ) + "->" + std::to_string( p_after.hp ) + ", B " +
+                        std::to_string( b_before.hp ) + "->" + std::to_string( b_after.hp ) + ")" ) );
+    }
+
+    // 8. One avatar: the world step is the pre-registry one. The state of a
+    // single-avatar run cannot be compared with a run of the old code (the
+    // old step() is gone from the binary, the world cannot be rewound in
+    // process, and a second process boots a different random world), so the
+    // executed calls are compared instead: after remove_avatar( B ), each of
+    // 60 step() must leave exactly av_single_avatar_trace() (the old order,
+    // every per-avatar block once, on the primary, never inside a swap), the
+    // counter reaches 60 and the marker effect loses 60 turns.
+    step = 8;
+    watchdog.arm( 8, 300 );
+    {
+        g->remove_avatar( *b );
+        b = nullptr;
+        if( g->all_avatars().size() != 1 || !av_accessors_are( primary ) ) {
+            return av_fail( 8, "tras remove_avatar( B ) no queda solo el primario" );
+        }
+        const int pid = primary.getID().get_value();
+        const std::vector<std::string> expected = av_single_avatar_trace( pid );
+        const efftype_id marker( "took_prozac_visible" );
+        const time_duration marker_before = primary.get_effect_dur( marker );
+        server_world::reset_process_avatar_counts();
+        const time_point t0 = calendar::turn;
+        std::vector<std::string> trace;
+        {
+            av_trace_guard tracing( &trace );
+            for( int k = 1; k <= 60; ++k ) {
+                trace.clear();
+                if( !server_world::step() ) {
+                    return av_fail( 8, "game over en el paso " + std::to_string( k ) );
+                }
+                if( trace != expected ) {
+                    return av_fail( 8, "paso " + std::to_string( k ) + ": llamadas ejecutadas [" +
+                                    av_join( trace ) + "] distintas de las de un solo avatar [" +
+                                    av_join( expected ) + "]" );
+                }
+            }
+        }
+        const int advanced = to_turns<int>( calendar::turn - t0 );
+        const int count = server_world::process_avatar_count( pid );
+        const int marker_lost = to_turns<int>( marker_before - primary.get_effect_dur( marker ) );
+        if( advanced != 60 || count != 60 || marker_lost != 60 ) {
+            return av_fail( 8, "calendario +" + std::to_string( advanced ) + ", process_avatar " +
+                            std::to_string( count ) + " veces, efecto marcador -" +
+                            std::to_string( marker_lost ) + " (se esperaba 60, 60 y 60)" );
+        }
+        av_line( av_ok( 8, "1 avatar, 60 step(): every step executed exactly the " +
+                        std::to_string( expected.size() ) + " single-avatar blocks in the pre-registry "
+                        "order, no swap_avatar (" + av_join( expected ) + "); calendar +60, "
+                        "process_avatar 60, marker effect -60" ) );
+    }
+
+    watchdog.arm( 8, 120 );
     shutdown();
     watchdog.disarm();
     std::printf( "RESULT: PASS\n" );
