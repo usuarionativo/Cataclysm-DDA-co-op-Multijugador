@@ -25,17 +25,29 @@ logs: ## Sigue los registros
 psql: ## Abre psql dentro del contenedor de PostgreSQL
 	$(COMPOSE) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
 
-migrate: ## Aplica las migraciones pendientes (up)
-	$(COMPOSE) run --rm migrator
+# MIGRATE_DB (solo en la linea de comandos; vacio = POSTGRES_DB de infra/.env): base sobre la que
+# actuan migrate y migrate-down. La usa schema_test.sh para probar migrate-down en una base de
+# usar y tirar sin tocar la de desarrollo. FORCE_WITH_BACKUP igual: solo en la linea de comandos.
+MIGRATE_DB_ARG = $(if $(filter command line,$(origin MIGRATE_DB)),$(MIGRATE_DB))
+FORCE_ARG = $(if $(filter command line,$(origin FORCE_WITH_BACKUP)),$(FORCE_WITH_BACKUP))
+# Prefijo comun del comando migrate dentro del contenedor ($$1 = MIGRATE_DB o vacio).
+MIGRATE_SH = db="$${1:-$$POSTGRES_DB}"; case "$$db" in ""|*[!a-z0-9_]*) echo "ERROR: MIGRATE_DB no valido" >&2; exit 2;; esac; migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$db?sslmode=disable"
+
+migrate: ## Aplica las migraciones pendientes (up); MIGRATE_DB=base para otra base
+	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) up' _ "$(MIGRATE_DB_ARG)"
 
 # Guardas de los objetivos destructivos (migrate-down, clean): CONFIRM=yes debe venir EXACTO y en
 # la LINEA DE COMANDOS de make; $(origin CONFIRM) descarta un CONFIRM exportado en el entorno.
-migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); exige CONFIRM=yes exacto en la linea de comandos
+# migrate-down ademas pasa por db/guard_migrate_down.sh: si characters tiene filas se niega aunque
+# venga CONFIRM=yes, salvo FORCE_WITH_BACKUP=yes con un infra/backups/cdda-*.dump de menos de 1 h.
+migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); CONFIRM=yes y sin personajes (o FORCE_WITH_BACKUP=yes + volcado < 1 h)
 ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
-	$(COMPOSE) run --rm --entrypoint sh migrator -c 'migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable" down 1'
+	@bash db/guard_migrate_down.sh "$(MIGRATE_DB_ARG)" "$(FORCE_ARG)"
+	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) down 1' _ "$(MIGRATE_DB_ARG)"
 else
 	@echo "ERROR: 'make migrate-down' revertiria una migracion: hoy eso BORRA las tablas del esquema y TODOS sus datos (cuentas, mundos, personajes, sesiones)."
 	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
+	@echo "Si hay personajes se niega igualmente, salvo FORCE_WITH_BACKUP=yes con un volcado infra/backups/cdda-*.dump de menos de 1 hora."
 	@exit 1
 endif
 

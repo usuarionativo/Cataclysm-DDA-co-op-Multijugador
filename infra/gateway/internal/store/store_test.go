@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestNewPingClose usa el PostgreSQL real de compose (DATABASE_URL lo pone el
@@ -503,5 +505,112 @@ func TestSessionByHashReportsBanned(t *testing.T) {
 	s, err := st.SessionByHash(ctx, h)
 	if err != nil || !s.AccountBanned {
 		t.Fatalf("sesión de cuenta baneada: %+v, %v", s, err)
+	}
+}
+
+// --- Mundos (I3, Task 1): ListWorlds ordena por slug en orden de BYTES (collate "C").
+// La base usa en_US.utf8, cuya intercalación ignora '-' en el primer nivel: sin
+// collate "C" "…-ab" saldría antes que "…-a-c". En bytes '-' (0x2d) < 'b' (0x62).
+func TestListWorldsByteOrder(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	prefix := "st-" + hex.EncodeToString(b[:]) + "-" // cumple ^[a-z0-9-]{1,64}$ (CHECK de 000003)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// prefijo literal (starts_with, sin comodines de LIKE)
+		if _, err := st.pool.Exec(ctx, `delete from worlds where starts_with(slug, $1)`, prefix); err != nil {
+			t.Errorf("limpieza worlds: %v", err)
+		}
+	})
+	// se insertan en el orden contrario al esperado
+	for _, s := range []string{prefix + "ab", prefix + "a-c"} {
+		if _, err := st.pool.Exec(ctx,
+			`insert into worlds (slug, name, engine_address) values ($1, $1, '10.0.0.9:7009')`, s); err != nil {
+			t.Fatalf("crear mundo %s: %v", s, err)
+		}
+	}
+	ws, err := st.ListWorlds(ctx)
+	if err != nil {
+		t.Fatalf("ListWorlds: %v", err)
+	}
+	var got []string
+	for _, w := range ws {
+		if strings.HasPrefix(w.Slug, prefix) {
+			got = append(got, w.Slug)
+		}
+	}
+	want := []string{prefix + "a-c", prefix + "ab"}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("orden = %v, se esperaba %v (orden de bytes)", got, want)
+	}
+	// y toda la lista está en orden de bytes (el mismo que usa Go al comparar strings)
+	for i := 1; i < len(ws); i++ {
+		if ws[i-1].Slug >= ws[i].Slug {
+			t.Fatalf("lista no ordenada por bytes: %q >= %q", ws[i-1].Slug, ws[i].Slug)
+		}
+	}
+}
+
+// La imagen postgres:16-alpine usa musl, cuyo en_US.utf8 ya compara por bytes: contra
+// la tabla real la prueba anterior pasaría también SIN collate "C". Esta prueba fija que
+// es la CONSULTA la que impone el orden de bytes, sea cual sea la intercalación de la
+// columna: con un pool de UNA conexión crea una tabla TEMPORAL `worlds` (pg_temp va
+// primero en el search_path, así que tapa a public.worlds solo en esa conexión) cuyo
+// slug usa una intercalación ICU que ignora la puntuación, como hace en_US.utf8 de
+// glibc (imagen Debian). Sin collate "C" ListWorlds devolvería "x-ab" antes que "x-a-c".
+// No toca public.worlds; la tabla y la intercalación temporales mueren con la conexión.
+func TestListWorldsByteOrderIgnoresColumnCollation(t *testing.T) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL no definida: se omite la prueba contra PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal("DATABASE_URL inválida")
+	}
+	cfg.MaxConns = 1 // todas las sentencias van por la misma conexión (objetos temporales)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	st := &Store{pool: pool}
+	for _, q := range []string{
+		`create collation pg_temp.ignora_puntuacion (provider = icu, locale = 'und-u-ka-shifted')`,
+		`create temp table worlds (
+			id uuid primary key default gen_random_uuid(), slug text collate pg_temp.ignora_puntuacion not null,
+			name text not null, engine_address text not null, pvp boolean not null default false,
+			max_players int not null default 8, status text not null default 'active')`,
+		`insert into worlds (slug, name, engine_address) values ('x-ab', 'x', 'h:1'), ('x-a-c', 'x', 'h:1')`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("preparar la tabla temporal: %v", err)
+		}
+	}
+	// control: la intercalación de la columna de verdad ordena "x-ab" primero
+	var natural string
+	if err := pool.QueryRow(ctx, `select string_agg(slug, ',' order by slug) from worlds`).Scan(&natural); err != nil {
+		t.Fatal(err)
+	}
+	if natural != "x-ab,x-a-c" {
+		t.Fatalf("control: la intercalación temporal ordena %q; se esperaba x-ab,x-a-c (la prueba no discriminaría)", natural)
+	}
+	ws, err := st.ListWorlds(ctx)
+	if err != nil {
+		t.Fatalf("ListWorlds: %v", err)
+	}
+	if len(ws) != 2 || ws[0].Slug != "x-a-c" || ws[1].Slug != "x-ab" {
+		var got []string
+		for _, w := range ws {
+			got = append(got, w.Slug)
+		}
+		t.Fatalf("ListWorlds = %v; se esperaba [x-a-c x-ab] (orden de bytes, collate \"C\")", got)
 	}
 }

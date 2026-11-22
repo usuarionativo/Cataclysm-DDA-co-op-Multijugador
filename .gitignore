@@ -273,3 +273,5 @@ VERSION.txt
 infra/.env
 # estado de buildx creado por "make" de MSYS2 (sin HOME) al construir el gateway
 infra/.docker/
+# volcados de la base (llevan hashes de contrasenas): nunca al repositorio
+infra/backups/

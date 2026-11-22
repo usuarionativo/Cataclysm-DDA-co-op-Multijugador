@@ -58,13 +58,51 @@ Las migraciones están en `infra/db/migrations` (formato `golang-migrate`: `NNNN
 
 ```sh
 make -C infra migrate        # aplica las migraciones pendientes (up); "no change" si no hay nada
-make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BORRA tablas y datos
+make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BORRA tablas y datos (guarda abajo)
 make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
+make -C infra migrate MIGRATE_DB=otra_base   # lo mismo sobre otra base del mismo PostgreSQL (vale también en migrate-down)
 ```
 
-`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make; un `CONFIRM` exportado en el entorno, `CONFIRM=YES` o `CONFIRM=yesno` no valen) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000002` aplicada borra el mundo por defecto; la siguiente vez (`000001`) elimina todo el esquema y sus datos.
+`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make; un `CONFIRM` exportado en el entorno, `CONFIRM=YES` o `CONFIRM=yesno` no valen) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000003` aplicada quita las restricciones, los índices y la columna `saved_at`; la siguiente vez (`000002`) borra el mundo por defecto; y la siguiente (`000001`) elimina todo el esquema y sus datos.
 
-`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir (prefijo literal con `starts_with`, también si termina a mitad o con Ctrl+C; si la limpieza falla, da `FAIL`), así que se puede repetir. No depende de la `engine_address` configurada de `valle-muerto` (`make seed`): exige que el mundo exista (si no, `FAIL` sin tocar nada), guarda su dirección al empezar, la cambia temporalmente para probar `make seed` y la **restaura exactamente** al salir (comprobación `engine_address_restored_after_run`). Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen.
+`MIGRATE_DB` (solo en la línea de comandos; un valor exportado en el entorno se ignora) elige otra base del mismo servidor, con nombre de `a-z`, `0-9` y `_`; vacío = `POSTGRES_DB` de `infra/.env`. Existe para que `schema_test.sh` pruebe `migrate-down` sobre una base de usar y tirar sin tocar la de desarrollo.
+
+### Guarda de `make migrate-down` (personajes)
+
+Aunque venga `CONFIRM=yes`, `make migrate-down` pasa antes por `infra/db/guard_migrate_down.sh`, que **no modifica nada** y solo decide:
+
+- Si la tabla `characters` tiene **alguna fila**, se niega (código distinto de 0, mensaje en español con el número de personajes, «No se ha tocado nada»), **sea cual sea la migración** que se revertiría: el `down` de `000001` hace `DROP TABLE characters` (un `on delete restrict` no frena un `DROP`) y el de `000003` borra la columna `characters.saved_at`. No se intenta adivinar qué `down` es «seguro».
+- Solo se permite con personajes si además se pasa `FORCE_WITH_BACKUP=yes` (exacto y en la **línea de comandos** de make, como `CONFIRM`) **y** existe un volcado reciente: un archivo `infra/backups/cdda-*.dump` **no vacío** cuya fecha de modificación tenga **menos de 1 hora** (el formato que producirá la copia de seguridad de I3). No cuentan: archivos más viejos, vacíos, con fecha futura (más de 60 s), con otro nombre (`*.sql`, `x-cdda.dump`) ni un directorio `infra/backups/` inexistente. La guarda no comprueba que el volcado sea de esa misma base ni que se pueda restaurar: es responsabilidad de quien fuerza.
+- Sin personajes (o sin tabla `characters`, p. ej. una base vacía), sigue.
+- Falla cerrada: si no puede consultar la base (pila parada, base inexistente, nombre no válido) se niega.
+
+```sh
+make -C infra migrate-down CONFIRM=yes                        # se niega si hay personajes
+make -C infra migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes  # solo con infra/backups/cdda-*.dump de < 1 h
+```
+
+`infra/backups/` está en `.gitignore` (los volcados llevan hashes de contraseñas).
+
+### Migración `000003_hardening`
+
+| Objeto | Definición |
+|---|---|
+| `worlds_slug_format_chk` | `CHECK (slug ~ '^[a-z0-9-]{1,64}$')`: la misma gramática que `/v1/join` (solo `a-z`, `0-9` y `-`, de 1 a 64 bytes; mayúsculas, `_`, espacios, acentos, el signo Kelvin o un `\n` final se rechazan) |
+| `worlds_status_chk` | `CHECK (status in ('active', 'inactive'))` (sensible a mayúsculas) |
+| `worlds_time_scale_chk` | `CHECK (time_scale > 0)` |
+| `accounts_role_chk` | `CHECK (role in ('player', 'admin'))` |
+| `characters.saved_at` | `timestamptz`, admite `NULL` (nunca guardado), sin valor por defecto: momento del último guardado del motor |
+| `sessions_expires_at_idx` | `btree (expires_at)`: purga de sesiones caducadas |
+| `audit_log_created_at_idx` | `btree (created_at)`: auditoría por fecha |
+| `characters_world_id_idx`, `characters_account_id_idx` | `btree (world_id)`, `btree (account_id)`: personajes por mundo y por cuenta, incluidos los muertos (el índice único parcial solo cubre los vivos) |
+
+Una violación da SQLSTATE `23514` con el nombre de la restricción. Los `CHECK` se validan contra las filas existentes al aplicar la migración (no son `NOT VALID`): la semilla de `000002` los cumple y, si alguna fila no los cumpliera, la migración fallaría entera sin cambiar nada (golang-migrate envía cada archivo en una sola petición). El `down` usa `drop` sin `if exists` y deja el esquema **exactamente** como tras `000002` (`schema_test.sh` compara `pg_dump -s` con una base de referencia).
+
+**Regla de slugs**: todo mundo, también los de usar y tirar de las pruebas, necesita un slug `^[a-z0-9-]{1,64}$`; las pruebas usan `st-<hex>-…` (`schema_test.sh`, pruebas del store) y `tw-<hex>-…` (pruebas de la API). Los nombres de cuenta y de personaje no tienen esa restricción. `GET /v1/worlds` ordena por `slug collate "C"` (orden de bytes, igual que Go: `a-c` antes que `ab`); la imagen `postgres:16-alpine` usa musl, cuyo `en_US.utf8` ya compara por bytes, pero con glibc (imagen Debian) `en_US.utf8` ignora el `-` y el orden cambiaría: `TestListWorldsByteOrderIgnoresColumnCollation` lo fija con una tabla temporal cuya columna usa una intercalación ICU que ignora la puntuación.
+
+`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir (prefijo literal con `starts_with`, también si termina a mitad o con Ctrl+C; si la limpieza falla, da `FAIL`), así que se puede repetir. No depende de la `engine_address` configurada de `valle-muerto` (`make seed`): exige que el mundo exista (si no, `FAIL` sin tocar nada), guarda su dirección al empezar, la cambia temporalmente para probar `make seed` y la **restaura exactamente** al salir (comprobación `engine_address_restored_after_run`). Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen. Las comprobaciones negativas de `000003` van dentro de `begin; …; rollback;`: aunque una restricción faltara, no dejan filas.
+
+La sección de `migrate-down` del script **nunca revierte la base de desarrollo**: crea dos bases de usar y tirar (`cdda_scratch_<hex>` y `cdda_scratch_<hex>_ref`), migra la primera con `make migrate MIGRATE_DB=…`, prueba la guarda directamente (con un directorio temporal de volcados falsos: ninguno, viejo de 2 h, futuro, vacío, con otro nombre, reciente) y a través de `make migrate-down CONFIRM=yes MIGRATE_DB=…` (negado con un personaje; `FORCE_WITH_BACKUP` exportado en el entorno ignorado; `FORCE_WITH_BACKUP=yes` con un `infra/backups/cdda-st-<hex>.dump` reciente, creado y borrado por la prueba, sí baja; sin personajes baja), compara el esquema tras el `down` de `000003` con la referencia (`000001` + `000002` aplicados con `psql`), vuelve a subir y borra ambas bases al salir (también si termina a mitad). Antes de lanzar ningún `make migrate-down` comprueba con `make -n` que la receta pasa `MIGRATE_DB` a la guarda y al `down 1`; si no, se salta la sección con `FAIL`. Al final exige que la base de desarrollo siga en la versión 3 sin cambios.
 
 La URL de conexión del `migrator` lleva la contraseña y es visible con `docker inspect` (limitación aceptada en local). Si la contraseña contiene `@`, `/` o `:` la URL se rompe: la contraseña generada en `infra/.env` debe ser alfanumérica (p. ej. `openssl rand -hex 24`).
 
@@ -86,7 +124,7 @@ make -C infra seed ENGINE_ADDRESS=127.0.0.1:7777   # restaura el valor por defec
 
 `make seed` valida la dirección ANTES de ejecutar nada: debe cumplir `^[A-Za-z0-9._-]+:[0-9]{1,5}$` (host no vacío con letras, dígitos, `.`, `_`, `-`) y el puerto debe estar entre 1 y 65535. Si no, imprime un error en español, sale con código distinto de cero y no toca la base. El valor se pasa a `psql` como variable (`-v addr=...`, usada como `:'addr'`), nunca concatenado en el SQL, y el `Makefile` lo entrega al script `infra/db/seed.sh` como argumento entrecomillado del shell; una cadena como `x'; drop table worlds; --:1` se rechaza en la validación y, aunque llegara a `psql`, se guardaría como texto literal (ambas cosas están en `schema_test.sh`). Si el mundo `valle-muerto` no existe (migraciones no aplicadas) el script falla con un mensaje claro.
 
-El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay personajes en ese mundo, `characters.world_id` es `on delete restrict`: el `delete` falla (23503), la transacción se revierte (el mundo, su reloj y los personajes siguen intactos) y `make migrate-down` termina con error. Efecto secundario de `golang-migrate`: la migración queda marcada como "dirty"; tras comprobar que no se perdió nada, hay que limpiarlo con `migrate ... force 2` (la versión que sigue aplicada) antes de volver a usar `migrate`. Para revertir todo el esquema hay que ejecutar `make migrate-down CONFIRM=yes` dos veces (cada vez deshace solo la última migración).
+El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay personajes en ese mundo, `characters.world_id` es `on delete restrict`: el `delete` falla (23503), la transacción se revierte (el mundo, su reloj y los personajes siguen intactos) y `make migrate-down` termina con error. Efecto secundario de `golang-migrate`: la migración queda marcada como "dirty"; tras comprobar que no se perdió nada, hay que limpiarlo con `migrate ... force 2` (la versión que sigue aplicada) antes de volver a usar `migrate`. Desde `000003` ese caso ya no llega a `migrate`: la guarda de `make migrate-down` se niega antes si hay cualquier personaje. Para revertir todo el esquema hay que ejecutar `make migrate-down CONFIRM=yes` tres veces (cada vez deshace solo la última migración).
 
 ## Gateway
 
@@ -278,7 +316,7 @@ Requiere `Authorization: Bearer <access token>` (`RequireAuth`; no re-comprueba 
 
 | Respuesta | Cuándo |
 |---|---|
-| `200 [{"slug","name","pvp","max_players","engine_address"}, …]` | los mundos con `status = 'active'`, ordenados por `slug`; exactamente esos cinco campos. Sin mundos activos, `[]` (nunca `null`) |
+| `200 [{"slug","name","pvp","max_players","engine_address"}, …]` | los mundos con `status = 'active'`, ordenados por `slug` en orden de bytes (`collate "C"`: `a-c` antes que `ab`); exactamente esos cinco campos. Sin mundos activos, `[]` (nunca `null`) |
 | `401 {"error":"unauthorized"}` | Bearer ausente o inválido |
 | `503 {"error":"unavailable"}` | PostgreSQL no responde |
 

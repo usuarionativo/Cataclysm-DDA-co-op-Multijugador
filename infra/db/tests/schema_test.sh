@@ -15,7 +15,9 @@ else
   COMPOSE=(docker-compose)
 fi
 
-SFX="$$_$RANDOM"
+# Sufijo en hexadecimal: sirve tanto en nombres de cuenta (st_<sfx>_A) como en slugs de mundo, que
+# desde la migracion 000003 deben cumplir ^[a-z0-9-]{1,64}$ (st-<sfx>-w).
+SFX="$(printf '%x%04x' "$$" "$RANDOM")"
 FAILS=0
 
 # sql "<sentencias>": devuelve el codigo de salida de psql (0 = todo bien). Descarta stdout y
@@ -43,6 +45,13 @@ selfcheck_fail() {  # <nombre> <sqlstate> <restriccion> <sql>
 # val "<consulta>": imprime el valor escalar.
 val() {
   "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' _ "$1" 2>/dev/null | tr -d '\r\n'
+}
+# Igual que sql/val pero contra OTRA base (las de usar y tirar de la seccion 12, o "postgres").
+psql_in() {  # <base> "<sentencias>"
+  ERR="$("${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -q -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$1" "$2" 2>&1 >/dev/null)"
+}
+val_in() {   # <base> "<consulta>"
+  "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$1" "$2" 2>/dev/null | tr -d '\r\n'
 }
 expect_ok()   { if sql "$2"; then echo "OK $1"; else echo "FAIL $1: $(short_err)"; FAILS=$((FAILS+1)); fi; }
 # expect_fail <nombre> <sqlstate> <restriccion> <sql>
@@ -76,17 +85,37 @@ restore_addr() {
     | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$SAVED_ADDR" >/dev/null 2>&1
 }
 
+# Bases de datos de usar y tirar para la guarda de migrate-down (seccion 12): nunca se ejecuta un
+# migrate-down real sobre la base de desarrollo; todo "down" de esta prueba va a $SCR.
+SCR="cdda_scratch_${SFX}"
+REF="cdda_scratch_${SFX}_ref"
+TMPB=""                                  # directorio temporal de volcados falsos (mktemp -d)
+BKDIR="$HERE/../../backups"              # infra/backups (directorio por defecto de la guarda)
+BKFILE="$BKDIR/cdda-st-${SFX}.dump"      # volcado falso en el directorio por defecto
+BKDIR_CREATED=0
+
 # cleanup: borra SOLO las filas de esta ejecucion (prefijo literal con starts_with: en LIKE el '_'
 # seria comodin) y restaura la direccion guardada. Devuelve 1 (y lo informa) si algo falla.
+# Cuentas, personajes y sesiones usan el prefijo st_<sfx>; los mundos, st-<sfx> (CHECK de 000003).
 CLEANED=0
 cleanup() {
-  local p="st_${SFX}" ok=1 left got
+  local p="st_${SFX}" pw="st-${SFX}" ok=1 left got
   CLEANED=1
-  if ! sql "delete from characters where starts_with(name, '$p'); delete from sessions where user_agent = '$p'; delete from accounts where starts_with(lower(username), '$p'); delete from worlds where starts_with(slug, '$p');"; then
+  if ! sql "delete from characters where starts_with(name, '$p'); delete from sessions where user_agent = '$p'; delete from accounts where starts_with(lower(username), '$p'); delete from worlds where starts_with(slug, '$pw');"; then
     echo "FAIL cleanup_rows: $(short_err)"; ok=0
   fi
-  left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$p') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$p'))")"
+  left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$p') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$pw'))")"
   if [ "$left" != "0" ]; then echo "FAIL cleanup_rows_left (quedan '$left' filas de esta ejecucion)"; ok=0; fi
+  # bases de usar y tirar, volcados falsos y (si lo creo esta prueba) infra/backups vacio
+  for d in "$SCR" "$REF"; do
+    if ! psql_in postgres "drop database if exists $d with (force)"; then echo "FAIL cleanup_drop_$d: $(short_err)"; ok=0; fi
+  done
+  left="$(val_in postgres "select count(*) from pg_database where datname in ('$SCR','$REF')")"
+  if [ "$left" != "0" ]; then echo "FAIL cleanup_scratch_dbs_left ('$left')"; ok=0; fi
+  [ -n "$TMPB" ] && rm -rf "$TMPB"
+  rm -f "$BKFILE"
+  if [ "$BKDIR_CREATED" = "1" ]; then rmdir "$BKDIR" 2>/dev/null; fi
+  if [ -e "$BKFILE" ]; then echo "FAIL cleanup_dummy_backup_left ($BKFILE)"; ok=0; fi
   restore_addr || { echo "FAIL cleanup_restore_address (fallo el update)"; ok=0; }
   got="$(val "select engine_address from worlds where slug='valle-muerto'")"
   if [ "$got" = "$SAVED_ADDR" ]; then
@@ -108,12 +137,12 @@ trap 'exit 130' INT TERM
 
 # --- fixtures ---
 sql "insert into accounts(username,password_hash) values ('st_${SFX}_A','x'),('st_${SFX}_B','x'),('st_${SFX}_C','x');
-     insert into worlds(slug,name,engine_address) values ('st_${SFX}_w','w','e:1');" \
+     insert into worlds(slug,name,engine_address) values ('st-${SFX}-w','w','e:1');" \
   || { echo "FAIL fixtures (existe el esquema? make -C infra migrate)"; exit 1; }
 A="(select id from accounts where username='st_${SFX}_A')"
 B="(select id from accounts where username='st_${SFX}_B')"
 C="(select id from accounts where username='st_${SFX}_C')"
-W="(select id from worlds where slug='st_${SFX}_w')"
+W="(select id from worlds where slug='st-${SFX}-w')"
 
 # 1. username unico sin distinguir mayusculas
 expect_ok   username_first_insert  "insert into accounts(username,password_hash) values ('St_${SFX}_Ana','x')"
@@ -142,8 +171,8 @@ expect_ok   account_delete_without_characters "delete from accounts where id = $
 expect_val  session_cascade_deleted "select count(*) from sessions where user_agent='st_${SFX}'" 0
 
 # 7. world_clock: cascada con el mundo (mundo sin personajes)
-expect_ok   world_clock_insert "insert into worlds(slug,name,engine_address) values ('st_${SFX}_w2','w2','e:2'); insert into world_clock(world_id) select id from worlds where slug='st_${SFX}_w2'"
-expect_ok   world_delete_cascades_clock "delete from worlds where slug='st_${SFX}_w2'"
+expect_ok   world_clock_insert "insert into worlds(slug,name,engine_address) values ('st-${SFX}-w2','w2','e:2'); insert into world_clock(world_id) select id from worlds where slug='st-${SFX}-w2'"
+expect_ok   world_delete_cascades_clock "delete from worlds where slug='st-${SFX}-w2'"
 expect_val  world_clock_cascade_deleted "select count(*) from world_clock wc where not exists (select 1 from worlds w where w.id=wc.world_id)" 0
 
 # 8. mundo por defecto (migracion 000002)
@@ -205,10 +234,184 @@ else
 fi
 # el camino psql (-v addr + :'addr' por stdin) NO ejecuta una cadena maliciosa: se guarda como texto literal
 EVIL="x'; drop table worlds; --:1"
-printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'st_${SFX}_w';" \
+printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'st-${SFX}-w';" \
   | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$EVIL" >/dev/null 2>&1
-expect_val  psql_variable_keeps_injection_literal "select count(*) from worlds where slug='st_${SFX}_w' and engine_address = \$\$x'; drop table worlds; --:1\$\$" 1
+expect_val  psql_variable_keeps_injection_literal "select count(*) from worlds where slug='st-${SFX}-w' and engine_address = \$\$x'; drop table worlds; --:1\$\$" 1
 expect_val  psql_variable_worlds_still_exist "select to_regclass('public.worlds') is not null" t
+
+# 11. migracion 000003_hardening: CHECK con nombre explicito (SQLSTATE 23514), indices y saved_at
+# 11a. worlds.slug ~ '^[a-z0-9-]{1,64}$' (worlds_slug_format_chk)
+expect_ok   worlds_slug_valid_accepted       "insert into worlds(slug,name,engine_address) values ('st-${SFX}-ok','x','e:1')"
+expect_fail worlds_slug_underscore_rejected  23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values ('st_${SFX}_bad','x','e:1'); rollback;"
+expect_fail worlds_slug_uppercase_rejected   23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values ('St-${SFX}-bad','x','e:1'); rollback;"
+expect_fail worlds_slug_empty_rejected       23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values ('','x','e:1'); rollback;"
+expect_fail worlds_slug_space_rejected       23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values ('st-${SFX} x','x','e:1'); rollback;"
+expect_fail worlds_slug_newline_rejected     23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values (E'st-${SFX}-nl\\n','x','e:1'); rollback;"
+expect_fail worlds_slug_kelvin_rejected      23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values (U&'st-${SFX}-\\212A','x','e:1'); rollback;"
+expect_fail worlds_slug_accent_rejected      23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values (U&'st-${SFX}-\\00e9','x','e:1'); rollback;"
+# 'st-' + sfx + '-' + relleno: 64 caracteres se aceptan, 65 no.
+expect_ok   worlds_slug_64_accepted          "insert into worlds(slug,name,engine_address) values ('st-${SFX}-'||repeat('a',60-length('${SFX}')),'x','e:1')"
+expect_val  worlds_slug_64_length            "select length(slug) from worlds where starts_with(slug,'st-${SFX}-a')" 64
+expect_fail worlds_slug_65_rejected          23514 worlds_slug_format_chk "begin; insert into worlds(slug,name,engine_address) values ('st-${SFX}-b'||repeat('a',60-length('${SFX}')),'x','e:1'); rollback;"
+expect_fail worlds_slug_update_rejected      23514 worlds_slug_format_chk "begin; update worlds set slug='st_${SFX}_w' where slug='st-${SFX}-w'; rollback;"
+# 11b. worlds.status in ('active','inactive') (worlds_status_chk)
+expect_ok   worlds_status_inactive_accepted  "insert into worlds(slug,name,engine_address,status) values ('st-${SFX}-inact','x','e:1','inactive')"
+expect_fail worlds_status_rejected           23514 worlds_status_chk "begin; insert into worlds(slug,name,engine_address,status) values ('st-${SFX}-st','x','e:1','deleted'); rollback;"
+expect_fail worlds_status_case_rejected      23514 worlds_status_chk "begin; update worlds set status='Active' where slug='st-${SFX}-w'; rollback;"
+# 11c. worlds.time_scale > 0 (worlds_time_scale_chk)
+expect_ok   worlds_time_scale_2_accepted     "insert into worlds(slug,name,engine_address,time_scale) values ('st-${SFX}-ts','x','e:1',2)"
+expect_fail worlds_time_scale_zero_rejected  23514 worlds_time_scale_chk "begin; insert into worlds(slug,name,engine_address,time_scale) values ('st-${SFX}-t0','x','e:1',0); rollback;"
+expect_fail worlds_time_scale_neg_rejected   23514 worlds_time_scale_chk "begin; update worlds set time_scale=-1 where slug='st-${SFX}-w'; rollback;"
+# 11d. accounts.role in ('player','admin') (accounts_role_chk)
+expect_ok   accounts_role_admin_accepted     "insert into accounts(username,password_hash,role) values ('st_${SFX}_adm','x','admin')"
+expect_fail accounts_role_rejected           23514 accounts_role_chk "begin; insert into accounts(username,password_hash,role) values ('st_${SFX}_root','x','root'); rollback;"
+expect_fail accounts_role_case_rejected      23514 accounts_role_chk "begin; update accounts set role='Admin' where username='st_${SFX}_A'; rollback;"
+# 11e. nombres y definiciones reales de las restricciones; VALIDADAS (no "not valid": las filas
+# existentes, incluida la semilla, se comprobaron al aplicar la migracion)
+expect_val  check_def_worlds_slug   "select pg_get_constraintdef(oid) from pg_constraint where conname='worlds_slug_format_chk' and conrelid='public.worlds'::regclass" "CHECK ((slug ~ '^[a-z0-9-]{1,64}\$'::text))"
+expect_val  check_def_worlds_status "select pg_get_constraintdef(oid) from pg_constraint where conname='worlds_status_chk' and conrelid='public.worlds'::regclass" "CHECK ((status = ANY (ARRAY['active'::text, 'inactive'::text])))"
+expect_val  check_def_time_scale    "select pg_get_constraintdef(oid) from pg_constraint where conname='worlds_time_scale_chk' and conrelid='public.worlds'::regclass" "CHECK ((time_scale > 0))"
+expect_val  check_def_accounts_role "select pg_get_constraintdef(oid) from pg_constraint where conname='accounts_role_chk' and conrelid='public.accounts'::regclass" "CHECK ((role = ANY (ARRAY['player'::text, 'admin'::text])))"
+expect_val  checks_validated        "select count(*) from pg_constraint where contype='c' and convalidated and conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 4
+# 11f. la semilla (000002) cumple los CHECK, y ninguna fila los incumple
+expect_val  seed_world_satisfies_checks "select count(*) from worlds where slug='valle-muerto' and slug ~ '^[a-z0-9-]{1,64}\$' and status in ('active','inactive') and time_scale > 0" 1
+expect_val  no_row_violates_checks      "select (select count(*) from worlds where not (slug ~ '^[a-z0-9-]{1,64}\$' and status in ('active','inactive') and time_scale > 0)) + (select count(*) from accounts where role not in ('player','admin'))" 0
+# 11g. indices (definicion exacta)
+expect_val  index_sessions_expires_at  "select indexdef from pg_indexes where schemaname='public' and indexname='sessions_expires_at_idx'"  'CREATE INDEX sessions_expires_at_idx ON public.sessions USING btree (expires_at)'
+expect_val  index_audit_log_created_at "select indexdef from pg_indexes where schemaname='public' and indexname='audit_log_created_at_idx'" 'CREATE INDEX audit_log_created_at_idx ON public.audit_log USING btree (created_at)'
+expect_val  index_characters_world_id  "select indexdef from pg_indexes where schemaname='public' and indexname='characters_world_id_idx'"  'CREATE INDEX characters_world_id_idx ON public.characters USING btree (world_id)'
+expect_val  index_characters_account_id "select indexdef from pg_indexes where schemaname='public' and indexname='characters_account_id_idx'" 'CREATE INDEX characters_account_id_idx ON public.characters USING btree (account_id)'
+# 11h. characters.saved_at timestamptz, admite NULL y sin valor por defecto
+expect_val  saved_at_column "select data_type||'|'||is_nullable||'|'||coalesce(column_default,'-') from information_schema.columns where table_schema='public' and table_name='characters' and column_name='saved_at'" 'timestamp with time zone|YES|-'
+expect_ok   saved_at_accepts_null  "insert into characters(account_id,world_id,name,status,saved_at) values ($B,$W,'st_${SFX}_s1','dead',null)"
+expect_val  saved_at_is_null       "select count(*) from characters where name='st_${SFX}_s1' and saved_at is null" 1
+expect_ok   saved_at_accepts_value "update characters set saved_at = now() where name='st_${SFX}_s1'"
+expect_val  saved_at_is_set        "select count(*) from characters where name='st_${SFX}_s1' and saved_at is not null" 1
+
+# 12. migrate-down: guarda (db/guard_migrate_down.sh) y down/up de 000003, SIEMPRE sobre una base
+# de usar y tirar ($SCR, migrada con "make migrate MIGRATE_DB=..."). La base de desarrollo nunca
+# recibe un migrate-down: se comprueba al final que sigue en la version 3 y sin cambios.
+GUARD="$HERE/../guard_migrate_down.sh"
+MK="$HERE/../.."
+DEV_VER_BEFORE="$(val "select version||'/'||dirty from schema_migrations")"
+ver_in() { val_in "$1" "select version||'/'||dirty from schema_migrations"; }
+chars_in() { val_in "$1" "select count(*) from characters"; }
+# guard_case <nombre> <0=sigue|1=negada> <args de la guarda...>: una negativa solo cuenta si el
+# mensaje dice "No se ha tocado nada" (un fallo cualquiera del script no pasa por negativa).
+guard_case() {
+  local n="$1" want="$2" out rc; shift 2
+  out="$(bash "$GUARD" "$@" 2>&1)"; rc=$?
+  if [ "$want" = 0 ] && [ "$rc" -eq 0 ]; then echo "OK $n"; return; fi
+  if [ "$want" = 1 ] && [ "$rc" -ne 0 ]; then
+    case "$out" in *"No se ha tocado nada"*) echo "OK $n"; return;; esac
+  fi
+  echo "FAIL $n (esperado $want, rc=$rc): $(printf '%s' "$out" | head -3 | tr '\r\n' '  ')"; FAILS=$((FAILS+1))
+}
+# make_case <nombre> <0|1> <args de make...>
+make_case() {
+  local n="$1" want="$2" out rc; shift 2
+  out="$(make -C "$MK" "$@" 2>&1)"; rc=$?
+  if { [ "$want" = 0 ] && [ "$rc" -eq 0 ]; } || { [ "$want" = 1 ] && [ "$rc" -ne 0 ]; }; then echo "OK $n"
+  else echo "FAIL $n (esperado $want, rc=$rc): $(printf '%s' "$out" | tail -3 | tr '\r\n' '  ')"; FAILS=$((FAILS+1)); fi
+}
+# esquema sin comentarios ni lineas \restrict (pg_dump 16.10+ pone una clave aleatoria) y sin la
+# tabla de control de golang-migrate
+schema_of() {
+  "${COMPOSE[@]}" exec -T postgres sh -c 'pg_dump -s --no-owner -T public.schema_migrations -U "$POSTGRES_USER" -d "$1"' _ "$1" 2>/dev/null \
+    | tr -d '\r' | grep -v -e '^\\restrict' -e '^\\unrestrict' -e '^--' -e '^$'
+}
+
+# Seguridad: antes de lanzar NINGUN "make migrate-down" real, la receta (make -n) debe pasar
+# MIGRATE_DB=$SCR tanto a la guarda como al "down 1"; si no (Makefile antiguo o roto), la seccion
+# entera se salta con FAIL: esta prueba jamas puede revertir la base de desarrollo.
+dry="$(command -v make >/dev/null 2>&1 && make -n -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" 2>&1)"
+shape="$(printf '%s\n' "$dry" | awk -v db="$SCR" '/guard_migrate_down\.sh/ && !g {g=NR; gd=index($0, db) > 0} /down 1/ && !d {d=NR; dd=index($0, db) > 0} END {print (g>0 && d>g && gd && dd) ? "ok" : "mal g=" g " d=" d " gd=" gd " dd=" dd}')"
+if ! command -v make >/dev/null 2>&1; then
+  echo "FAIL migrate_down_guard (make no esta en el PATH)"; FAILS=$((FAILS+1))
+elif [ "$shape" != "ok" ]; then
+  echo "FAIL migrate_down_recipe_runs_guard_first_on_MIGRATE_DB ($shape): se saltan las pruebas de migrate-down"; FAILS=$((FAILS+1))
+elif ! psql_in postgres "create database $SCR" || ! psql_in postgres "create database $REF"; then
+  echo "FAIL scratch_create: $(short_err)"; FAILS=$((FAILS+1))
+else
+  TMPB="$(mktemp -d)"
+  echo "OK migrate_down_recipe_runs_guard_first_on_MIGRATE_DB"
+  # base sin esquema (sin tabla characters): nada que proteger, la guarda deja seguir
+  guard_case guard_no_characters_table_proceeds 0 "$REF" "" "$TMPB"
+  make_case  scratch_migrate_up 0 migrate MIGRATE_DB="$SCR"
+  expect_val_in() { local got; got="$(val_in "$2" "$3")"; if [ "$got" = "$4" ]; then echo "OK $1"; else echo "FAIL $1 (esperado '$4', obtenido '$got')"; FAILS=$((FAILS+1)); fi; }
+  expect_val_in scratch_at_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  guard_case guard_empty_characters_proceeds 0 "$SCR" "" "$TMPB"
+  # personaje desechable (cuenta y mundo desechables) en la base de usar y tirar
+  if psql_in "$SCR" "insert into accounts(username,password_hash) values ('st_${SFX}_g','x');
+       insert into worlds(slug,name,engine_address) values ('st-${SFX}-g','g','e:1');
+       insert into characters(account_id,world_id,name) select a.id, w.id, 'st_${SFX}_gc' from accounts a, worlds w where a.username='st_${SFX}_g' and w.slug='st-${SFX}-g'"; then
+    echo "OK scratch_character_fixture"
+  else echo "FAIL scratch_character_fixture: $(short_err)"; FAILS=$((FAILS+1)); fi
+  guard_case guard_refuses_with_character        1 "$SCR" ""    "$TMPB"
+  out="$(bash "$GUARD" "$SCR" "" "$TMPB" 2>&1)"
+  case "$out" in *"1 personaje"*) echo "OK guard_message_counts_characters";; *) echo "FAIL guard_message_counts_characters: $(printf '%s' "$out" | head -2 | tr '\r\n' '  ')"; FAILS=$((FAILS+1));; esac
+  guard_case guard_refuses_force_no_backups      1 "$SCR" yes   "$TMPB"
+  guard_case guard_refuses_force_missing_dir     1 "$SCR" yes   "$TMPB/no-existe"
+  printf 'x' > "$TMPB/cdda-old.dump"; touch -d '2 hours ago' "$TMPB/cdda-old.dump"
+  guard_case guard_refuses_force_old_backup      1 "$SCR" yes   "$TMPB"
+  printf 'x' > "$TMPB/cdda-future.dump"; touch -d '2 hours' "$TMPB/cdda-future.dump"
+  guard_case guard_refuses_force_future_backup   1 "$SCR" yes   "$TMPB"
+  : > "$TMPB/cdda-empty.dump"
+  guard_case guard_refuses_force_empty_backup    1 "$SCR" yes   "$TMPB"
+  printf 'x' > "$TMPB/cdda-x.sql"; printf 'x' > "$TMPB/x-cdda.dump"
+  guard_case guard_refuses_force_wrong_name      1 "$SCR" yes   "$TMPB"
+  printf 'x' > "$TMPB/cdda-x.dump"
+  guard_case guard_force_fresh_backup_proceeds   0 "$SCR" yes   "$TMPB"
+  guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TMPB"
+  guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TMPB"
+  guard_case guard_refuses_force_yes_space       1 "$SCR" "yes " "$TMPB"
+  guard_case guard_refuses_unknown_db            1 "${SCR}_nope" "" "$TMPB"
+  guard_case guard_refuses_invalid_db_name       1 "x;drop" ""  "$TMPB"
+  # a traves de make (sobre $SCR): CONFIRM=yes no basta con un personaje presente
+  make_case  make_migrate_down_refused_with_character 1 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
+  expect_val_in make_refused_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in make_refused_character_kept    "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
+  make_case  make_migrate_down_no_confirm_refused 1 migrate-down MIGRATE_DB="$SCR"
+  # volcado reciente en el directorio por defecto (infra/backups): FORCE_WITH_BACKUP exportado en el
+  # entorno NO vale (solo en la linea de comandos de make, como CONFIRM)
+  if [ ! -d "$BKDIR" ]; then mkdir "$BKDIR" && BKDIR_CREATED=1; fi
+  printf 'x' > "$BKFILE"
+  out="$(FORCE_WITH_BACKUP=yes make -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ]; then echo "OK make_env_force_ignored"; else echo "FAIL make_env_force_ignored (rc=0)"; FAILS=$((FAILS+1)); fi
+  expect_val_in make_env_force_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  make_case  make_force_with_fresh_backup_proceeds 0 migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes MIGRATE_DB="$SCR"
+  expect_val_in make_force_down_to_version_2   "$SCR" "select version||'/'||dirty from schema_migrations" '2/false'
+  expect_val_in make_force_down_character_kept "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
+  rm -f "$BKFILE"; if [ "$BKDIR_CREATED" = "1" ]; then rmdir "$BKDIR" 2>/dev/null && BKDIR_CREATED=0; fi
+  make_case  scratch_migrate_up_again_1 0 migrate MIGRATE_DB="$SCR"
+  expect_val_in scratch_back_to_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  # sin personajes: la guarda deja seguir y el down de 000003 deja EXACTAMENTE el esquema de 000002
+  psql_in "$SCR" "delete from characters" || { echo "FAIL scratch_delete_characters: $(short_err)"; FAILS=$((FAILS+1)); }
+  make_case  make_migrate_down_allowed_without_characters 0 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
+  expect_val_in down_000003_version_2 "$SCR" "select version||'/'||dirty from schema_migrations" '2/false'
+  expect_val_in down_000003_no_checks  "$SCR" "select count(*) from pg_constraint where conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 0
+  expect_val_in down_000003_no_indexes "$SCR" "select count(*) from pg_indexes where indexname in ('sessions_expires_at_idx','audit_log_created_at_idx','characters_world_id_idx','characters_account_id_idx')" 0
+  expect_val_in down_000003_no_saved_at "$SCR" "select count(*) from information_schema.columns where table_name='characters' and column_name='saved_at'" 0
+  # referencia: 000001 + 000002 aplicados directamente con psql en otra base vacia
+  for f in 000001_init 000002_default_world; do
+    "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$1"' _ "$REF" < "$HERE/../migrations/$f.up.sql" >/dev/null 2>&1 \
+      || { echo "FAIL reference_apply_$f"; FAILS=$((FAILS+1)); }
+  done
+  S_SCR="$(schema_of "$SCR")"; S_REF="$(schema_of "$REF")"
+  case "$S_REF" in
+    *"CREATE TABLE public.characters"*)
+      if [ "$S_SCR" = "$S_REF" ]; then echo "OK down_000003_schema_equals_000002 ($(printf '%s\n' "$S_REF" | wc -l | tr -d ' ') lineas de pg_dump -s)"
+      else echo "FAIL down_000003_schema_equals_000002: $(diff <(printf '%s\n' "$S_REF") <(printf '%s\n' "$S_SCR") | head -6 | tr '\r\n' '  ')"; FAILS=$((FAILS+1)); fi;;
+    *) echo "FAIL down_000003_schema_equals_000002 (volcado de referencia vacio o sin characters)"; FAILS=$((FAILS+1));;
+  esac
+  # y el up vuelve a funcionar
+  make_case  scratch_migrate_up_again_2 0 migrate MIGRATE_DB="$SCR"
+  expect_val_in up_again_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in up_again_checks    "$SCR" "select count(*) from pg_constraint where contype='c' and convalidated and conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 4
+fi
+# la base de desarrollo no se toco
+expect_val  dev_db_version_untouched "select version||'/'||dirty from schema_migrations" "$DEV_VER_BEFORE"
+expect_val  dev_db_version_is_3      "select version||'/'||dirty from schema_migrations" '3/false'
 
 # limpieza explicita (cuenta como comprobacion: borra las filas st_ y restaura la direccion guardada)
 cleanup || FAILS=$((FAILS+1))

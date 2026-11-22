@@ -270,9 +270,11 @@ func scanWorld(row pgx.Row) (World, error) {
 	return w, err
 }
 
-// ListWorlds devuelve los mundos con status 'active' ordenados por slug.
+// ListWorlds devuelve los mundos con status 'active' ordenados por slug en orden de
+// BYTES (collate "C"): estable y el mismo que el de Go, sea cual sea la intercalación de
+// la base (en_US.utf8 de glibc ignora '-' y pondría "ab" antes que "a-c").
 func (s *Store) ListWorlds(ctx context.Context) ([]World, error) {
-	rows, err := s.pool.Query(ctx, selectWorld+` where status = 'active' order by slug`)
+	rows, err := s.pool.Query(ctx, selectWorld+` where status = 'active' order by slug collate "C"`)
 	if err != nil {
 		return nil, fmt.Errorf("store: listar mundos: %w", err)
 	}
