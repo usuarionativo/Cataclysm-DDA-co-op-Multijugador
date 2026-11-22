@@ -5,13 +5,13 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql migrate migrate-down test-schema seed clean
+.PHONY: help up down ps logs psql migrate migrate-down test-schema test seed clean
 
 help: ## Lista los objetivos
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 
-up: ## Levanta postgres y redis y espera a que esten sanos
-	$(COMPOSE) up -d --wait
+up: ## Levanta postgres, redis y gateway (reconstruye si cambio) y espera a que esten sanos
+	$(COMPOSE) up -d --wait --build
 
 down: ## Detiene los servicios (conserva los datos)
 	$(COMPOSE) down
@@ -39,6 +39,9 @@ endif
 
 test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
 	bash db/tests/schema_test.sh
+
+test: ## Pruebas Go del gateway (go test -p 1 ./... contra el postgres/redis de compose)
+	$(COMPOSE) --profile test run --rm --build gateway-test
 
 seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto
 	@bash db/seed.sh "$$ENGINE_ADDRESS"

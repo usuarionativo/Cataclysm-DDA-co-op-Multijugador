@@ -55,6 +55,56 @@ services:
       timeout: 3s
       retries: 10
 
+  # Gateway HTTP (I2). Las URL se construyen aqui con las variables de infra/.env
+  # (contrasenas alfanumericas: no hace falta escaparlas en la URL).
+  gateway:
+    build:
+      context: ./gateway
+      target: runtime
+    image: cdda-infra-gateway:dev
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      JWT_SECRET: ${JWT_SECRET:?falta JWT_SECRET en infra/.env}
+      TICKET_SECRET: ${TICKET_SECRET:?falta TICKET_SECRET en infra/.env}
+      LISTEN_ADDR: ":8080"
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # Pruebas del gateway: "make test" (perfil test; "make up" no lo arranca).
+  # Usan el Postgres/Redis de compose por la red interna; go test -p 1 (Ruling 4).
+  gateway-test:
+    build:
+      context: ./gateway
+      target: test
+    image: cdda-infra-gateway-test:dev
+    profiles: ["test"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+    volumes:
+      - gotestcache:/root/.cache/go-build
+    command: ["go", "test", "-p", "1", "-count=1", "./..."]
+
 volumes:
   pgdata:
   redisdata:
+  gotestcache:

@@ -271,3 +271,5 @@ VERSION.txt
 
 # infra secrets (docker compose)
 infra/.env
+# estado de buildx creado por "make" de MSYS2 (sin HOME) al construir el gateway
+infra/.docker/

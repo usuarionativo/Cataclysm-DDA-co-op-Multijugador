@@ -7,7 +7,7 @@ Esta primera parte (I0) levanta PostgreSQL 16 y Redis 7. El motor C++ no se toca
 
 - Docker Desktop en marcha (probado con Docker 27.4.0 y Compose v2.31.0). Comprobar con `docker info`.
 - `make` de MSYS2 (GNU Make 4.4.1, en `C:\msys64\usr\bin`). No hacen falta Go, `psql` ni `redis-cli` en el equipo: se usan dentro de los contenedores.
-- Puertos libres en `127.0.0.1`: `5433` (PostgreSQL) y `6380` (Redis). Solo escuchan en el bucle local.
+- Puertos libres en `127.0.0.1`: `5433` (PostgreSQL), `6380` (Redis) y `8080` (gateway). Solo escuchan en el bucle local.
 
 ## Primer arranque
 
@@ -26,7 +26,7 @@ En Git Bash / MSYS2 (añadir `make` al final del PATH; si se pone al principio, 
 ```sh
 export PATH=$PATH:/c/msys64/usr/bin
 make -C infra help     # lista los objetivos
-make -C infra up       # levanta postgres y redis y espera a que estén healthy
+make -C infra up       # levanta postgres, redis y gateway y espera a que estén healthy
 make -C infra ps       # estado
 make -C infra logs     # registros (Ctrl+C para salir)
 make -C infra psql     # consola psql dentro del contenedor
@@ -49,6 +49,7 @@ Notas de MSYS2:
 
 - El `Makefile` exporta `MSYS_NO_PATHCONV=1` para que MSYS no convierta rutas tipo `/migrations` en rutas de Windows al llamar a `docker`.
 - El `make` de MSYS2 ejecuta las recetas con un entorno casi vacío (sin `USERPROFILE` ni `ProgramFiles`), y en ese entorno `docker compose` (plugin) no se encuentra. El `Makefile` detecta esto y usa el binario independiente `docker-compose` (mismo Compose v2) que está en el PATH de Docker Desktop.
+- Por ese mismo entorno sin `HOME`, al construir imágenes (`make up`, `make test`) buildx guarda su estado en `infra/.docker/` en lugar de `~/.docker`. No contiene credenciales; está en `.gitignore` y se puede borrar.
 
 ## Migraciones y esquema
 
@@ -85,6 +86,50 @@ make -C infra seed ENGINE_ADDRESS=127.0.0.1:7777   # restaura el valor por defec
 `make seed` valida la dirección ANTES de ejecutar nada: debe cumplir `^[A-Za-z0-9._-]+:[0-9]{1,5}$` (host no vacío con letras, dígitos, `.`, `_`, `-`) y el puerto debe estar entre 1 y 65535. Si no, imprime un error en español, sale con código distinto de cero y no toca la base. El valor se pasa a `psql` como variable (`-v addr=...`, usada como `:'addr'`), nunca concatenado en el SQL, y el `Makefile` lo entrega al script `infra/db/seed.sh` como argumento entrecomillado del shell; una cadena como `x'; drop table worlds; --:1` se rechaza en la validación y, aunque llegara a `psql`, se guardaría como texto literal (ambas cosas están en `schema_test.sh`). Si el mundo `valle-muerto` no existe (migraciones no aplicadas) el script falla con un mensaje claro.
 
 El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay personajes en ese mundo, `characters.world_id` es `on delete restrict`: el `delete` falla (23503), la transacción se revierte (el mundo, su reloj y los personajes siguen intactos) y `make migrate-down` termina con error. Efecto secundario de `golang-migrate`: la migración queda marcada como "dirty"; tras comprobar que no se perdió nada, hay que limpiarlo con `migrate ... force 2` (la versión que sigue aplicada) antes de volver a usar `migrate`. Para revertir todo el esquema hay que ejecutar `make migrate-down CONFIRM=yes` dos veces (cada vez deshace solo la última migración).
+
+## Gateway
+
+Servidor HTTP en Go 1.22 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). En esta fase solo tiene `GET /healthz`; las cuentas, sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+
+```sh
+make -C infra up      # construye la imagen del gateway si cambió (--build) y levanta postgres, redis y gateway
+make -C infra test    # go test -p 1 ./... dentro del servicio gateway-test (perfil test)
+curl -i http://127.0.0.1:8080/healthz
+```
+
+- `make up` arranca el gateway solo cuando `postgres` y `redis` están `healthy` (`depends_on: service_healthy`) y espera a que el propio gateway esté `healthy` (healthcheck `wget -qO- http://127.0.0.1:8080/healthz` cada 5 s).
+- `make test` reconstruye la imagen de pruebas (`--build`) y ejecuta `go test -p 1 -count=1 ./...` contra el PostgreSQL y el Redis de compose por la red interna (necesita la pila arriba; el contenedor se borra al acabar). `-p 1` ejecuta los paquetes en serie, porque las pruebas que usan la base real la comparten. La caché de compilación de Go vive en el volumen `cdda-infra_gotestcache` (se puede borrar sin perder nada; `make clean CONFIRM=yes` también lo borra).
+- Equivalente sin `make` (PowerShell, desde `infra`): `docker compose up -d --wait --build` y `docker compose --profile test run --rm --build gateway-test`.
+
+### `/healthz`
+
+- `200 {"status":"ok"}` si PostgreSQL responde a un `Ping` en menos de 2 s.
+- `503 {"error":"unavailable"}` si no. El proceso no se cae: al volver PostgreSQL vuelve a responder 200 sin reiniciar (comprobado con `docker compose stop postgres` / `start postgres`). Mientras PostgreSQL está caído el contenedor pasa a `unhealthy`, pero compose no lo reinicia.
+- Cualquier otra ruta o método: `404 {"error":"not_found"}`. Un pánico en un handler se convierte en `500 {"error":"internal"}`.
+- Todos los cuerpos de petición están limitados a 4 KiB (middleware con `http.MaxBytesReader`): un `Content-Length` mayor recibe `413 {"error":"payload_too_large"}` sin llegar al handler; un cuerpo sin `Content-Length` se corta al leerlo y el handler debe responder 413.
+
+### Variables de entorno
+
+El gateway lee cinco variables, todas obligatorias. Si falta una (o está vacía) no arranca y el error nombra la variable, nunca su valor:
+
+| Variable | Origen |
+|---|---|
+| `DATABASE_URL` | la construye `docker-compose.yml`: `postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable` |
+| `REDIS_URL` | la construye `docker-compose.yml`: `redis://:${REDIS_PASSWORD}@redis:6379/0` |
+| `JWT_SECRET` | `infra/.env`; mínimo 32 caracteres |
+| `TICKET_SECRET` | `infra/.env`; mínimo 32 caracteres |
+| `LISTEN_ADDR` | fija en compose: `:8080` dentro del contenedor |
+
+Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben ser alfanuméricas (`openssl rand -hex 24`). Generar los secretos del gateway con `openssl rand -hex 32` (64 caracteres) y añadirlos a `infra/.env`; con los `CAMBIAME` de `.env.example` el gateway se niega a arrancar por ser demasiado cortos. `GATEWAY_PORT` (opcional, por defecto `8080`) cambia el puerto del host, siempre en `127.0.0.1`. Como con el `migrator`, las URL con contraseña son visibles con `docker inspect` (aceptado en local). El gateway no escribe en sus registros ni secretos ni cuerpos de petición.
+
+### Imágenes y apagado
+
+- `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.22-alpine`, unos 430 MB, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB).
+- `docker compose stop gateway` envía `SIGTERM`: el gateway deja de aceptar conexiones, termina las peticiones en curso (hasta 10 s), cierra el pool de PostgreSQL y sale con código 0.
+
+### Limitador temporal
+
+La interfaz `RateLimiter` ya existe, pero `cmd/gateway/main.go` conecta un limitador **provisional que lo deja pasar todo** (`allowAllLimiter`, marcado como TEMPORAL). La Task 7 lo sustituye por el limitador de Redis; hasta entonces no hay límite de peticiones.
 
 ## Verificación manual
 
