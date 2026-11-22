@@ -230,3 +230,278 @@ func TestAudit(t *testing.T) {
 		t.Fatalf("filas = %q, se esperaba %q", got, want)
 	}
 }
+
+// --- Sesiones (Task 6). PostgreSQL real; la cuenta se borra en t.Cleanup y
+// sus sesiones caen con ella (on delete cascade).
+
+func sessionAccount(t *testing.T, st *Store, prefix string) string {
+	t.Helper()
+	name := uniqueName(t, prefix)
+	cleanupAccount(t, st, name)
+	id, err := st.CreateAccount(context.Background(), name, fakePHC)
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	return id
+}
+
+func randHash(t *testing.T) [32]byte {
+	t.Helper()
+	var h [32]byte
+	if _, err := rand.Read(h[:]); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+var sessNow = time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+
+func TestCreateSessionAndLookup(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "ss6_")
+	h := randHash(t)
+	exp := sessNow.Add(7 * 24 * time.Hour)
+
+	id, err := st.CreateSession(ctx, acc, h, exp, "10.1.2.3", "curl/8")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	s, err := st.SessionByHash(ctx, h)
+	if err != nil {
+		t.Fatalf("SessionByHash: %v", err)
+	}
+	if s.ID != id || s.AccountID != acc || s.Revoked || !s.ExpiresAt.Equal(exp) || s.AccountBanned || !strings.HasPrefix(s.Username, "ss6_") {
+		t.Fatalf("sesión leída inesperada: %+v", s)
+	}
+	var raw []byte
+	var ip, ua string
+	if err := st.pool.QueryRow(ctx, `select token_hash, ip, user_agent from sessions where id = $1`, id).Scan(&raw, &ip, &ua); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 32 || string(raw) != string(h[:]) || ip != "10.1.2.3" || ua != "curl/8" {
+		t.Fatalf("fila guardada: hash %x (%d bytes), ip %q, ua %q", raw, len(raw), ip, ua)
+	}
+	if _, err := st.SessionByHash(ctx, randHash(t)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hash desconocido: err = %v, se esperaba ErrNotFound", err)
+	}
+}
+
+// La caducidad la decide el llamador con su reloj: el store devuelve la fila
+// tal cual, también si expires_at ya pasó.
+func TestSessionExpiryIsReturned(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sx6_")
+	h := randHash(t)
+	past := sessNow.Add(-time.Hour)
+	if _, err := st.CreateSession(ctx, acc, h, past, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s, err := st.SessionByHash(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.ExpiresAt.Equal(past) {
+		t.Fatalf("expires_at = %v, se esperaba %v", s.ExpiresAt, past)
+	}
+	// ip/ua vacíos se guardan como NULL.
+	var ipNull, uaNull bool
+	if err := st.pool.QueryRow(ctx, `select ip is null, user_agent is null from sessions where id = $1`, s.ID).Scan(&ipNull, &uaNull); err != nil {
+		t.Fatal(err)
+	}
+	if !ipNull || !uaNull {
+		t.Fatalf("ip/ua vacíos no son NULL: %v %v", ipNull, uaNull)
+	}
+}
+
+func TestDuplicateSessionHashRejected(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sd6_")
+	h := randHash(t)
+	if _, err := st.CreateSession(ctx, acc, h, sessNow, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(ctx, acc, h, sessNow, "", ""); err == nil {
+		t.Fatal("dos sesiones con el mismo token_hash")
+	}
+}
+
+func TestRevokeSession(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sr6_")
+	h := randHash(t)
+	id, err := st.CreateSession(ctx, acc, h, sessNow, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := st.RevokeSession(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("primera revocación: %v, %v; se esperaba true", ok, err)
+	}
+	ok, err = st.RevokeSession(ctx, id)
+	if err != nil || ok {
+		t.Fatalf("segunda revocación: %v, %v; se esperaba false (ya revocada)", ok, err)
+	}
+	s, err := st.SessionByHash(ctx, h)
+	if err != nil || !s.Revoked {
+		t.Fatalf("sesión tras revocar: %+v, %v", s, err)
+	}
+	// Un uuid inexistente no es error: simplemente no revoca nada.
+	if ok, err := st.RevokeSession(ctx, "00000000-0000-4000-8000-00000000dead"); err != nil || ok {
+		t.Fatalf("uuid inexistente: %v, %v", ok, err)
+	}
+}
+
+func TestRevokeAllSessions(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sa6_")
+	other := sessionAccount(t, st, "so6_")
+	var hashes [][32]byte
+	for i := 0; i < 3; i++ {
+		h := randHash(t)
+		hashes = append(hashes, h)
+		if _, err := st.CreateSession(ctx, acc, h, sessNow, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oh := randHash(t)
+	if _, err := st.CreateSession(ctx, other, oh, sessNow, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.RevokeAllSessions(ctx, acc)
+	if err != nil || n != 3 {
+		t.Fatalf("RevokeAllSessions = %d, %v; se esperaban 3", n, err)
+	}
+	for _, h := range hashes {
+		if s, err := st.SessionByHash(ctx, h); err != nil || !s.Revoked {
+			t.Fatalf("sesión no revocada: %+v, %v", s, err)
+		}
+	}
+	if s, err := st.SessionByHash(ctx, oh); err != nil || s.Revoked {
+		t.Fatalf("se revocó la sesión de OTRA cuenta: %+v, %v", s, err)
+	}
+	if n, err := st.RevokeAllSessions(ctx, acc); err != nil || n != 0 {
+		t.Fatalf("segunda RevokeAllSessions = %d, %v; se esperaba 0", n, err)
+	}
+}
+
+func TestRotateSession(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sw6_")
+	oldH, newH := randHash(t), randHash(t)
+	oldID, err := st.CreateSession(ctx, acc, oldH, sessNow, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := st.RotateSession(ctx, oldID, acc, newH, sessNow.Add(time.Hour), "1.2.3.4", "ua")
+	if err != nil || newID == "" || newID == oldID {
+		t.Fatalf("RotateSession = %q, %v", newID, err)
+	}
+	if s, _ := st.SessionByHash(ctx, oldH); !s.Revoked {
+		t.Fatal("la sesión vieja no quedó revocada")
+	}
+	if s, err := st.SessionByHash(ctx, newH); err != nil || s.Revoked || s.ID != newID {
+		t.Fatalf("sesión nueva: %+v, %v", s, err)
+	}
+	// Rotar otra vez la vieja (ya revocada) → ErrSessionRevoked y NO se crea nada.
+	h3 := randHash(t)
+	if _, err := st.RotateSession(ctx, oldID, acc, h3, sessNow, "", ""); !errors.Is(err, ErrSessionRevoked) {
+		t.Fatalf("rotar una revocada: err = %v, se esperaba ErrSessionRevoked", err)
+	}
+	if _, err := st.SessionByHash(ctx, h3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("se creó una sesión al rotar una revocada: %v", err)
+	}
+}
+
+// 10 rotaciones simultáneas de la misma sesión: exactamente una gana; las
+// demás reciben ErrSessionRevoked y no crean sesión.
+func TestRotateSessionConcurrent(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sc6_")
+	oldID, err := st.CreateSession(ctx, acc, randHash(t), sessNow, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 10
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, n)
+	hs := make([][32]byte, n)
+	for i := range hs {
+		hs[i] = randHash(t)
+	}
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = st.RotateSession(ctx, oldID, acc, hs[i], sessNow, "", "")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	won, lost := 0, 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			won++
+		case errors.Is(err, ErrSessionRevoked):
+			lost++
+		default:
+			t.Errorf("error inesperado: %v", err)
+		}
+	}
+	var live int
+	if err := st.pool.QueryRow(ctx, `select count(*) from sessions where account_id = $1 and not revoked`, acc).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if won != 1 || lost != n-1 || live != 1 {
+		t.Fatalf("ganadas=%d perdidas=%d vivas=%d; se esperaba 1, %d, 1", won, lost, live, n-1)
+	}
+}
+
+func TestTouchLastLogin(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	name := uniqueName(t, "tl6_")
+	cleanupAccount(t, st, name)
+	id, err := st.CreateAccount(ctx, name, fakePHC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := sessNow.Add(3 * time.Minute)
+	if err := st.TouchLastLogin(ctx, id, at); err != nil {
+		t.Fatalf("TouchLastLogin: %v", err)
+	}
+	acc, err := st.AccountByUsername(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc.LastLogin == nil || !acc.LastLogin.Equal(at) {
+		t.Fatalf("last_login = %v, se esperaba %v", acc.LastLogin, at)
+	}
+}
+
+// SessionByHash refleja el baneo de la cuenta (lo usa /v1/refresh).
+func TestSessionByHashReportsBanned(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sb6_")
+	h := randHash(t)
+	if _, err := st.CreateSession(ctx, acc, h, sessNow, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `update accounts set banned = true where id = $1`, acc); err != nil {
+		t.Fatal(err)
+	}
+	s, err := st.SessionByHash(ctx, h)
+	if err != nil || !s.AccountBanned {
+		t.Fatalf("sesión de cuenta baneada: %+v, %v", s, err)
+	}
+}

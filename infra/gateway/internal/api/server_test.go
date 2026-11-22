@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cdda-coop/infra/gateway/internal/config"
+	"github.com/cdda-coop/infra/gateway/internal/store"
 )
 
 // fakeStore implementa Store; pingErr decide la respuesta de Ping. createErr y
@@ -26,6 +28,149 @@ type fakeStore struct {
 	creates   []string // usuarios recibidos por CreateAccount
 	hashes    []string // hashes recibidos por CreateAccount
 	audits    []fakeAudit
+
+	// Task 6: cuentas y sesiones en memoria.
+	accounts   []store.Account
+	sessions   map[[32]byte]*store.Session
+	lookups    []string // usuarios recibidos por AccountByUsername
+	lookupErr  error
+	sessionErr error // CreateSession / RotateSession
+	touchErr   error
+	nextID     int
+}
+
+// addAccount añade una cuenta al doble y devuelve su id.
+func (f *fakeStore) addAccount(username, phc string, banned bool) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	id := fmt.Sprintf("00000000-0000-4000-8000-%012d", 100+f.nextID)
+	f.accounts = append(f.accounts, store.Account{ID: id, Username: username, PasswordHash: phc, Role: "player", Banned: banned})
+	return id
+}
+
+// AccountByUsername imita lower(username) = lower($1) de PostgreSQL con
+// collation en_US.utf8: plegado Unicode completo (strings.ToLower pliega el
+// signo Kelvin U+212A a "k"), igual que la base real.
+func (f *fakeStore) AccountByUsername(ctx context.Context, username string) (store.Account, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups = append(f.lookups, username)
+	if f.lookupErr != nil {
+		return store.Account{}, f.lookupErr
+	}
+	for _, a := range f.accounts {
+		if strings.ToLower(a.Username) == strings.ToLower(username) {
+			return a, nil
+		}
+	}
+	return store.Account{}, store.ErrNotFound
+}
+
+func (f *fakeStore) TouchLastLogin(ctx context.Context, accountID string, at time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.touchErr != nil {
+		return f.touchErr
+	}
+	for i := range f.accounts {
+		if f.accounts[i].ID == accountID {
+			t := at
+			f.accounts[i].LastLogin = &t
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) newSessionLocked(accountID string, h [32]byte, exp time.Time) string {
+	if f.sessions == nil {
+		f.sessions = map[[32]byte]*store.Session{}
+	}
+	f.nextID++
+	id := fmt.Sprintf("00000000-0000-4000-9000-%012d", f.nextID)
+	var name string
+	var banned bool
+	for _, a := range f.accounts {
+		if a.ID == accountID {
+			name, banned = a.Username, a.Banned
+		}
+	}
+	f.sessions[h] = &store.Session{ID: id, AccountID: accountID, Username: name, AccountBanned: banned, ExpiresAt: exp}
+	return id
+}
+
+func (f *fakeStore) CreateSession(ctx context.Context, accountID string, tokenHash [32]byte, expires time.Time, ip, ua string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessionErr != nil {
+		return "", f.sessionErr
+	}
+	return f.newSessionLocked(accountID, tokenHash, expires), nil
+}
+
+func (f *fakeStore) SessionByHash(ctx context.Context, tokenHash [32]byte) (store.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.sessions[tokenHash]; ok {
+		return *s, nil
+	}
+	return store.Session{}, store.ErrNotFound
+}
+
+func (f *fakeStore) RotateSession(ctx context.Context, oldID, accountID string, newHash [32]byte, expires time.Time, ip, ua string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessionErr != nil {
+		return "", f.sessionErr
+	}
+	for _, s := range f.sessions {
+		if s.ID == oldID {
+			if s.Revoked {
+				return "", store.ErrSessionRevoked
+			}
+			s.Revoked = true
+			return f.newSessionLocked(accountID, newHash, expires), nil
+		}
+	}
+	return "", store.ErrSessionRevoked
+}
+
+func (f *fakeStore) RevokeSession(ctx context.Context, sessionID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		if s.ID == sessionID && !s.Revoked {
+			s.Revoked = true
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) RevokeAllSessions(ctx context.Context, accountID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var n int64
+	for _, s := range f.sessions {
+		if s.AccountID == accountID && !s.Revoked {
+			s.Revoked = true
+			n++
+		}
+	}
+	return n, nil
+}
+
+// liveSessions cuenta las sesiones no revocadas de la cuenta.
+func (f *fakeStore) liveSessions(accountID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, s := range f.sessions {
+		if s.AccountID == accountID && !s.Revoked {
+			n++
+		}
+	}
+	return n
 }
 
 type fakeAudit struct {

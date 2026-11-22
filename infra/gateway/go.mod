@@ -3,6 +3,7 @@ module github.com/cdda-coop/infra/gateway
 go 1.27
 
 require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/jackc/pgx/v5 v5.7.1
 	golang.org/x/crypto v0.59.0
 )

@@ -51,15 +51,17 @@ func registerBody(t *testing.T, username, password string) string {
 	return string(b)
 }
 
+// postRegister envía el cuerpo con Content-Type: application/json (Ruling 8).
 func postRegister(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	return do(t, h, http.MethodPost, "/v1/register", strings.NewReader(body))
+	return postJSON(t, h, "/v1/register", body)
 }
 
 // postRegisterChunked envía el cuerpo sin Content-Length (como un cliente chunked).
 func postRegisterChunked(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/register", io.MultiReader(strings.NewReader(body)))
+	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -338,6 +340,7 @@ func TestRegisterInvalidInputs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := srv.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -366,6 +369,11 @@ func TestRegisterInvalidInputs(t *testing.T) {
 func TestRegisterConcurrentSameUsername(t *testing.T) {
 	st, db := realDB(t)
 	h := newTestServer(st)
+	// La prueba trata de 201/409, no del plazo de la cola: 20 hashes reales con
+	// cupo de 4 pueden tardar más de los 3 s de producción en una VM cargada
+	// (daba 503 intermitentes). El plazo de espera lo prueba
+	// TestRegisterArgonWaitTimeout.
+	h.argonWait = 60 * time.Second
 	name := "t5conc_" + randHex(t, 6)
 	cleanupUser(t, db, name)
 
@@ -386,6 +394,7 @@ func TestRegisterConcurrentSameUsername(t *testing.T) {
 			body := registerBody(t, u, "contraseña concurrente")
 			<-start
 			req := httptest.NewRequest(http.MethodPost, "/v1/register", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			codes[i], bodies[i] = rec.Code, rec.Body.String()
@@ -662,6 +671,7 @@ func TestRegisterCanceledContextDoesNotHash(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/v1/register",
 			strings.NewReader(registerBody(t, "cancelado_1", "contraseña valida"))).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, req)
 		assertJSON(t, rec, http.StatusServiceUnavailable, `{"error":"unavailable"}`)

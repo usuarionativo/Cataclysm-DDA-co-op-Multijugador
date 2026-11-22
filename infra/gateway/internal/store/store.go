@@ -123,6 +123,114 @@ func (s *Store) Audit(ctx context.Context, actor, event string, payload map[stri
 	return nil
 }
 
+// --- Sesiones (Task 6) -------------------------------------------------------
+
+// ErrSessionRevoked: la sesión ya estaba revocada al intentar rotarla (otro
+// uso del mismo refresh llegó antes).
+var ErrSessionRevoked = errors.New("store: sesión ya revocada")
+
+// Session es una fila de sessions con datos de su cuenta. Nunca lleva el
+// refresh ni su hash.
+type Session struct {
+	ID            string
+	AccountID     string
+	Username      string // accounts.username
+	AccountBanned bool   // accounts.banned
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
+	Revoked       bool
+}
+
+// TouchLastLogin fija accounts.last_login = at (el reloj lo pone el llamador).
+func (s *Store) TouchLastLogin(ctx context.Context, accountID string, at time.Time) error {
+	if _, err := s.pool.Exec(ctx, `update accounts set last_login = $2 where id = $1`, accountID, at); err != nil {
+		return fmt.Errorf("store: last_login: %w", err)
+	}
+	return nil
+}
+
+const insertSession = `insert into sessions (account_id, token_hash, expires_at, ip, user_agent)
+	values ($1, $2, $3, nullif($4, ''), nullif($5, '')) returning id::text`
+
+// CreateSession guarda una sesión con el SHA-256 del refresh (nunca el refresh)
+// y devuelve su id. ip y ua vacíos se guardan como NULL.
+func (s *Store) CreateSession(ctx context.Context, accountID string, tokenHash [32]byte, expires time.Time, ip, ua string) (string, error) {
+	var id string
+	if err := s.pool.QueryRow(ctx, insertSession, accountID, tokenHash[:], expires, ip, ua).Scan(&id); err != nil {
+		return "", fmt.Errorf("store: crear sesión: %w", err)
+	}
+	return id, nil
+}
+
+// SessionByHash busca la sesión por el hash del refresh (índice único de
+// token_hash), revocada o caducada incluidas: decidir es cosa del llamador.
+// ErrNotFound si no existe.
+func (s *Store) SessionByHash(ctx context.Context, tokenHash [32]byte) (Session, error) {
+	var se Session
+	err := s.pool.QueryRow(ctx,
+		`select s.id::text, s.account_id::text, a.username, a.banned, s.expires_at, s.created_at, s.revoked
+		   from sessions s join accounts a on a.id = s.account_id
+		  where s.token_hash = $1`, tokenHash[:]).
+		Scan(&se.ID, &se.AccountID, &se.Username, &se.AccountBanned, &se.ExpiresAt, &se.CreatedAt, &se.Revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Session{}, ErrNotFound
+	}
+	if err != nil {
+		return Session{}, fmt.Errorf("store: leer sesión: %w", err)
+	}
+	return se, nil
+}
+
+// RotateSession revoca oldID y crea la sesión nueva en una sola transacción.
+// El update condicional (`and not revoked`) bloquea la fila: de varias
+// rotaciones simultáneas del mismo refresh solo una gana; las demás esperan,
+// ven la fila ya revocada y reciben ErrSessionRevoked sin crear nada. Como la
+// sesión nueva se confirma junto con la revocación, un RevokeAllSessions
+// lanzado por quien pierde la carrera la ve y la revoca también.
+func (s *Store) RotateSession(ctx context.Context, oldID, accountID string, newHash [32]byte, expires time.Time, ip, ua string) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("store: rotar sesión: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // sin efecto tras Commit
+
+	tag, err := tx.Exec(ctx,
+		`update sessions set revoked = true where id = $1 and account_id = $2 and not revoked`, oldID, accountID)
+	if err != nil {
+		return "", fmt.Errorf("store: rotar sesión: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return "", ErrSessionRevoked
+	}
+	var id string
+	if err := tx.QueryRow(ctx, insertSession, accountID, newHash[:], expires, ip, ua).Scan(&id); err != nil {
+		return "", fmt.Errorf("store: rotar sesión: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("store: rotar sesión: %w", err)
+	}
+	return id, nil
+}
+
+// RevokeSession revoca la sesión; true si estaba viva y esta llamada la revocó.
+func (s *Store) RevokeSession(ctx context.Context, sessionID string) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `update sessions set revoked = true where id = $1 and not revoked`, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("store: revocar sesión: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RevokeAllSessions revoca todas las sesiones vivas de la cuenta y devuelve
+// cuántas revocó.
+func (s *Store) RevokeAllSessions(ctx context.Context, accountID string) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `update sessions set revoked = true where account_id = $1 and not revoked`, accountID)
+	if err != nil {
+		return 0, fmt.Errorf("store: revocar sesiones: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // Close cierra el pool y espera a que se devuelvan las conexiones.
 func (s *Store) Close() {
 	s.pool.Close()

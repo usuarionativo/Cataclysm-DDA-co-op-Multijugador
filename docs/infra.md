@@ -89,7 +89,7 @@ El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay person
 
 ## Gateway
 
-Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz` y `POST /v1/register`; las sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz`, `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh` y `POST /v1/logout`; los límites de peticiones y los tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
 
 Versión de Go: el plan partía de Go 1.22, pero está fuera de soporte y las versiones actuales de `golang.org/x/crypto`, `golang-jwt/jwt/v5` y `go-redis/v9` exigen Go ≥ 1.23 (`golang.org/x/crypto` v0.59 ya pide Go ≥ 1.26); además, publicado Go 1.27, Go 1.25 también queda fuera de soporte (Go solo mantiene las dos últimas versiones). Con `GOTOOLCHAIN=local` (el Dockerfile nunca descarga otra versión) eso sería un fallo de compilación. Por eso la imagen de build/test es `golang:1.27-alpine` (la estable más reciente el 2026-11-22) y `go.mod` declara `go 1.27`. Volver atrás es cambiar esas dos líneas.
 
@@ -122,13 +122,14 @@ Cuerpo JSON `{"username":"...","password":"..."}` (máximo 4 KiB).
 | `400 {"error":"invalid_password"}` | la contraseña no cumple las reglas (o falta) |
 | `409 {"error":"username_taken"}` | ya existe una cuenta con ese usuario, sin distinguir mayúsculas |
 | `413 {"error":"payload_too_large"}` | cuerpo de más de 4 KiB, con o sin `Content-Length` (si falta, el handler lee el resto, como mucho 4 KiB, antes de decidir entre 400 y 413) |
+| `415 {"error":"unsupported_media_type"}` | falta `Content-Type: application/json` (ver la regla de Content-Type más abajo) |
 | `503 {"error":"unavailable"}` | PostgreSQL no responde; o no hubo turno de hash en 3 s (cabecera `Retry-After: 1`); o el cliente se fue antes de crear la cuenta |
 | `500 {"error":"internal"}` | no se pudo calcular el hash (sin entropía; no debería ocurrir) |
 
 Ninguna respuesta lleva detalles internos. Las peticiones inválidas (400/413) no tocan la base de datos (lo comprueba `TestRegisterInvalidInputs`). Otro método sobre la ruta da `404 {"error":"not_found"}`.
 
 ```sh
-curl -i -X POST http://127.0.0.1:8080/v1/register -d '{"username":"Ana_1","password":"una contraseña larga"}'
+curl -i -X POST http://127.0.0.1:8080/v1/register -H 'Content-Type: application/json' -d '{"username":"Ana_1","password":"una contraseña larga"}'
 ```
 
 Reglas:
@@ -140,12 +141,89 @@ Hash de la contraseña (`internal/auth`):
 
 - argon2id con `t=1`, `m=65536` KiB (64 MiB), `p=4`, clave de 32 bytes y sal aleatoria de 16 bytes (`crypto/rand`); formato PHC `$argon2id$v=19$m=65536,t=1,p=4$<sal>$<hash>` con base64 estándar sin relleno. La contraseña en claro no se guarda ni se registra nunca.
 - La verificación lee los parámetros **del propio hash** (no de las constantes), compara en tiempo constante y rechaza sin pánico los hashes mal formados o no soportados (otro algoritmo, versión distinta de 19, campos de más o de menos, base64 inválido, `t=0`, `p=0`). Para que un hash manipulado en la base no agote la memoria, al leerlo se exige `m ≤ 131072` KiB (128 MiB), `t ≤ 3`, `p ≤ 16`, sal de 8 a 64 bytes y clave de 16 a 64 bytes (las longitudes de sal y clave se comprueban sobre el texto base64 antes de decodificarlo). Los parámetros de producción (`m=65536`, `t=1`) quedan dentro de esos topes.
-- **Límite de hashes simultáneos**: cada operación argon2id reserva 64 MiB, así que el servidor deja como mucho `min(número de CPU, 4)` operaciones a la vez (semáforo `argonSem`); las demás esperan turno **como mucho 3 s** (`argonWaitTimeout`). Si en ese tiempo no hay hueco, reciben `503 {"error":"unavailable"}` con `Retry-After: 1`, sin calcular el hash ni tocar la base. Con 4 CPU el pico es 4 × 64 MiB = 256 MiB aunque lleguen cientos de registros a la vez. El login de la Task 6 usará el mismo semáforo.
+- **Límite de hashes simultáneos**: cada operación argon2id reserva 64 MiB, así que el servidor deja como mucho `min(número de CPU, 4)` operaciones a la vez (semáforo `argonSem`); las demás esperan turno **como mucho 3 s** (`argonWaitTimeout`). Si en ese tiempo no hay hueco, reciben `503 {"error":"unavailable"}` con `Retry-After: 1`, sin calcular el hash ni tocar la base. Con 4 CPU el pico es 4 × 64 MiB = 256 MiB aunque lleguen cientos de registros a la vez. El login usa el mismo semáforo y el mismo plazo (ver `POST /v1/login`).
 - La espera necesita su propio plazo porque en `net/http` el contexto de la petición (`r.Context()`) **solo se cancela si el cliente cierra la conexión**: `WriteTimeout` solo fija un plazo para escribir la respuesta, y `ReadTimeout` deja de aplicarse una vez leído el cuerpo. Sin ese plazo, un cliente que mantiene la conexión abierta esperaría lo que tardase la cola. Además, justo después de conseguir el hueco se vuelve a comprobar el contexto (si el cliente ya se fue, se libera y no se calcula el hash), y tras el hash se comprueba otra vez antes del `INSERT`, para no crear una cuenta que el cliente no sabrá que existe. El hueco se libera siempre con `defer`.
 
 Auditoría: cada registro correcto añade una fila a `audit_log` con `event_type='register'`, `actor` = usuario normalizado, `world_id` nulo y `payload` `{"account_id":"<uuid>"}` (nunca la contraseña ni el hash). Si esa inserción falla, la cuenta ya está creada: se responde `201` igualmente y se registra un aviso (`level=WARN`, con el evento, el `account_id` y el error, sin secretos). La inserción usa su propio plazo (3 s), así que se guarda aunque el cliente corte la conexión justo después de crear la cuenta.
 
 Concurrencia: dos registros simultáneos del mismo usuario los resuelve el índice único de PostgreSQL (`accounts_username_lower_uidx`): uno recibe `201` y el resto `409`, nunca `500` (el SQLSTATE `23505` sobre ese índice se traduce a `ErrUsernameTaken`; lo prueban `TestRegisterConcurrentSameUsername`, con 20 goroutines, y `TestCreateAccountConcurrent`).
+
+### Regla de Content-Type (todas las rutas POST JSON)
+
+`/v1/register`, `/v1/login`, `/v1/refresh` y `/v1/logout` (y `/v1/join` cuando exista) exigen **exactamente una** cabecera `Content-Type` cuyo tipo sea `application/json` (sin distinguir mayúsculas); el único parámetro admitido es `charset=utf-8` (también sin distinguir mayúsculas, con o sin comillas). Si no, responden `415 {"error":"unsupported_media_type"}` **antes de leer el cuerpo**: sin hash, sin consultar la base y sin tocar sesiones. Se rechazan, entre otros: sin cabecera, vacía, `text/plain`, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json; charset=latin1`, `application/json; foo=bar`, `application/jsonp`, `application/*` y dos cabeceras `Content-Type`. Motivo: un formulario HTML de otro sitio puede enviar `text/plain` sin preflight CORS (CSRF de login o registro), pero no `application/json`. Un cuerpo con `Content-Length` de más de 4 KiB recibe antes el `413` del middleware de tamaño. En `/v1/logout` se comprueba primero el Bearer (401) y después el Content-Type.
+
+### Tokens y sesiones
+
+- **Access token**: JWT firmado con HS256 y `JWT_SECRET`, vida de **15 min** (`expires_in: 900`), claims exactamente `sub` (account_id), `iat` y `exp`. Al validarlo solo se acepta HS256 (`WithValidMethods`; se rechazan `none`, HS384/HS512 aunque usen el secreto correcto, y cualquier algoritmo asimétrico), sin margen de reloj (`exp <= ahora` es caducado; un `iat` en el futuro se rechaza) y se exigen `sub`, `exp` e `iat`. Es *stateless*: no se consulta la base al validarlo, así que un baneo o un logout no invalida los access tokens ya emitidos (siguen valiendo como mucho 15 min).
+- **Refresh token**: 32 bytes de `crypto/rand` en base64url sin relleno (43 caracteres), vida de **7 días** (`expires_at` = login + 7 días; vale mientras `ahora < expires_at`). En la base solo se guarda su **SHA-256** (`sessions.token_hash`, 32 bytes), nunca el token. Un texto que no tenga esa forma se rechaza sin consultar la base.
+- **Rotación**: cada `/v1/refresh` correcto revoca la sesión usada y crea otra con un refresh nuevo, en **una sola transacción** (`RotateSession`): de dos usos simultáneos del mismo refresh solo uno gana.
+- **Detección de reuso**: presentar un refresh ya **revocado** (porque se rotó o porque se cerró con logout) se trata como posible robo: `401` y se revocan **todas** las sesiones vivas de la cuenta (también la recién rotada), se registra un aviso y se audita `refresh_reuse_detected`. Perder la carrera de una rotación simultánea cuenta igual como reuso (un cliente que reenvía dos veces el mismo refresh pierde sus sesiones y debe volver a iniciar sesión). Un refresh **caducado** no dispara la revocación en bloque: solo da `401`.
+- Los tiempos de caducidad los decide el reloj del gateway (inyectable en las pruebas), no `now()` de PostgreSQL.
+
+### `POST /v1/login`
+
+Cuerpo JSON `{"username":"...","password":"..."}` (`Content-Type: application/json`).
+
+| Respuesta | Cuándo |
+|---|---|
+| `200 {"access_token":"…","refresh_token":"…","expires_in":900}` | credenciales correctas; crea una sesión, actualiza `accounts.last_login` y audita `login_ok` |
+| `401 {"error":"invalid_credentials"}` | usuario inválido, usuario inexistente, contraseña mala o cuenta `banned` (también un hash guardado ilegible): **respuesta idéntica** |
+| `400 {"error":"bad_request"}` | cuerpo vacío, JSON malformado, `null`, campos desconocidos, tipos erróneos o datos detrás (sin verificar contraseña). Un `username` o `password` ausente cuenta como credencial mala (401) |
+| `413` / `415` | cuerpo de más de 4 KiB / falta `Content-Type: application/json` |
+| `503 {"error":"unavailable"}` | PostgreSQL no responde, o no hubo turno de argon2 en 3 s (`Retry-After: 1`, igual para cualquier usuario), o el cliente se fue antes de crear la sesión |
+
+**Garantía de respuesta uniforme** (Review Focus 2): los cuatro casos de fallo dan el mismo código, el mismo cuerpo byte a byte y las mismas cabeceras, y cada uno hace **exactamente una** verificación argon2 a través del mismo semáforo y plazo: contra el hash real si la cuenta existe y, si no existe o el usuario es inválido, contra un **hash señuelo** (una contraseña aleatoria que nadie conoce, calculada una vez al arrancar con los mismos parámetros). Si la cola de argon2 está llena, el 503 sale igual para usuarios conocidos y desconocidos. El usuario se normaliza con las mismas reglas que el registro **antes** de buscarlo: la base usa collation `en_US.utf8`, donde `lower(U&'\212Aadmin')` (el signo Kelvin U+212A seguido de `admin`) vale `kadmin`, así que buscar sin normalizar encontraría otra cuenta; un usuario inválido no se busca en la base. La cuenta baneada se comprueba **después** de verificar la contraseña (mismo coste). Diferencia residual conocida: un usuario inválido se ahorra la consulta `select` a la base (≈ 1 ms frente a los ~100 ms de argon2).
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/v1/login -H 'Content-Type: application/json' -d '{"username":"Ana_1","password":"una contraseña larga"}'
+```
+
+### `POST /v1/refresh`
+
+Cuerpo JSON `{"refresh_token":"…"}` (`Content-Type: application/json`).
+
+| Respuesta | Cuándo |
+|---|---|
+| `200` (mismo cuerpo que el login) | refresh vivo de una cuenta no baneada: se rota (el usado queda revocado) |
+| `401 {"error":"invalid_token"}` | refresh desconocido, mal formado, caducado, de una cuenta baneada, o ya revocado (reuso: revoca todas las sesiones de la cuenta). La respuesta es la misma en todos los casos |
+| `400 {"error":"bad_request"}` | JSON inválido, o `refresh_token` ausente o vacío |
+| `503 {"error":"unavailable"}` | PostgreSQL no responde (el refresh no se consume) |
+
+Una cuenta baneada no puede rotar (su sesión no cambia); tampoco puede iniciar sesión.
+
+### `POST /v1/logout`
+
+Requiere `Authorization: Bearer <access token>` y el cuerpo JSON `{"refresh_token":"…"}` con el refresh de la sesión que se quiere cerrar.
+
+| Respuesta | Cuándo |
+|---|---|
+| `204` sin cuerpo | el refresh pertenece a la cuenta del Bearer: esa sesión queda revocada (solo esa) y se audita `logout`. **Idempotente**: si ya estaba revocada o caducada, también `204` (sin nueva auditoría ni revocación en bloque) |
+| `401 {"error":"unauthorized"}` | falta el Bearer o no es válido (ver `RequireAuth`) |
+| `401 {"error":"invalid_token"}` | el refresh es desconocido, mal formado o de **otra** cuenta (no se toca); misma respuesta en los tres casos |
+| `400 {"error":"bad_request"}` | JSON inválido, o `refresh_token` ausente o vacío |
+| `415` / `503` | falta `Content-Type: application/json` / PostgreSQL no responde |
+
+Después del logout, usar ese refresh en `/v1/refresh` cuenta como reuso (revoca el resto de sesiones de la cuenta). El access token sigue siendo válido hasta su caducidad (15 min).
+
+### `RequireAuth`
+
+Middleware que se aplica **por ruta** (hoy solo `/v1/logout`; la Task 8 lo usará en `/v1/worlds` y `/v1/join`), nunca alrededor de todo el servidor: `/healthz` y el `404` siguen sin autenticación. Exige exactamente una cabecera `Authorization` con la forma `Bearer <token>` (esquema sin distinguir mayúsculas, un solo espacio). Si el token es válido deja el `account_id` en el contexto (`api.AccountIDFromContext`); si no (falta, otro esquema, basura, caducado, firma alterada, otro secreto, `alg: none`, un refresh en lugar de un access token…), responde `401 {"error":"unauthorized"}` con `WWW-Authenticate: Bearer`, sin leer el cuerpo.
+
+### Auditoría de sesiones
+
+| `event_type` | `actor` | `payload` |
+|---|---|---|
+| `login_ok` | usuario normalizado | `account_id`, `session_id`, `ip` |
+| `login_fail` | usuario normalizado; si el usuario es inválido, el texto fijo `invalid` (nunca lo recibido, que podría ser enorme u hostil) | `reason` (`invalid_username`, `unknown_user`, `wrong_password`, `banned`), `ip` |
+| `refresh_reuse_detected` | usuario de la cuenta | `account_id`, `session_id` (la reutilizada), `revoked` (cuántas se revocaron), `ip` |
+| `logout` | usuario de la cuenta | `account_id`, `session_id` |
+
+Nunca se guardan contraseñas, tokens ni hashes de tokens. Si la inserción en `audit_log` (o la actualización de `last_login`) falla, la operación sigue adelante y se registra un aviso sin secretos (misma política que el registro). Los registros del gateway tampoco contienen contraseñas, access tokens, refresh tokens ni sus hashes (lo comprueba `TestLoginNeverLogsSecrets`). Los `reason` de `login_fail` son internos: el cliente siempre ve el mismo `invalid_credentials`.
+
+### IP y User-Agent de las sesiones
+
+- `sessions.ip` es el host de la conexión TCP (`RemoteAddr`). **No** se usan `X-Forwarded-For` ni `X-Real-IP`: no hay proxy de confianza delante y el cliente puede falsificarlos. Si algún día se pone un proxy, habrá que decidir cuáles se aceptan. Dentro de Docker, las peticiones que llegan por el puerto publicado aparecen con la IP de la pasarela de la red de Docker, no con la del equipo.
+- `sessions.user_agent` es la cabecera `User-Agent` saneada: solo caracteres imprimibles (fuera controles, NUL, bytes UTF-8 inválidos) y truncada a **256 bytes** sin partir caracteres. Vacíos se guardan como `NULL`.
 
 ### Variables de entorno
 
