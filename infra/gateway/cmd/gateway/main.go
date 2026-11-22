@@ -11,8 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/cdda-coop/infra/gateway/internal/api"
 	"github.com/cdda-coop/infra/gateway/internal/config"
+	"github.com/cdda-coop/infra/gateway/internal/ratelimit"
 	"github.com/cdda-coop/infra/gateway/internal/store"
 )
 
@@ -20,13 +23,26 @@ func main() {
 	os.Exit(run())
 }
 
-// allowAllLimiter deja pasar todas las peticiones.
-// TEMPORAL (Task 4): solo para que el servicio arranque. La Task 7 lo sustituye
-// por ratelimit.New (Redis, ventana fija) y este tipo debe desaparecer.
-type allowAllLimiter struct{}
-
-func (allowAllLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
-	return true, nil
+// newRedisClient crea el cliente de Redis del limitador desde REDIS_URL (la
+// contraseña va en la URL). Tiempos cortos: si Redis no responde, las
+// peticiones reciben 503 enseguida en vez de colgarse.
+func newRedisClient(url string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		// El error de ParseURL podría citar partes de la URL: no se devuelve.
+		return nil, errors.New("REDIS_URL no es una URL redis:// válida")
+	}
+	opts.DialTimeout = 500 * time.Millisecond
+	opts.ReadTimeout = 500 * time.Millisecond
+	opts.WriteTimeout = 500 * time.Millisecond
+	opts.PoolTimeout = time.Second
+	opts.ContextTimeoutEnabled = true // respeta el plazo del contexto de cada llamada
+	opts.MaxRetries = 1
+	// Por defecto go-redis reintenta el dial 5 veces con 100 ms de pausa: con
+	// Redis caído cada petición tardaría ~0,5 s en recibir su 503.
+	opts.DialerRetries = 1
+	opts.DialerRetryTimeout = 50 * time.Millisecond
+	return redis.NewClient(opts), nil
 }
 
 func run() int {
@@ -52,9 +68,25 @@ func run() int {
 	}
 	defer st.Close()
 
+	rdb, err := newRedisClient(cfg.RedisURL)
+	if err != nil {
+		slog.Error("configuración inválida", "err", err)
+		return 1
+	}
+	defer rdb.Close()
+	// Redis NO es obligatorio para arrancar: si no responde, el gateway arranca
+	// igual y responde 503 a todo (el límite falla cerrado) hasta que vuelva;
+	// así no entra en un bucle de reinicios. compose ya espera a que Redis esté
+	// sano antes de arrancar el gateway.
+	pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		slog.Warn("Redis no responde al arrancar: se responderá 503 hasta que vuelva", "err", err)
+	}
+	pingCancel()
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           api.NewServer(cfg, st, allowAllLimiter{}, time.Now),
+		Handler:           api.NewServer(cfg, st, ratelimit.New(rdb, time.Now), time.Now),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

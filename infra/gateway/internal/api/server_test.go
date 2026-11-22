@@ -208,8 +208,8 @@ func (f *fakeStore) Audit(ctx context.Context, actor, event string, payload map[
 // allowAll implementa RateLimiter dejando pasar todo (solo pruebas).
 type allowAll struct{}
 
-func (allowAll) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
-	return true, nil
+func (allowAll) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+	return true, window, nil
 }
 
 func testConfig() config.Config {

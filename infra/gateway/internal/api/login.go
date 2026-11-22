@@ -108,9 +108,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// lower('Kadmin') = 'kadmin' y la búsqueda encontraría otra cuenta.
 	username, valid := auth.NormalizeUsername(req.Username)
 
-	// Punto de enganche de la Task 7 (límite de login por IP + usuario
-	// normalizado, o invalidActor si no es válido): AQUÍ, antes de tocar la
-	// base y antes de s.verify, para que un intento bloqueado no cueste argon2.
+	// Límite de login por IP + usuario normalizado (o invalidActor si no es
+	// válido; el usuario normalizado solo tiene [a-z0-9_], así que no puede
+	// inyectar nada en la clave). AQUÍ, antes de tocar la base y antes de
+	// s.verify: un intento bloqueado no cuesta argon2, ni búsqueda, ni
+	// auditoría. Respuesta idéntica exista o no la cuenta. No hay clave solo
+	// por usuario (Ruling 9: permitiría bloquear a una víctima a voluntad).
+	limitUser := username
+	if !valid {
+		limitUser = invalidActor
+	}
+	if !s.allowRequest(w, r, "login:"+rateLimitIP(r.RemoteAddr)+":"+limitUser, loginLimit) {
+		return
+	}
 
 	var acc store.Account
 	found := false

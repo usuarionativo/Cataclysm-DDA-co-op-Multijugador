@@ -11,7 +11,10 @@ import (
 	"errors"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,10 +64,94 @@ type Store interface {
 	RevokeAllSessions(ctx context.Context, accountID string) (int64, error)
 }
 
-// RateLimiter decide si una petición con esa clave cabe en el límite
-// (limit peticiones por ventana). Lo implementa el paquete ratelimit (Task 7).
+// RateLimiter cuenta un intento con esa clave y decide si cabe en el límite
+// (limit intentos por ventana fija). retryAfter es lo que falta para que acabe
+// la ventana actual (para la cabecera Retry-After). Un error (p. ej. Redis
+// caído) hace que el servidor responda 503: nunca se omite el límite.
+// Lo implementa ratelimit.Redis (Task 7).
 type RateLimiter interface {
-	Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, error)
+	Allow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfter time.Duration, err error)
+}
+
+// Límites de peticiones (Task 7): ventana fija de 60 s.
+const (
+	rateWindow = 60 * time.Second
+	// globalLimit: peticiones por IP (clave "ip:<ip>") a CUALQUIER ruta.
+	globalLimit = 60
+	// loginLimit: intentos de login por IP y usuario normalizado (clave
+	// "login:<ip>:<usuario>" o "login:<ip>:invalid").
+	loginLimit = 5
+)
+
+// rateLimitIP es la IP que identifica al cliente en las claves de límite: el
+// host de RemoteAddr (la conexión TCP; NUNCA X-Forwarded-For, X-Real-IP ni
+// Forwarded, que el cliente falsifica; detrás de un proxy habrá que cambiarlo).
+// IPv4 tal cual; IPv4 mapeada en IPv6 → IPv4; IPv6 → su prefijo /64 sin zona
+// (un cliente IPv6 suele controlar un /64 entero). Si no es una IP válida →
+// "unknown" (nunca el texto recibido; en la práctica net/http siempre da ip:puerto).
+func rateLimitIP(remoteAddr string) string {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "unknown"
+	}
+	addr = addr.WithZone("").Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	p, err := addr.Prefix(64)
+	if err != nil {
+		return "unknown"
+	}
+	return p.String()
+}
+
+// retryAfterSeconds convierte lo que falta de ventana en segundos para
+// Retry-After: redondeo hacia arriba, entre 1 y la ventana.
+func retryAfterSeconds(d, window time.Duration) int {
+	secs := int((d + time.Second - 1) / time.Second)
+	maxSecs := int((window + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	if secs > maxSecs {
+		secs = maxSecs
+	}
+	return secs
+}
+
+// allowRequest consulta el limitador. Si la petición cabe devuelve true; si
+// no, responde 429 {"error":"rate_limited"} con Retry-After (mismo cuerpo y
+// cabeceras sea cual sea la clave: no es un oráculo de cuentas) o, si el
+// limitador falla (Redis caído o lento), 503 {"error":"unavailable"}: el
+// límite falla CERRADO, nunca se omite.
+func (s *Server) allowRequest(w http.ResponseWriter, r *http.Request, key string, limit int) bool {
+	ok, retry, err := s.rl.Allow(r.Context(), key, limit, rateWindow)
+	if err != nil {
+		slog.Warn("límite de peticiones: el limitador falló; se responde 503", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "unavailable")
+		return false
+	}
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retry, rateWindow)))
+		writeError(w, http.StatusTooManyRequests, "rate_limited")
+		return false
+	}
+	return true
+}
+
+// limitGlobal aplica el límite global por IP a TODA petición (todas las rutas,
+// /healthz incluido) antes de leer el cuerpo.
+func (s *Server) limitGlobal(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowRequest(w, r, "ip:"+rateLimitIP(r.RemoteAddr), globalLimit) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Server es el http.Handler del gateway. Sus campos son reemplazables desde las
@@ -119,17 +206,19 @@ func NewServer(cfg config.Config, st Store, rl RateLimiter, now func() time.Time
 	// Los POST JSON exigen Content-Type application/json (Ruling 8) antes de
 	// leer el cuerpo. RequireAuth va POR RUTA (nunca envolviendo el mux), para
 	// que /healthz y el 404 sigan sin autenticación.
-	// Punto de enganche de la Task 7: el limitador global va en la cadena de
-	// abajo (dentro de recoverPanics, antes del mux); el de login, dentro de
-	// handleLogin tras normalizar el usuario y antes de s.verify (ver login.go).
+	// Límites (Task 7): el global por IP va en la cadena de abajo; el de login
+	// (IP + usuario), dentro de handleLogin tras normalizar el usuario y antes
+	// de buscar la cuenta y de s.verify (ver login.go).
 	mux.Handle("POST /v1/register", requireJSON(http.HandlerFunc(s.handleRegister)))
 	mux.Handle("POST /v1/login", requireJSON(http.HandlerFunc(s.handleLogin)))
 	mux.Handle("POST /v1/refresh", requireJSON(http.HandlerFunc(s.handleRefresh)))
 	mux.Handle("POST /v1/logout", s.RequireAuth(requireJSON(http.HandlerFunc(s.handleLogout))))
 	mux.HandleFunc("/", handleNotFound)
 
-	// Orden: el recover es el más externo; el límite de cuerpo se aplica a todo.
-	s.handler = recoverPanics(limitBody(maxBodyBytes, mux))
+	// Orden: el recover es el más externo; después el límite global por IP
+	// (antes de leer nada del cuerpo, en todas las rutas); después el límite de
+	// cuerpo, que se aplica a todo.
+	s.handler = recoverPanics(s.limitGlobal(limitBody(maxBodyBytes, mux)))
 	return s
 }
 

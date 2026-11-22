@@ -89,7 +89,7 @@ El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay person
 
 ## Gateway
 
-Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz`, `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh` y `POST /v1/logout`; los límites de peticiones y los tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz`, `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh` y `POST /v1/logout`, todas con límite de peticiones en Redis (ver «Límite de peticiones»); los tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
 
 Versión de Go: el plan partía de Go 1.22, pero está fuera de soporte y las versiones actuales de `golang.org/x/crypto`, `golang-jwt/jwt/v5` y `go-redis/v9` exigen Go ≥ 1.23 (`golang.org/x/crypto` v0.59 ya pide Go ≥ 1.26); además, publicado Go 1.27, Go 1.25 también queda fuera de soporte (Go solo mantiene las dos últimas versiones). Con `GOTOOLCHAIN=local` (el Dockerfile nunca descarga otra versión) eso sería un fallo de compilación. Por eso la imagen de build/test es `golang:1.27-alpine` (la estable más reciente el 2026-11-22) y `go.mod` declara `go 1.27`. Volver atrás es cambiar esas dos líneas.
 
@@ -107,6 +107,7 @@ curl -i http://127.0.0.1:8080/healthz
 
 - `200 {"status":"ok"}` si PostgreSQL responde a un `Ping` en menos de 2 s.
 - `503 {"error":"unavailable"}` si no. El proceso no se cae: al volver PostgreSQL vuelve a responder 200 sin reiniciar (comprobado con `docker compose stop postgres` / `start postgres`). Mientras PostgreSQL está caído el contenedor pasa a `unhealthy`, pero compose no lo reinicia.
+- `/healthz` también pasa por el límite global por IP (no está exento): con Redis caído responde `503 {"error":"unavailable"}` (el contenedor pasa a `unhealthy` y vuelve a `healthy` solo cuando Redis vuelve), y más de 60 peticiones por minuto desde una IP reciben `429`. Ver «Límite de peticiones».
 - Cualquier otra ruta o método: `404 {"error":"not_found"}`. Un pánico en un handler se convierte en `500 {"error":"internal"}`.
 - Todos los cuerpos de petición están limitados a 4 KiB (middleware con `http.MaxBytesReader`): un `Content-Length` mayor recibe `413 {"error":"payload_too_large"}` sin llegar al handler; un cuerpo sin `Content-Length` se corta al leerlo y el handler debe responder 413.
 
@@ -170,7 +171,8 @@ Cuerpo JSON `{"username":"...","password":"..."}` (`Content-Type: application/js
 | `401 {"error":"invalid_credentials"}` | usuario inválido, usuario inexistente, contraseña mala o cuenta `banned` (también un hash guardado ilegible): **respuesta idéntica** |
 | `400 {"error":"bad_request"}` | cuerpo vacío, JSON malformado, `null`, campos desconocidos, tipos erróneos o datos detrás (sin verificar contraseña). Un `username` o `password` ausente cuenta como credencial mala (401) |
 | `413` / `415` | cuerpo de más de 4 KiB / falta `Content-Type: application/json` |
-| `503 {"error":"unavailable"}` | PostgreSQL no responde, o no hubo turno de argon2 en 3 s (`Retry-After: 1`, igual para cualquier usuario), o el cliente se fue antes de crear la sesión |
+| `429 {"error":"rate_limited"}` + `Retry-After` | más de 5 intentos en la ventana de 60 s para esa IP y ese usuario, o más de 60 peticiones de la IP (ver «Límite de peticiones»); idéntico exista o no la cuenta, sin verificar contraseña ni consultar la base |
+| `503 {"error":"unavailable"}` | PostgreSQL o Redis no responden, o no hubo turno de argon2 en 3 s (`Retry-After: 1`, igual para cualquier usuario), o el cliente se fue antes de crear la sesión |
 
 **Garantía de respuesta uniforme** (Review Focus 2): los cuatro casos de fallo dan el mismo código, el mismo cuerpo byte a byte y las mismas cabeceras, y cada uno hace **exactamente una** verificación argon2 a través del mismo semáforo y plazo: contra el hash real si la cuenta existe y, si no existe o el usuario es inválido, contra un **hash señuelo** (una contraseña aleatoria que nadie conoce, calculada una vez al arrancar con los mismos parámetros). Si la cola de argon2 está llena, el 503 sale igual para usuarios conocidos y desconocidos. El usuario se normaliza con las mismas reglas que el registro **antes** de buscarlo: la base usa collation `en_US.utf8`, donde `lower(U&'\212Aadmin')` (el signo Kelvin U+212A seguido de `admin`) vale `kadmin`, así que buscar sin normalizar encontraría otra cuenta; un usuario inválido no se busca en la base. La cuenta baneada se comprueba **después** de verificar la contraseña (mismo coste). Diferencia residual conocida: un usuario inválido se ahorra la consulta `select` a la base (≈ 1 ms frente a los ~100 ms de argon2).
 
@@ -244,9 +246,25 @@ Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben s
 - `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.27-alpine`, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB).
 - `docker compose stop gateway` envía `SIGTERM`: el gateway deja de aceptar conexiones, termina las peticiones en curso (hasta 10 s), cierra el pool de PostgreSQL y sale con código 0.
 
-### Limitador temporal
+### Límite de peticiones
 
-La interfaz `RateLimiter` ya existe, pero `cmd/gateway/main.go` conecta un limitador **provisional que lo deja pasar todo** (`allowAllLimiter`, marcado como TEMPORAL). La Task 7 lo sustituye por el limitador de Redis; hasta entonces no hay límite de peticiones.
+Dos limitadores sobre Redis (`internal/ratelimit`, `go-redis/v9`), ambos con **ventana fija de 60 s**:
+
+| Limitador | Dónde | Clave lógica | Límite |
+|---|---|---|---|
+| Global por IP | middleware de **toda** petición: dentro del `recover`, **antes** de leer el cuerpo, del 413, del 415, del 404 y de `RequireAuth`. Cubre todas las rutas (`/healthz`, `/v1/refresh` y rutas inexistentes incluidas) | `ip:<ip>` | 60 peticiones |
+| Login por IP y usuario | dentro de `POST /v1/login`, **después** de leer el JSON y normalizar el usuario y **antes** de buscar la cuenta y de verificar la contraseña | `login:<ip>:<usuario normalizado>` (o `login:<ip>:invalid` si el usuario no es válido) | 5 intentos |
+
+- **Clave en Redis**: `rl:` + clave lógica + `:` + número de ventana (`floor(unix / 60)`), p. ej. `rl:login:172.26.0.1:ana_1:29900880`. Cada ventana tiene su propio contador; el reloj del gateway decide la ventana (en las pruebas se inyecta). El `INCR` y el `PEXPIRE` (TTL de 2 ventanas, solo para que Redis borre contadores viejos) van en **un único script Lua, atómico**: una caída entre los dos no puede dejar una clave sin TTL que bloquee para siempre, y si el script encuentra una clave sin TTL se lo pone (`TestKeyAlwaysHasTTL`, `TestCrashBetweenIncrAndExpire`).
+- **Sin inyección en la clave**: el usuario normalizado solo puede contener `[a-z0-9_]` (3-32), el marcador `invalid` es fijo y la IP sale de `netip` (forma canónica) o es el texto fijo `unknown`. Nunca entra texto del cliente sin validar. (`invalid` coincide con un usuario real posible llamado `invalid`; como la clave lleva también la IP, compartir cubo solo afecta a los intentos de esa misma IP: inocuo.)
+- **Todas las peticiones cuentan**, también las bloqueadas, pero la ventana es fija: insistir no alarga el bloqueo; al cambiar de ventana el contador empieza de cero.
+- **Compromiso de la ventana fija**: alrededor del borde de una ventana un cliente puede encadenar hasta 2× el límite (p. ej. 5 intentos en el segundo 59 y otros 5 en el segundo 0 de la siguiente). Es aceptable para frenar fuerza bruta; una ventana deslizante costaría más memoria y complejidad.
+- **Respuesta al bloquear**: `429 {"error":"rate_limited"}` con `Retry-After: <segundos hasta el fin de la ventana>` (redondeo hacia arriba, entre 1 y 60). Es **idéntica** (código, cuerpo y cabeceras; `Retry-After` solo depende del reloj) para un usuario que existe, uno que no existe y uno inválido: el límite no revela cuentas. Un intento de login bloqueado no ejecuta argon2, no consulta la base y no escribe auditoría (`TestLimitedLoginDoesNotRunArgon2`).
+- **Redis caído o lento → falla cerrado**: `503 {"error":"unavailable"}` en todas las rutas (nunca se omite el límite). Cada llamada a Redis tiene su propio plazo de 750 ms derivado del contexto de la petición (y el cliente, 500 ms de dial/lectura/escritura sin reintentos largos), así que el 503 llega en como mucho ~0,75 s (medido en vivo con Redis parado: 0,75 s, porque la resolución DNS de `redis` en Docker agota el plazo). go-redis escribe además en el registro una línea `redis: … failed to dial` por intento (sin secretos). El gateway no se cae ni se reinicia: cuando Redis vuelve, el mismo proceso vuelve a responder normalmente (`TestRecoversWhenRedisReturns`; comprobado en vivo con `docker compose stop redis` / `start redis`).
+- **Arranque sin Redis**: el gateway **no** exige Redis para arrancar (solo avisa en el registro) y responde 503 hasta que Redis responde: así no entra en un bucle de reinicios. En compose, `depends_on: service_healthy` ya hace que arranque después de Redis.
+- **IP**: el host de `RemoteAddr` (la conexión TCP). **No** se miran `X-Forwarded-For`, `X-Real-IP` ni `Forwarded` (el cliente los falsifica; `TestXForwardedForIgnored`). Si algún día hay un proxy de confianza delante, habrá que cambiarlo (si no, todo el tráfico compartiría la IP del proxy). IPv4 mapeada en IPv6 (`::ffff:a.b.c.d`) cuenta como la IPv4; **IPv6 se agrupa por su /64** (un cliente suele disponer de un /64 entero y podría cambiar de dirección para saltarse el límite; a cambio, todos los equipos de un mismo /64 comparten límite). Ojo en local: por el puerto publicado de Docker todas las peticiones del equipo llegan con la IP de la pasarela de la red de Docker (p. ej. `172.26.0.1`), así que comparten los mismos 60/min.
+- **Sin clave solo por usuario** (Ruling 9): un límite por usuario sin IP permitiría a cualquiera bloquear el login de una víctima a voluntad (bastaría con fallar 5 veces con su nombre). El *password spraying* desde muchas IP queda fuera de esta etapa (requiere defensas de infraestructura).
+- **`/healthz` no está exento**: el healthcheck de compose lo llama cada 5 s desde `127.0.0.1` dentro del contenedor = 12 peticiones/min, 5 veces por debajo del límite de 60, y ninguna otra petición llega con esa IP (las del equipo llegan con la de la pasarela de Docker). Eximirlo daría a cualquiera una ruta sin límite que además cuesta un `Ping` a PostgreSQL.
 
 ## Verificación manual
 
@@ -271,4 +289,5 @@ Sin contraseña Redis responde `NOAUTH Authentication required.`
 
 - Puertos solo en `127.0.0.1`. Redis exige contraseña (`--requirepass`).
 - La contraseña de Redis es visible en la línea de comandos del contenedor (`docker inspect`): limitación aceptada en desarrollo local.
+- Límite de peticiones en Redis (60/min por IP en todas las rutas; 5 intentos de login/min por IP y usuario); si Redis falla, el gateway responde 503 (falla cerrado). Ver «Límite de peticiones».
 - Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).
