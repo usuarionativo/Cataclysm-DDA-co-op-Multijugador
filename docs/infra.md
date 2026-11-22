@@ -1,7 +1,7 @@
 # Infraestructura (fases I0-I2)
 
 Entorno de contenedores del servidor co-op de Cataclysm-DDA. Todo vive en `infra/`.
-Esta primera parte (I0) levanta PostgreSQL 16 y Redis 7. El motor C++ no se toca.
+Las fases I0-I2 levantan PostgreSQL 16 (I0), el esquema y el mundo por defecto (I1) y un gateway HTTP en Go con cuentas, sesiones, límite de peticiones, lista de mundos y tickets de entrada firmados (I2). El motor C++ no se toca. Resumen operativo al final: «Cómo levantar, probar y limpiar».
 
 ## Requisitos
 
@@ -30,6 +30,7 @@ make -C infra up       # levanta postgres, redis y gateway y espera a que estén
 make -C infra ps       # estado
 make -C infra logs     # registros (Ctrl+C para salir)
 make -C infra psql     # consola psql dentro del contenedor
+make -C infra e2e      # recorrido de extremo a extremo con curl (ver «Recorrido de extremo a extremo»)
 make -C infra down     # detiene, conserva los datos
 make -C infra clean CONFIRM=yes   # down -v: BORRA los volúmenes pgdata y redisdata
 ```
@@ -333,7 +334,7 @@ sig_b64     = base64url SIN relleno de HMAC-SHA256(TICKET_SECRET, payload_b64)
   1. **Estructura** → `malformed`: longitud 1..1024 bytes, exactamente un `.`, ambas partes no vacías y solo con `[A-Za-z0-9_-]` (sin `=`, espacios, `\r`, `\n`, `+`, `/`).
   2. **Firma** → `bad_signature`: `sig_b64` debe decodificar a exactamente 32 bytes e igualar, **en tiempo constante**, a `HMAC-SHA256(secret, payload_b64)`. Cualquier otra cosa en la parte de la firma (otra longitud, otro secreto, un byte cambiado, base64 no canónico) es `bad_signature`. **Nada del payload se interpreta antes de este paso.**
   3. **Payload** → `malformed`: base64url estricto (bits sobrantes del último carácter a cero) y gramática exacta de arriba.
-  4. **Caducidad** → `expired`: `now_unix >= exp` (con `now_unix` = segundos Unix truncados). **`now == exp` ya está caducado.**
+  4. **Caducidad** → `expired`: `now_unix >= exp` (con `now_unix` = segundos Unix truncados). **`now == exp` ya está caducado.** No hay regla de `exp` máximo: un `exp` muy lejano (hasta int64 máximo) con firma válida se acepta **por diseño** (`valid_exp_int64_max`); la vida de 60 s es la política con la que el gateway **emite**, no una comprobación de `Verify`. El motor no debe añadir un tope propio o dejará de coincidir con los vectores.
   5. **Mundo** → `wrong_world`: `wld` distinto (comparación exacta de cadenas) del uuid del mundo que sirve el motor.
 - **Vida: 60 s** desde la emisión (`exp = ahora_gateway + 60`). **No es de un solo uso**: el mismo ticket puede presentarse varias veces hasta `exp` (aceptado en esta etapa; el motor puede añadir su propia protección, p. ej. una sesión por cuenta).
 - **Desfase de reloj**: el gateway pone `exp` con su reloj y el motor lo compara con el suyo. Si el reloj del motor va adelantado *d* segundos, el ticket vive 60 − *d* s (con *d* ≥ 60 nunca vale); si va atrasado, vive 60 + *d* s. Los relojes deben sincronizarse (NTP); en local comparten el reloj del equipo. No hay margen (`leeway`) a propósito.
@@ -369,12 +370,12 @@ Esquema (JSON, UTF-8):
 
 - **Válidos**: con `chr`, con `chr` null, a 1 s de caducar, y `exp` = int64 máximo.
 - **Caducidad y mundo**: caducado justo en `exp`, caducado, `exp` 0, otro mundo, mundo pedido en mayúsculas, caducado **y** de otro mundo (gana `expired`).
-- **Firma**: un byte alterado, otro secreto, payload alterado con la firma vieja, firma intercambiada, firma truncada, basura con firma mala (gana `bad_signature`), y **firma base64 no canónica** (`bad_signature_noncanonical_base64`: el último de los 43 caracteres con sus 2 bits sobrantes a 1, p. ej. `…XQls` → `…XQlt`; un decodificador **laxo** la lee como los mismos 32 bytes de la firma válida, así que un motor con base64 laxo la aceptaría: el contrato exige `bad_signature`). El generador comprueba esa propiedad con un decodificador laxo de referencia y aborta si no se cumple.
+- **Firma**: un byte alterado, otro secreto, payload alterado con la firma vieja, firma intercambiada, firma truncada, basura con firma mala (gana `bad_signature`), y **firma base64 no canónica** (`bad_signature_noncanonical_base64`: el último de los 43 caracteres con al menos un bit sobrante distinto de cero —en el vector, solo el bit menos significativo—, p. ej. `…XQls` → `…XQlt`; un decodificador **laxo** la lee como los mismos 32 bytes de la firma válida, así que un motor con base64 laxo la aceptaría: el contrato exige `bad_signature`). El generador comprueba esa propiedad con un decodificador laxo de referencia y aborta si no se cumple.
 - **Longitud**: `malformed_over_max_length_valid_ticket_plus_padding` (un ticket válido con `A` añadidas hasta 1025 bytes: **solo** el tope de 1024 lo hace `malformed`; sin el tope sería `bad_signature`) y `bad_signature_exactly_max_length_valid_ticket_plus_padding` (lo mismo con 1024 bytes exactos: pasa el tope y falla la firma; detecta un `>=` en lugar de `>`). `malformed_too_long_padded_payload_validly_signed` es un payload largo firmado (también lo rechaza la gramática).
 - **Estructura**: vacío, sin punto, dos puntos, partes vacías, carácter no base64url, relleno `=` en firma y en payload, salto de línea final e interno, espacio, payload base64 no canónico firmado, y `payload_b64` firmado con `len % 4 == 1` (el payload válido de 204 caracteres más una `A` suelta: un decodificador que ignore el carácter suelto obtendría exactamente el payload válido).
 - **Gramática del payload, todos con firma válida** (para que lleguen al paso 3) y `expect: malformed`:
   - JSON roto, campo extra, otro orden, espacios, uuid en mayúsculas, `acc` null, falta `chr`.
-  - `exp` como cadena, decimal, negativo, con cero a la izquierda, con exponente (`1e9`), de 20 dígitos, int64 máximo + 1 (`9223372036854775808`) y `9999999999999999999`. Estos tres últimos detectan `strtoull`/`double`/desbordamiento en C++.
+  - `exp` como cadena, decimal, negativo, con cero a la izquierda, con exponente (`1e9`), de 20 dígitos, int64 máximo + 1 (`9223372036854775808`) y `9999999999999999999`. Solo el de 20 dígitos desborda un `uint64` (lo detecta un `strtoull` sin comprobación de error); int64 máximo + 1 y los 19 nueves caben en `uint64`, así que detectan que falta la comprobación de rango de **int64** (y un parseo como `double`, que los redondearía).
   - Bytes fuera de la gramática: NUL final (un motor que trate el payload como cadena C lo cortaría ahí y vería JSON válido), tabulador interno, `\r\n` final, un dígito de ancho completo `１` (U+FF11) dentro de un uuid, y un byte UTF-8 inválido (`\xff`) final.
 
 ### `gateway verify-ticket`
@@ -391,6 +392,31 @@ printf '%s\n' "$TICKET" | docker compose -f infra/docker-compose.yml run --rm -T
 - `--world` (o `-world`) es obligatorio y debe ser un uuid canónico; el uuid se obtiene con `psql` (`select id from worlds where slug='valle-muerto'`), porque la API pública solo expone el slug.
 - Usa **solo** `TICKET_SECRET` del entorno (≥ 32 caracteres) y el reloj del sistema. Se despacha al principio del programa, antes de leer el resto de la configuración: no necesita `DATABASE_URL` ni `REDIS_URL` y **no toca PostgreSQL ni Redis** (`--no-deps` evita además que compose arranque dependencias).
 - Imprime una sola línea en stdout: `OK …` (salida 0) o `FAIL <malformed|bad_signature|expired|wrong_world>`, `FAIL usage: verify-ticket --world <uuid> < ticket` o `FAIL config: TICKET_SECRET missing or shorter than 32 characters` (salida 1). **Nunca** imprime el ticket ni el secreto.
+
+## Recorrido de extremo a extremo (`make e2e`)
+
+`infra/e2e/e2e.sh` (bash + `curl`; se lanza con `make -C infra e2e` o con `bash infra/e2e/e2e.sh` desde cualquier directorio: el script se sitúa en `infra/` por su cuenta y todas las rutas van entrecomilladas, así que funciona aunque la ruta del repositorio tenga espacios). Necesita la pila arriba y migrada. Imprime `OK <paso>` o `FAIL <paso>: <motivo>` por paso y termina con `E2E OK …` (código 0) o `E2E FAIL …` (código 1), con el número de peticiones hechas al gateway.
+
+| Paso | Qué comprueba (código **y** cuerpo) |
+|---|---|
+| `budget` | lee en Redis (sin pasar por el gateway) cuántas peticiones lleva la ventana global actual; si no caben las 18 del recorrido, espera **una vez** a la ventana siguiente |
+| `health` | `/healthz` → `200 {"status":"ok"}`; si no responde, `503` o `429`, **aborta** con una pista (Docker parado / `make up`; PostgreSQL o Redis caídos) |
+| `register`, `register_duplicate` | `201 {"account_id":"<uuid>"}`; el mismo usuario otra vez → `409 {"error":"username_taken"}` |
+| `login_wrong_password`, `login_unknown_user` | `401 {"error":"invalid_credentials"}` en ambos casos, con cuerpos **idénticos byte a byte** |
+| `login` | `200` con `access_token`, `refresh_token` y `expires_in: 900` |
+| `worlds`, `worlds_without_token` | `200` con un objeto `{"slug":"valle-muerto","name",…,"pvp","max_players","engine_address"}` cuyo `engine_address` coincide con la base; sin token → `401 {"error":"unauthorized"}` |
+| `join` | `200 {"ticket","expires_at","engine_address"}` con `expires_at` ≈ ahora + 60 y la dirección del mundo |
+| `verify_ticket`, `…_other_world`, `…_tampered` | `gateway verify-ticket` (por stdin, uuid del mundo leído con `psql`) → `OK acc=<la cuenta registrada> wld=<uuid> chr=null exp=<expires_at>`; contra otro uuid aleatorio → `FAIL wrong_world`; con un carácter del payload cambiado → `FAIL bad_signature` |
+| `join_unknown_world`, `join_without_content_type` | `404 {"error":"unknown_world"}`; con Bearer válido pero sin `Content-Type` → `415 {"error":"unsupported_media_type"}` |
+| `refresh`, `refresh_reuse_old`, `refresh_new_revoked_by_reuse` | rotación `200` con refresh nuevo; el viejo otra vez → `401 {"error":"invalid_token"}`; y el nuevo también queda muerto (el reuso revocó todas las sesiones) → `401` |
+| `login_after_revoke_all`, `logout`, `logout_idempotent`, `refresh_after_logout` | nuevo login `200`; `POST /v1/logout` → `204` sin cuerpo (y otra vez `204`); ese refresh después → `401` |
+| `no_plaintext_db` | `pg_dump` dentro del contenedor: la contraseña de la ejecución aparece **0** veces. Control positivo: el nombre de usuario sí aparece (si no, la búsqueda no vale y el paso falla) |
+| `no_plaintext_logs` | `docker compose logs gateway`: la contraseña, los access/refresh tokens y el ticket aparecen **0** veces. Control positivo: el `account_id` de la ejecución aparece (lo escribe el aviso de reuso de refresh) |
+| `cleanup` | siempre (también si un paso falla a mitad; `trap EXIT`): borra **solo** las filas de esta ejecución (sesiones y personajes de su cuenta, filas de `audit_log` con actor = su usuario, el usuario inexistente probado o su `account_id`, y la cuenta) y comprueba que quedan 0. Las claves `rl:` de Redis se dejan: caducan solas |
+
+**Secretos**: cada ejecución usa un usuario `e2e_<16 hex>` y una contraseña aleatoria nuevos. La contraseña, los tokens y el ticket solo viven en variables del shell: llegan a `curl` por stdin como archivo de configuración (`curl -K -`, escrito con el `printf` interno de bash), el ticket llega a `verify-ticket` por stdin y las búsquedas de secretos se hacen con coincidencias de cadena de bash; nada de eso aparece en la línea de comandos de un proceso (`ps`) ni se escribe en disco, y nunca se imprime. Límites: están en la memoria y el entorno de esos procesos mientras corren, y viajan en claro por HTTP en `127.0.0.1` (sin TLS en esta etapa).
+
+**Presupuesto de peticiones**: por el puerto publicado de Docker todo el tráfico del equipo llega con la misma IP y comparte el límite global de **60 peticiones/min** (ver «Límite de peticiones»). Un recorrido hace **18** peticiones (sin reintentos); `verify-ticket`, `psql`, `pg_dump` y `docker logs` no pasan por el gateway. Intentos de login por (IP, usuario): 3 del usuario de la ejecución (contraseña mala, buena y el nuevo login tras la revocación en bloque) y 1 del usuario inexistente, por debajo de 5. Si aun así llega un `429`, el script espera `Retry-After` y repite esa petición **una** vez (si vuelve a fallar, el paso da `FAIL`). Dos `make e2e` seguidos caben en la misma ventana (36 peticiones); un tercero esperará a la siguiente. Supuesto: las respuestas del gateway son JSON plano y pequeño, con el orden de campos fijo de Go, y se leen con expresiones regulares de bash (no hace falta `jq`, `python` ni `node`); si el formato cambia, el script dará `FAIL`, nunca un falso `OK`.
 
 ## Verificación manual
 
@@ -418,3 +444,87 @@ Sin contraseña Redis responde `NOAUTH Authentication required.`
 - Límite de peticiones en Redis (60/min por IP en todas las rutas; 5 intentos de login/min por IP y usuario); si Redis falla, el gateway responde 503 (falla cerrado). Ver «Límite de peticiones».
 - Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).
 - Tickets de entrada firmados con HMAC-SHA256 y `TICKET_SECRET`, vida de 60 s, **no** de un solo uso: quien intercepte un ticket (sin TLS) puede entrar con él hasta que caduque. Nunca se registran ni se auditan.
+
+### Seguridad pospuesta (limitaciones conocidas al cerrar I2)
+
+Aceptadas para desarrollo local en `127.0.0.1`; hay que resolverlas antes de exponer el gateway fuera del equipo:
+
+1. **HTTP sin TLS**: usuario, contraseña, tokens y tickets viajan en claro. Hoy solo por el bucle local; en red local, cualquiera en esa red podría leerlos.
+2. **Contraseñas en claro solo en tránsito por la red local**: en la base solo hay hashes argon2id y en los registros nada (lo comprueba `make e2e`), pero sin TLS la contraseña viaja legible en cada `register` y `login`.
+3. **Tickets no de un solo uso**: el mismo ticket vale tantas veces como se presente hasta su `exp` (60 s); pedir otro no invalida el anterior.
+4. **Access tokens no revocables**: un logout, un baneo o la detección de reuso no cortan un access token ya emitido; sigue valiendo hasta **15 min** en `/v1/worlds` y `/v1/logout` (`/v1/join` sí vuelve a mirar la cuenta).
+5. **Ventana de 60 s tras un baneo**: un ticket emitido justo antes del baneo sigue siendo válido para el motor hasta su `exp`; no hay canal de revocación gateway → motor.
+6. **Un refresh antiguo filtrado puede cerrar todas las sesiones de la víctima** (la detección de reuso revoca en bloque) durante sus 7 días de vida.
+7. **Registros durante una caída de Redis**: cada petición escribe un aviso del limitador y una línea de go-redis (~0,75 s por petición); el healthcheck solo ya produce ~24 líneas/min. **No hay rotación de registros de Docker** configurada en compose (`logging: max-size/max-file`) ni limitación de esos avisos; con el disco C: al 98-99 % es un riesgo real si Redis se queda caído mucho tiempo.
+8. **Secretos visibles con `docker inspect`**: las URL de conexión con contraseña (`migrator`, `gateway`) y la contraseña de Redis en su línea de comandos.
+9. **Límite por IP compartido en local** y **sin límite específico de registro** (solo el global de 60/min por IP); el *password spraying* desde muchas IP queda fuera de esta etapa (Ruling 9).
+10. **IP por `RemoteAddr`**: detrás de un proxy todo el tráfico compartiría su IP; habrá que decidir qué cabeceras aceptar.
+11. **Sin copia de seguridad programada** de PostgreSQL (`pg_dump` periódico pendiente para I3).
+
+## Cómo levantar, probar y limpiar
+
+### Arranque desde cero
+
+En Git Bash / MSYS2, desde la raíz del repositorio:
+
+```sh
+export PATH=$PATH:/c/msys64/usr/bin          # make AL FINAL del PATH (al principio, docker pierde sus plugins)
+cp infra/.env.example infra/.env
+# Sustituir cada CAMBIAME de infra/.env por un valor aleatorio ALFANUMÉRICO:
+#   POSTGRES_PASSWORD y REDIS_PASSWORD:   openssl rand -hex 24
+#   JWT_SECRET y TICKET_SECRET (distintos): openssl rand -hex 32
+make -C infra up            # construye el gateway y levanta postgres, redis y gateway (espera a healthy)
+make -C infra migrate       # crea el esquema y el mundo valle-muerto
+make -C infra test-schema   # prueba del esquema: OK/FAIL por comprobación
+make -C infra test          # pruebas Go del gateway (141 de nivel superior, 231 con subtests)
+make -C infra e2e           # recorrido completo con curl: termina en "E2E OK"
+```
+
+`infra/.env` nunca se sube al repositorio y ningún objetivo imprime sus valores. Las contraseñas deben ser alfanuméricas porque van sin escapar dentro de URL.
+
+### Limpiar
+
+- `make -C infra down`: para los contenedores y **conserva** los datos.
+- `make -C infra clean CONFIRM=yes`: `docker compose down -v`: para los contenedores y **borra los volúmenes** del proyecto: `cdda-infra_pgdata` (toda la base: cuentas, mundos, personajes, sesiones, auditoría), `cdda-infra_redisdata` (contadores del límite) y `cdda-infra_gotestcache` (caché de compilación de las pruebas, ~0,9 GB). Las imágenes no se borran. Después hay que volver a `make up` y `make migrate`. Sin `CONFIRM=yes` exacto en la línea de comandos no hace nada.
+- `make e2e` borra sus propias filas al terminar (también si falla a mitad): no hace falta limpiar nada a mano tras un recorrido.
+
+### PowerShell
+
+No hay `make` en PowerShell: usar los comandos de compose desde `infra` (`docker compose up -d --wait --build`, `docker compose run --rm migrator`, `docker compose --profile test run --rm --build gateway-test`) y lanzar los scripts con el bash de Git: `& "C:\Program Files\Git\bin\bash.exe" infra/e2e/e2e.sh` (igual para `infra/db/tests/schema_test.sh`). Ojo: un `bash` a secas en PowerShell puede ser `C:\WINDOWS\system32\bash.exe` (WSL, otro sistema sin el `docker` de Windows): usar la ruta completa. En Git Bash no hay `jq` ni un `python` útil (el de Windows es un acceso directo a la tienda): los scripts no los necesitan.
+
+### Presupuesto de `make e2e`
+
+Todo el tráfico del equipo hacia el puerto 8080 comparte 60 peticiones/min en el gateway (llega con la IP de la pasarela de Docker): un recorrido gasta 18, así que caben dos seguidos por minuto. Los `curl` manuales y cualquier otro script contra el puerto 8080 también cuentan (`make test` no: sus pruebas usan servidores dentro del proceso y claves `rl:test:` propias). El script lee el contador antes de empezar y espera a la ventana siguiente si no cabe; ante un `429` espera `Retry-After` y reintenta una vez.
+
+### Problemas frecuentes
+
+| Síntoma | Causa y solución |
+|---|---|
+| `Cannot connect to the Docker daemon`, `error during connect`, `docker: command not found` | Docker Desktop no está en marcha: abrirlo y esperar a que `docker info` responda. Si `make` no encuentra `docker`, revisar que el PATH se **amplió** al final (no se sustituyó). |
+| `bind: address already in use` / `ports are not available` | Otro programa usa `5433`, `6380` u `8080` en `127.0.0.1`. Cambiar `PG_PORT`, `REDIS_PORT` o `GATEWAY_PORT` en `infra/.env` (si cambia `GATEWAY_PORT`, lanzar el e2e con `E2E_BASE_URL=http://127.0.0.1:<puerto> bash infra/e2e/e2e.sh`). |
+| `FAIL health: el gateway no responde` | El gateway no está arriba: `make -C infra ps`, `make -C infra up` y `docker compose logs gateway` (p. ej. un secreto de menos de 32 caracteres impide arrancar). |
+| `503 {"error":"unavailable"}` | PostgreSQL o Redis no responden (Redis caído = 503 en **todas** las rutas, también `/healthz`; el contenedor del gateway pasa a `unhealthy`). Arrancar el servicio caído (`make -C infra up`); el gateway se recupera solo, sin reiniciarlo. También sale 503 con `Retry-After: 1` si la cola de argon2 está llena 3 s. |
+| `429 {"error":"rate_limited"}` | Límite agotado: 60 peticiones/min por IP (todo el equipo comparte una) o 5 intentos de login/min por IP y usuario. Esperar los segundos de `Retry-After` (como mucho 60). |
+| `FAIL world_lookup` en el e2e | Falta el esquema o el mundo: `make -C infra migrate`. |
+| `415 {"error":"unsupported_media_type"}` | Falta `-H 'Content-Type: application/json'` en un POST. |
+
+## Cierre de fase I2: medidas (2026-11-22)
+
+Comparación con la línea base de la Task 1 (arriba). `docker system df` sigue fallando (caché de build corrupta previa); se midió con `df -h /c`, `docker images`, `docker volume ls`, `docker ps -a` y `du` dentro de los contenedores. No se ha ejecutado ningún `prune`.
+
+| Medida | Línea base (Task 1) | Al cerrar I2 |
+|---|---|---|
+| Espacio libre en C: | 13 GB (98 %) | 9,1 GB (99 %): −3,9 GB, que incluyen la caché de BuildKit (no medible por el fallo de `docker system df`) y la actividad ajena del equipo |
+| Imágenes (total en el equipo) | 38 | 42 |
+| Imágenes añadidas por I0-I2 | — | `golang:1.27-alpine` 382 MB, `cdda-infra-gateway-test:dev` 483 MB (comparte las capas de `golang`), `cdda-infra-gateway:dev` 30 MB, `migrate/migrate:v4.17.1` 83 MB. `postgres:16-alpine` (395 MB) y `redis:7-alpine` (57 MB) ya estaban |
+| Volúmenes (total) | 78 | 81: `cdda-infra_pgdata` 63 MB, `cdda-infra_redisdata` 8 KB, `cdda-infra_gotestcache` 906 MB |
+| Contenedores (total, incluidos parados) | 22 | 26 (`gateway`, `postgres`, `redis` en marcha y `migrator` terminado) |
+| Memoria (`docker stats --no-stream`) | postgres ~32 MiB, redis ~3 MiB | gateway 134 MiB (tras varios argon2id de 64 MiB; Go conserva el montón), postgres 28 MiB, redis 4 MiB, de 4,3 GB de la VM |
+| Pruebas | — | `make test`: 141 pruebas de nivel superior, 231 con subtests, 0 fallos, 0 omitidas; `make e2e`: 25 líneas `OK` (24 pasos + limpieza) con 18 peticiones |
+
+Lo más grande y prescindible es `cdda-infra_gotestcache` (~0,9 GB; se regenera en la siguiente `make test`) y la imagen de pruebas: si falta disco se pueden borrar con `docker volume rm cdda-infra_gotestcache` y `docker rmi cdda-infra-gateway-test:dev`.
+
+## Qué sigue
+
+- **I3 · motor ↔ base de datos**: el motor C++ validará el ticket de entrada. Sus oráculos son `infra/gateway/testdata/ticket_vectors.json` (debe dar el `expect` de los 55 casos, sin cambios) y `gateway verify-ticket`; ver «Ticket de entrada: formato y contrato con el motor C++» (comparación en tiempo constante, base64url estricto, `exp` como int64 con comprobación de desbordamiento, sin tope de `exp`). El motor **crea el personaje en su primera entrada** (el ticket llega con `chr: null`) y decide `max_players`. También queda para I3 la copia de seguridad programada con `pg_dump`.
+- **I4 · motor en un contenedor**: el motor se unirá a la red de compose. Antes de exponer nada fuera de `127.0.0.1` hay que resolver la lista «Seguridad pospuesta» (TLS como mínimo), configurar la **rotación de registros de Docker** (`logging: max-size/max-file`) y **limitar los avisos** que se repiten mientras Redis está caído.

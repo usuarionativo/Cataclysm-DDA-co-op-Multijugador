@@ -5,10 +5,10 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql migrate migrate-down test-schema test vectors seed clean
+.PHONY: help up down ps logs psql migrate migrate-down test-schema test e2e vectors seed clean
 
 help: ## Lista los objetivos
-	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
+	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 
 up: ## Levanta postgres, redis y gateway (reconstruye si cambio) y espera a que esten sanos
 	$(COMPOSE) up -d --wait --build
@@ -42,6 +42,9 @@ test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
 
 test: ## Pruebas Go del gateway (go test -p 1 ./... contra el postgres/redis de compose)
 	$(COMPOSE) --profile test run --rm --build gateway-test
+
+e2e: ## Recorrido de extremo a extremo con curl (pila arriba y migrada; 18 peticiones, usuario e2e_ nuevo)
+	bash e2e/e2e.sh
 
 vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (determinista)
 # Sin bind mount (las rutas relativas no funcionan con docker-compose en Windows):
