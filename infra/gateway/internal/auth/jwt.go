@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/cdda-coop/infra/gateway/internal/ids"
 )
 
 // Vidas de los tokens (plan, Global Constraints).
@@ -36,8 +38,8 @@ func IssueAccessToken(secret []byte, accountID string, now time.Time) (string, e
 	if len(secret) == 0 {
 		return "", errors.New("auth: secreto JWT vacío")
 	}
-	if accountID == "" {
-		return "", errors.New("auth: account_id vacío")
+	if !ids.IsCanonicalUUID(accountID) {
+		return "", errors.New("auth: account_id no es un UUID canónico")
 	}
 	claims := jwt.RegisteredClaims{
 		Subject:   accountID,
@@ -53,7 +55,8 @@ func IssueAccessToken(secret []byte, accountID string, now time.Time) (string, e
 
 // ParseAccessToken valida tok con el reloj now y devuelve el account_id (sub).
 // Solo acepta HS256 (ni "none" ni otro HMAC ni algoritmos asimétricos), sin
-// margen de reloj: exp <= now es caducado e iat > now se rechaza. Exige sub,
+// margen de reloj: exp <= now es caducado e iat > now se rechaza. Exige sub
+// (UUID canónico en minúsculas; mayúsculas o cualquier otra forma se rechazan),
 // exp e iat. Cualquier fallo devuelve un error que envuelve ErrInvalidToken.
 func ParseAccessToken(secret []byte, tok string, now time.Time) (string, error) {
 	if len(secret) == 0 {
@@ -79,6 +82,12 @@ func ParseAccessToken(secret []byte, tok string, now time.Time) (string, error) 
 	}
 	if claims.Subject == "" {
 		return "", fmt.Errorf("%w: falta sub", ErrInvalidToken)
+	}
+	// Ruling 10: sub es el id de la cuenta como UUID canónico (minúsculas,
+	// la forma que emite IssueAccessToken desde id::text). Cualquier otra cosa
+	// se rechaza aquí, antes de que llegue a una consulta SQL tipada.
+	if !ids.IsCanonicalUUID(claims.Subject) {
+		return "", fmt.Errorf("%w: sub no es un UUID canónico", ErrInvalidToken)
 	}
 	if claims.IssuedAt == nil {
 		return "", fmt.Errorf("%w: falta iat", ErrInvalidToken)

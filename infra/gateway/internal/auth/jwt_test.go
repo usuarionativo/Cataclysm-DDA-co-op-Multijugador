@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -269,5 +270,41 @@ func TestValidRefreshTokenFormat(t *testing.T) {
 		if ValidRefreshTokenFormat(bad) {
 			t.Fatalf("formato inválido %q aceptado", bad)
 		}
+	}
+}
+
+// Ruling 10: sub debe ser un UUID canónico (minúsculas, 8-4-4-4-12). Un token
+// firmado con el secreto correcto pero con otro sub se rechaza como cualquier
+// token inválido (RequireAuth → 401), antes de llegar a una consulta SQL.
+func TestParseAccessTokenRejectsNonUUIDSub(t *testing.T) {
+	// Control positivo: el mismo armado con un UUID canónico se acepta.
+	tok := craftToken(t, map[string]any{"alg": "HS256", "typ": "JWT"}, validClaims(), hs256(testSecret))
+	if got, err := ParseAccessToken(testSecret, tok, testNow); err != nil || got != testAccount {
+		t.Fatalf("control positivo: %q, %v", got, err)
+	}
+	for _, sub := range []string{
+		"admin",
+		"1",
+		"11111111-2222-4333-8444-55555555555",   // corto
+		"11111111-2222-4333-8444-5555555555555", // largo
+		"11111111222243338444555555555555",      // sin guiones
+		"11111111-2222-4333-8444-55555555555G",  // no hex
+		"11111111-2222-4333-8444-55555555555A",  // mayúscula: no canónico
+		"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",  // todo en mayúsculas
+		"{11111111-2222-4333-8444-555555555555}",
+		" 11111111-2222-4333-8444-555555555555",
+		"11111111-2222-4333-8444-555555555555\n",
+		"11111111-2222-4333-8444-555555555555' or '1'='1",
+	} {
+		c := validClaims()
+		c["sub"] = sub
+		tok := craftToken(t, map[string]any{"alg": "HS256", "typ": "JWT"}, c, hs256(testSecret))
+		if got, err := ParseAccessToken(testSecret, tok, testNow); err == nil || !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("sub %q: aceptado (%q, %v)", sub, got, err)
+		}
+	}
+	// IssueAccessToken tampoco firma un sub que no sea UUID canónico.
+	if _, err := IssueAccessToken(testSecret, "admin", testNow); err == nil {
+		t.Fatal("IssueAccessToken firmó un sub no UUID")
 	}
 }

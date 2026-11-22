@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql migrate migrate-down test-schema test seed clean
+.PHONY: help up down ps logs psql migrate migrate-down test-schema test vectors seed clean
 
 help: ## Lista los objetivos
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
@@ -42,6 +42,14 @@ test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
 
 test: ## Pruebas Go del gateway (go test -p 1 ./... contra el postgres/redis de compose)
 	$(COMPOSE) --profile test run --rm --build gateway-test
+
+vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (determinista)
+# Sin bind mount (las rutas relativas no funcionan con docker-compose en Windows):
+# se genera dentro del contenedor y se devuelve por stdout a un temporal; solo si
+# todo sale bien se reemplaza el archivo. "make test" comprueba luego que coincide.
+	$(COMPOSE) --profile test build gateway-test
+	$(COMPOSE) --profile test run --rm -T --no-deps gateway-test sh -c 'go test -count=1 ./internal/ticket -run TestVectorsFileUpToDate -update >/dev/null && cat testdata/ticket_vectors.json' > gateway/testdata/ticket_vectors.json.tmp
+	mv gateway/testdata/ticket_vectors.json.tmp gateway/testdata/ticket_vectors.json
 
 seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto
 	@bash db/seed.sh "$$ENGINE_ADDRESS"

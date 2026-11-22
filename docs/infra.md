@@ -89,7 +89,7 @@ El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay person
 
 ## Gateway
 
-Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz`, `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh` y `POST /v1/logout`, todas con límite de peticiones en Redis (ver «Límite de peticiones»); los tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz`, `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`, `POST /v1/logout`, `GET /v1/worlds` y `POST /v1/join`, todas con límite de peticiones en Redis (ver «Límite de peticiones»). El binario tiene además el subcomando `gateway verify-ticket` (ver más abajo). Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
 
 Versión de Go: el plan partía de Go 1.22, pero está fuera de soporte y las versiones actuales de `golang.org/x/crypto`, `golang-jwt/jwt/v5` y `go-redis/v9` exigen Go ≥ 1.23 (`golang.org/x/crypto` v0.59 ya pide Go ≥ 1.26); además, publicado Go 1.27, Go 1.25 también queda fuera de soporte (Go solo mantiene las dos últimas versiones). Con `GOTOOLCHAIN=local` (el Dockerfile nunca descarga otra versión) eso sería un fallo de compilación. Por eso la imagen de build/test es `golang:1.27-alpine` (la estable más reciente el 2026-11-22) y `go.mod` declara `go 1.27`. Volver atrás es cambiar esas dos líneas.
 
@@ -151,11 +151,11 @@ Concurrencia: dos registros simultáneos del mismo usuario los resuelve el índi
 
 ### Regla de Content-Type (todas las rutas POST JSON)
 
-`/v1/register`, `/v1/login`, `/v1/refresh` y `/v1/logout` (y `/v1/join` cuando exista) exigen **exactamente una** cabecera `Content-Type` cuyo tipo sea `application/json` (sin distinguir mayúsculas); el único parámetro admitido es `charset=utf-8` (también sin distinguir mayúsculas, con o sin comillas). Si no, responden `415 {"error":"unsupported_media_type"}` **antes de leer el cuerpo**: sin hash, sin consultar la base y sin tocar sesiones. Se rechazan, entre otros: sin cabecera, vacía, `text/plain`, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json; charset=latin1`, `application/json; foo=bar`, `application/jsonp`, `application/*` y dos cabeceras `Content-Type`. Motivo: un formulario HTML de otro sitio puede enviar `text/plain` sin preflight CORS (CSRF de login o registro), pero no `application/json`. Un cuerpo con `Content-Length` de más de 4 KiB recibe antes el `413` del middleware de tamaño. En `/v1/logout` se comprueba primero el Bearer (401) y después el Content-Type.
+`/v1/register`, `/v1/login`, `/v1/refresh`, `/v1/logout` y `/v1/join` exigen **exactamente una** cabecera `Content-Type` cuyo tipo sea `application/json` (sin distinguir mayúsculas); el único parámetro admitido es `charset=utf-8` (también sin distinguir mayúsculas, con o sin comillas). Si no, responden `415 {"error":"unsupported_media_type"}` **antes de leer el cuerpo**: sin hash, sin consultar la base y sin tocar sesiones. Se rechazan, entre otros: sin cabecera, vacía, `text/plain`, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json; charset=latin1`, `application/json; foo=bar`, `application/jsonp`, `application/*` y dos cabeceras `Content-Type`. Motivo: un formulario HTML de otro sitio puede enviar `text/plain` sin preflight CORS (CSRF de login o registro), pero no `application/json`. Un cuerpo con `Content-Length` de más de 4 KiB recibe antes el `413` del middleware de tamaño. En `/v1/logout` y `/v1/join` se comprueba primero el Bearer (401) y después el Content-Type.
 
 ### Tokens y sesiones
 
-- **Access token**: JWT firmado con HS256 y `JWT_SECRET`, vida de **15 min** (`expires_in: 900`), claims exactamente `sub` (account_id), `iat` y `exp`. Al validarlo solo se acepta HS256 (`WithValidMethods`; se rechazan `none`, HS384/HS512 aunque usen el secreto correcto, y cualquier algoritmo asimétrico), sin margen de reloj (`exp <= ahora` es caducado; un `iat` en el futuro se rechaza) y se exigen `sub`, `exp` e `iat`. Es *stateless*: no se consulta la base al validarlo, así que un baneo o un logout no invalida los access tokens ya emitidos (siguen valiendo como mucho 15 min).
+- **Access token**: JWT firmado con HS256 y `JWT_SECRET`, vida de **15 min** (`expires_in: 900`), claims exactamente `sub` (account_id), `iat` y `exp`. Al validarlo solo se acepta HS256 (`WithValidMethods`; se rechazan `none`, HS384/HS512 aunque usen el secreto correcto, y cualquier algoritmo asimétrico), sin margen de reloj (`exp <= ahora` es caducado; un `iat` en el futuro se rechaza) y se exigen `sub`, `exp` e `iat`. **`sub` debe ser un UUID canónico** (Ruling 10): 36 caracteres, hexadecimal en **minúsculas**, guiones en 8-4-4-4-12, exactamente la forma de `id::text` de PostgreSQL. Las mayúsculas, llaves, `urn:uuid:`, espacios o cualquier otra cosa se rechazan como un token inválido más (401 en `RequireAuth`), aunque la firma sea correcta; así un `sub` raro nunca llega a una consulta SQL tipada. `IssueAccessToken` tampoco firma un `sub` que no sea canónico. Es *stateless*: no se consulta la base al validarlo, así que un baneo o un logout no invalida los access tokens ya emitidos (siguen valiendo como mucho 15 min); por eso `/v1/join` vuelve a mirar la cuenta en la base.
 - **Refresh token**: 32 bytes de `crypto/rand` en base64url sin relleno (43 caracteres), vida de **7 días** (`expires_at` = login + 7 días; vale mientras `ahora < expires_at`). En la base solo se guarda su **SHA-256** (`sessions.token_hash`, 32 bytes), nunca el token. Un texto que no tenga esa forma se rechaza sin consultar la base.
 - **Rotación**: cada `/v1/refresh` correcto revoca la sesión usada y crea otra con un refresh nuevo, en **una sola transacción** (`RotateSession`): de dos usos simultáneos del mismo refresh solo uno gana.
 - **Detección de reuso**: presentar un refresh ya **revocado** (porque se rotó o porque se cerró con logout) se trata como posible robo: `401` y se revocan **todas** las sesiones vivas de la cuenta (también la recién rotada), se registra un aviso y se audita `refresh_reuse_detected`. Perder la carrera de una rotación simultánea cuenta igual como reuso (un cliente que reenvía dos veces el mismo refresh pierde sus sesiones y debe volver a iniciar sesión). Un refresh **caducado** no dispara la revocación en bloque: solo da `401`.
@@ -209,7 +209,7 @@ Después del logout, usar ese refresh en `/v1/refresh` cuenta como reuso (revoca
 
 ### `RequireAuth`
 
-Middleware que se aplica **por ruta** (hoy solo `/v1/logout`; la Task 8 lo usará en `/v1/worlds` y `/v1/join`), nunca alrededor de todo el servidor: `/healthz` y el `404` siguen sin autenticación. Exige exactamente una cabecera `Authorization` con la forma `Bearer <token>` (esquema sin distinguir mayúsculas, un solo espacio). Si el token es válido deja el `account_id` en el contexto (`api.AccountIDFromContext`); si no (falta, otro esquema, basura, caducado, firma alterada, otro secreto, `alg: none`, un refresh en lugar de un access token…), responde `401 {"error":"unauthorized"}` con `WWW-Authenticate: Bearer`, sin leer el cuerpo.
+Middleware que se aplica **por ruta** (`/v1/logout`, `/v1/worlds` y `/v1/join`), nunca alrededor de todo el servidor: `/healthz` y el `404` siguen sin autenticación. Exige exactamente una cabecera `Authorization` con la forma `Bearer <token>` (esquema sin distinguir mayúsculas, un solo espacio). Si el token es válido deja el `account_id` en el contexto (`api.AccountIDFromContext`); si no (falta, otro esquema, basura, caducado, firma alterada, otro secreto, `alg: none`, un refresh en lugar de un access token…), responde `401 {"error":"unauthorized"}` con `WWW-Authenticate: Bearer`, sin leer el cuerpo. **Limitación conocida**: `RequireAuth` no consulta la base, así que no ve baneos ni cuentas borradas (un access token sigue valiendo hasta 15 min); solo `/v1/join` lo re-comprueba, porque es la ruta que da acceso al juego.
 
 ### Auditoría de sesiones
 
@@ -219,6 +219,7 @@ Middleware que se aplica **por ruta** (hoy solo `/v1/logout`; la Task 8 lo usar�
 | `login_fail` | usuario normalizado; si el usuario es inválido, el texto fijo `invalid` (nunca lo recibido, que podría ser enorme u hostil) | `reason` (`invalid_username`, `unknown_user`, `wrong_password`, `banned`), `ip` |
 | `refresh_reuse_detected` | usuario de la cuenta | `account_id`, `session_id` (la reutilizada), `revoked` (cuántas se revocaron), `ip` |
 | `logout` | usuario de la cuenta | `account_id`, `session_id` |
+| `join_ticket` | **account id** (uuid) de quien pide el ticket | `world_slug`, `world_id`, `expires_at` (unix), `has_character` (bool). **Nunca el ticket** |
 
 Nunca se guardan contraseñas, tokens ni hashes de tokens. Si la inserción en `audit_log` (o la actualización de `last_login`) falla, la operación sigue adelante y se registra un aviso sin secretos (misma política que el registro). Los registros del gateway tampoco contienen contraseñas, access tokens, refresh tokens ni sus hashes (lo comprueba `TestLoginNeverLogsSecrets`). Los `reason` de `login_fail` son internos: el cliente siempre ve el mismo `invalid_credentials`.
 
@@ -266,6 +267,121 @@ Dos limitadores sobre Redis (`internal/ratelimit`, `go-redis/v9`), ambos con **v
 - **Sin clave solo por usuario** (Ruling 9): un límite por usuario sin IP permitiría a cualquiera bloquear el login de una víctima a voluntad (bastaría con fallar 5 veces con su nombre). El *password spraying* desde muchas IP queda fuera de esta etapa (requiere defensas de infraestructura).
 - **`/healthz` no está exento**: el healthcheck de compose lo llama cada 5 s desde `127.0.0.1` dentro del contenedor = 12 peticiones/min, 5 veces por debajo del límite de 60, y ninguna otra petición llega con esa IP (las del equipo llegan con la de la pasarela de Docker). Eximirlo daría a cualquiera una ruta sin límite que además cuesta un `Ping` a PostgreSQL.
 
+### `GET /v1/worlds`
+
+Requiere `Authorization: Bearer <access token>` (`RequireAuth`; no re-comprueba el baneo). Solo le aplica el límite global por IP.
+
+| Respuesta | Cuándo |
+|---|---|
+| `200 [{"slug","name","pvp","max_players","engine_address"}, …]` | los mundos con `status = 'active'`, ordenados por `slug`; exactamente esos cinco campos. Sin mundos activos, `[]` (nunca `null`) |
+| `401 {"error":"unauthorized"}` | Bearer ausente o inválido |
+| `503 {"error":"unavailable"}` | PostgreSQL no responde |
+
+`engine_address` es `host:puerto` sin esquema (lo fija `make seed`). La API pública no expone el uuid del mundo: el cliente usa el `slug`.
+
+```sh
+curl -s http://127.0.0.1:8080/v1/worlds -H "Authorization: Bearer $ACCESS"
+# [{"slug":"valle-muerto","name":"Valle Muerto","pvp":false,"max_players":8,"engine_address":"127.0.0.1:7777"}]
+```
+
+### `POST /v1/join`
+
+Requiere Bearer (`RequireAuth`) y `Content-Type: application/json`; cuerpo `{"world_slug":"…"}`. Solo le aplica el límite global por IP. Orden: Bearer → Content-Type → JSON → sintaxis del slug → cuenta en la base → mundo → personaje.
+
+| Respuesta | Cuándo |
+|---|---|
+| `200 {"ticket":"…","expires_at":<unix>,"engine_address":"host:puerto"}` | ticket emitido; `Cache-Control: no-store`; audita `join_ticket` |
+| `401 {"error":"unauthorized"}` + `WWW-Authenticate: Bearer` | Bearer ausente o inválido; **o** la cuenta del token ya no existe o está **baneada** (respuesta idéntica, byte a byte, a un token inválido) |
+| `404 {"error":"unknown_world"}` | el slug no cumple `^[a-z0-9-]{1,64}$` (se responde **sin tocar la base**), no existe, o el mundo no está `active`. Las tres respuestas son idénticas |
+| `400 {"error":"bad_request"}` | cuerpo vacío, JSON inválido, `null`, campos desconocidos, tipo erróneo, datos detrás |
+| `413` / `415` / `503` | cuerpo > 4 KiB / falta `Content-Type: application/json` / PostgreSQL no responde |
+
+Decisiones:
+
+- **Baneo y cuenta borrada → 401, no 403** (Ruling 10): el access token sigue siendo criptográficamente válido hasta 15 min tras un baneo o un borrado, así que `/v1/join` vuelve a leer la cuenta (`AccountByID`). Se responde exactamente lo mismo que a un token inválido para no dar a un cliente baneado información distinta de "vuelve a iniciar sesión" (y el login le dará `invalid_credentials`). Un 403 aportaría poco y añadiría un caso más que el cliente tendría que tratar.
+- **Slug inválido → 404 `unknown_world`**, no 400: para el cliente "ese mundo no existe" es la única respuesta útil, y así un slug inválido, uno desconocido y uno inactivo no se distinguen. La comprobación es byte a byte (`a-z`, `0-9`, `-`, 1-64 bytes) y ocurre antes de cualquier consulta: mayúsculas, Unicode (incluido el signo Kelvin), espacios, `../`, NUL o 65 caracteres no llegan a la base.
+- **`expires_at` en segundos Unix** (entero), el mismo número que el `exp` firmado dentro del ticket: sin zonas horarias ni formatos que interpretar en el cliente C++.
+- **`chr`**: el uuid del personaje **vivo** de la cuenta en ese mundo (como mucho hay uno, por el índice único parcial), o `null` si no tiene ninguno (nunca entró, o su personaje murió). Los personajes muertos y los de otras cuentas u otros mundos no cuentan. **El personaje lo crea el motor en la primera entrada (fase I3)**, no el gateway.
+- **`max_players` no se comprueba aquí**: el gateway no sabe cuántos jugadores hay dentro de un mundo; lo decidirá el motor al admitir el ticket (fase I3).
+- El ticket **no es de un solo uso**: pedir otro no invalida el anterior; ambos valen hasta su `exp`.
+- Ni el ticket ni el secreto aparecen en los registros ni en `audit_log` (`TestJoinDoesNotLogTicket`).
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/v1/join -H "Authorization: Bearer $ACCESS" -H 'Content-Type: application/json' -d '{"world_slug":"valle-muerto"}'
+```
+
+### Ticket de entrada: formato y contrato con el motor C++
+
+Formato `cdda-join-ticket-v1` (paquete `internal/ticket`, `ticket.Sign` / `ticket.Verify`):
+
+```
+ticket      = payload_b64 "." sig_b64
+payload_b64 = base64url SIN relleno (RFC 4648 §5, alfabeto A-Z a-z 0-9 - _) de los bytes del payload
+sig_b64     = base64url SIN relleno de HMAC-SHA256(TICKET_SECRET, payload_b64)
+```
+
+- **La firma se calcula sobre el TEXTO ASCII `payload_b64` tal como viaja**, no sobre el JSON decodificado. El motor **nunca re-serializa**: toma los bytes de `payload_b64` recibidos, calcula el HMAC sobre ellos, lo compara y solo después decodifica e interpreta el payload. `TICKET_SECRET` se usa como bytes (los de la cadena de `infra/.env`, tal cual); el motor debe compartir exactamente ese valor.
+- **Payload estricto**: JSON compacto con orden fijo de campos; debe ajustarse **exactamente** a una de estas dos formas (cualquier otra cosa es `malformed`, aunque la firma sea válida):
+
+  ```
+  {"acc":"<uuid>","wld":"<uuid>","chr":null,"exp":<n>}
+  {"acc":"<uuid>","wld":"<uuid>","chr":"<uuid>","exp":<n>}
+  ```
+
+  `<uuid>` canónico (36 caracteres, hex en minúsculas, 8-4-4-4-12); `<n>` entero decimal sin signo y sin ceros a la izquierda (`0` o `[1-9][0-9]{0,18}`) que quepa en un `int64` con signo: segundos Unix. Sin espacios, saltos de línea, campos extra o repetidos, otro orden, escapes `\u`, `exp` como cadena, decimal (`60.0`) o con exponente. En la práctica el motor puede validarlo con una única expresión regular anclada: `^\{"acc":"(U)","wld":"(U)","chr":(null|"U"),"exp":(0|[1-9][0-9]{0,18})\}$` con `U = [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`.
+- **Orden de verificación** (el motor debe seguir el mismo para dar los mismos resultados que los vectores):
+  1. **Estructura** → `malformed`: longitud 1..1024 bytes, exactamente un `.`, ambas partes no vacías y solo con `[A-Za-z0-9_-]` (sin `=`, espacios, `\r`, `\n`, `+`, `/`).
+  2. **Firma** → `bad_signature`: `sig_b64` debe decodificar a exactamente 32 bytes e igualar, **en tiempo constante**, a `HMAC-SHA256(secret, payload_b64)`. Cualquier otra cosa en la parte de la firma (otra longitud, otro secreto, un byte cambiado, base64 no canónico) es `bad_signature`. **Nada del payload se interpreta antes de este paso.**
+  3. **Payload** → `malformed`: base64url estricto (bits sobrantes del último carácter a cero) y gramática exacta de arriba.
+  4. **Caducidad** → `expired`: `now_unix >= exp` (con `now_unix` = segundos Unix truncados). **`now == exp` ya está caducado.**
+  5. **Mundo** → `wrong_world`: `wld` distinto (comparación exacta de cadenas) del uuid del mundo que sirve el motor.
+- **Vida: 60 s** desde la emisión (`exp = ahora_gateway + 60`). **No es de un solo uso**: el mismo ticket puede presentarse varias veces hasta `exp` (aceptado en esta etapa; el motor puede añadir su propia protección, p. ej. una sesión por cuenta).
+- **Desfase de reloj**: el gateway pone `exp` con su reloj y el motor lo compara con el suyo. Si el reloj del motor va adelantado *d* segundos, el ticket vive 60 − *d* s (con *d* ≥ 60 nunca vale); si va atrasado, vive 60 + *d* s. Los relojes deben sincronizarse (NTP); en local comparten el reloj del equipo. No hay margen (`leeway`) a propósito.
+- Un ticket legítimo mide unos 200-250 bytes (203 con `chr` null y 248 con `chr`, para un `exp` de 10 dígitos); nunca contiene `=`, espacios ni saltos de línea. Errores distinguibles en Go con `errors.Is`: `ticket.ErrMalformed`, `ErrBadSignature`, `ErrExpired`, `ErrWrongWorld` (`ticket.Reason(err)` da los nombres cortos `malformed`, `bad_signature`, `expired`, `wrong_world`; `ok` si no hay error). Ningún error incluye el ticket ni el secreto.
+- `TestSignDeterministicFieldOrder` fija los bytes exactos del payload y el ticket completo para una entrada conocida; el ticket esperado se calculó **fuera de Go** con `openssl dgst -sha256 -hmac` (protege el contrato entre lenguajes).
+
+### Vectores de prueba (`infra/gateway/testdata/ticket_vectors.json`)
+
+Archivo pensado para que las pruebas del motor C++ (I3) lo lean **sin cambios**. Lo genera el propio código de forma determinista y `TestVectorsFileUpToDate` falla si el archivo commiteado no es byte a byte lo que genera el código; `TestVectorsFile` lo lee como lo hará el motor y comprueba cada caso contra `Verify`. Regenerarlo:
+
+```sh
+make -C infra vectors   # go test ./internal/ticket -run TestVectorsFileUpToDate -update dentro de Docker
+```
+
+Esquema (JSON, UTF-8):
+
+| Campo | Tipo | Significado |
+|---|---|---|
+| `format` | cadena | `cdda-join-ticket-v1` |
+| `note` | cadena | descripción en inglés; recuerda que el secreto es solo de prueba |
+| `secret` | cadena | secreto **SOLO DE PRUEBA**, público (`TEST-ONLY-ticket-secret-NEVER-use-in-production-…`, ≥ 32 caracteres); se usan sus bytes UTF-8 como clave HMAC. **Nunca** usarlo en un `.env` |
+| `now` | entero | el `now` (segundos Unix) con el que verificar **todos** los casos |
+| `lifetime_seconds` | entero | 60 |
+| `max_ticket_bytes` | entero | 1024 |
+| `expect_values` | array de cadenas | vocabulario: `ok`, `malformed`, `bad_signature`, `expired`, `wrong_world` |
+| `cases[].name` | cadena | nombre único del caso |
+| `cases[].ticket` | cadena | el ticket **byte a byte** (sin recortar: algunos casos llevan `\n` o espacios a propósito) |
+| `cases[].want_world` | cadena | el uuid de mundo que pasa el verificador (algunos casos lo ponen en mayúsculas a propósito) |
+| `cases[].expect` | cadena | resultado esperado (uno de `expect_values`) |
+| `cases[].payload` | objeto, solo si `expect = ok` | `{"acc","wld","chr" (null o uuid),"exp"}` que debe devolver la verificación |
+
+Incluye, entre otros: válido con `chr`, válido con `chr` null, válido a 1 s de caducar, caducado justo en `exp`, caducado, otro mundo, caducado **y** de otro mundo (gana `expired`), firma con un byte alterado, otro secreto, payload alterado con la firma vieja, firma truncada, basura con firma mala (gana `bad_signature`), y malformados: vacío, sin punto, dos puntos, partes vacías, carácter no base64url, relleno `=` en firma y en payload, salto de línea final e interno, espacio, base64 no canónico, demasiado largo, y payloads **con firma válida** que no cumplen la gramática (JSON roto, campo extra, otro orden, espacios, uuid en mayúsculas, `exp` cadena/decimal/negativo, `acc` null, falta `chr`).
+
+### `gateway verify-ticket`
+
+Subcomando del mismo binario, oráculo para el e2e y para el motor:
+
+```sh
+printf '%s\n' "$TICKET" | docker compose -f infra/docker-compose.yml run --rm -T --no-deps gateway verify-ticket --world <uuid-del-mundo>
+# OK acc=<uuid> wld=<uuid> chr=<uuid|null> exp=<unix>      (código de salida 0)
+# FAIL expired                                             (código de salida 1)
+```
+
+- Lee **un** ticket de stdin; quita como mucho **un** salto de línea final (`\n` o `\r\n`), nada más (dos saltos o un espacio final → `FAIL malformed`). Lee como mucho 1027 bytes.
+- `--world` (o `-world`) es obligatorio y debe ser un uuid canónico; el uuid se obtiene con `psql` (`select id from worlds where slug='valle-muerto'`), porque la API pública solo expone el slug.
+- Usa **solo** `TICKET_SECRET` del entorno (≥ 32 caracteres) y el reloj del sistema. Se despacha al principio del programa, antes de leer el resto de la configuración: no necesita `DATABASE_URL` ni `REDIS_URL` y **no toca PostgreSQL ni Redis** (`--no-deps` evita además que compose arranque dependencias).
+- Imprime una sola línea en stdout: `OK …` (salida 0) o `FAIL <malformed|bad_signature|expired|wrong_world>`, `FAIL usage: verify-ticket --world <uuid> < ticket` o `FAIL config: TICKET_SECRET missing or shorter than 32 characters` (salida 1). **Nunca** imprime el ticket ni el secreto.
+
 ## Verificación manual
 
 ```sh
@@ -291,3 +407,4 @@ Sin contraseña Redis responde `NOAUTH Authentication required.`
 - La contraseña de Redis es visible en la línea de comandos del contenedor (`docker inspect`): limitación aceptada en desarrollo local.
 - Límite de peticiones en Redis (60/min por IP en todas las rutas; 5 intentos de login/min por IP y usuario); si Redis falla, el gateway responde 503 (falla cerrado). Ver «Límite de peticiones».
 - Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).
+- Tickets de entrada firmados con HMAC-SHA256 y `TICKET_SECRET`, vida de 60 s, **no** de un solo uso: quien intercepte un ticket (sin TLS) puede entrar con él hasta que caduque. Nunca se registran ni se auditan.

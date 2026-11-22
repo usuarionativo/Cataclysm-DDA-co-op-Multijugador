@@ -62,6 +62,20 @@ type Store interface {
 	RevokeSession(ctx context.Context, sessionID string) (bool, error)
 	// RevokeAllSessions revoca todas las sesiones vivas de la cuenta y devuelve cuántas.
 	RevokeAllSessions(ctx context.Context, accountID string) (int64, error)
+
+	// --- Task 8: mundos y ticket de entrada ---
+
+	// AccountByID busca la cuenta por id (UUID canónico); store.ErrNotFound si
+	// no existe. /v1/join la usa para re-comprobar existencia y baneo.
+	AccountByID(ctx context.Context, id string) (store.Account, error)
+	// ListWorlds devuelve solo los mundos 'active', ordenados por slug.
+	ListWorlds(ctx context.Context) ([]store.World, error)
+	// WorldBySlug devuelve el mundo sea cual sea su status; store.ErrNotFound
+	// si no existe.
+	WorldBySlug(ctx context.Context, slug string) (store.World, error)
+	// AliveCharacter devuelve el id del personaje vivo de la cuenta en el
+	// mundo; store.ErrNotFound si no tiene.
+	AliveCharacter(ctx context.Context, accountID, worldID string) (string, error)
 }
 
 // RateLimiter cuenta un intento con esa clave y decide si cabe en el límite
@@ -186,6 +200,9 @@ type Server struct {
 	decoyHash string
 	// jwtSecret es cfg.JWTSecret como bytes (firma de los access tokens).
 	jwtSecret []byte
+	// ticketSecret es cfg.TicketSecret como bytes (firma de los tickets de
+	// entrada; el motor C++ comparte este secreto).
+	ticketSecret []byte
 }
 
 // NewServer construye el handler con todas las rutas y middlewares.
@@ -198,6 +215,7 @@ func NewServer(cfg config.Config, st Store, rl RateLimiter, now func() time.Time
 		argonSem:       make(chan struct{}, maxConcurrentArgon()),
 		argonWait:      argonWaitTimeout,
 		jwtSecret:      []byte(cfg.JWTSecret),
+		ticketSecret:   []byte(cfg.TicketSecret),
 	}
 	s.decoyHash = mustDecoyHash(s.hashPassword)
 
@@ -213,6 +231,10 @@ func NewServer(cfg config.Config, st Store, rl RateLimiter, now func() time.Time
 	mux.Handle("POST /v1/login", requireJSON(http.HandlerFunc(s.handleLogin)))
 	mux.Handle("POST /v1/refresh", requireJSON(http.HandlerFunc(s.handleRefresh)))
 	mux.Handle("POST /v1/logout", s.RequireAuth(requireJSON(http.HandlerFunc(s.handleLogout))))
+	// Task 8: solo el límite global por IP; /v1/join además re-comprueba en la
+	// base que la cuenta existe y no está baneada (worlds.go).
+	mux.Handle("GET /v1/worlds", s.RequireAuth(http.HandlerFunc(s.handleWorlds)))
+	mux.Handle("POST /v1/join", s.RequireAuth(requireJSON(http.HandlerFunc(s.handleJoin))))
 	mux.HandleFunc("/", handleNotFound)
 
 	// Orden: el recover es el más externo; después el límite global por IP

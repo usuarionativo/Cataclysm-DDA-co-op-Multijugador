@@ -46,6 +46,12 @@ func newRedisClient(url string) (*redis.Client, error) {
 }
 
 func run() int {
+	// Subcomando sin servidor: va ANTES de config.Load, porque solo necesita
+	// TICKET_SECRET (no DATABASE_URL, REDIS_URL, ...) y no toca la base ni Redis.
+	if len(os.Args) > 1 && os.Args[1] == "verify-ticket" {
+		return runVerifyTicket(os.Args[2:], os.Stdin, os.Stdout, os.Getenv, time.Now())
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
 

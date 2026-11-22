@@ -231,6 +231,96 @@ func (s *Store) RevokeAllSessions(ctx context.Context, accountID string) (int64,
 	return tag.RowsAffected(), nil
 }
 
+// AccountByID busca una cuenta por su id (el llamador pasa un UUID canónico,
+// p. ej. el sub ya validado del access token). ErrNotFound si no existe.
+func (s *Store) AccountByID(ctx context.Context, id string) (Account, error) {
+	var a Account
+	err := s.pool.QueryRow(ctx,
+		`select id::text, username, password_hash, role, banned, created_at, last_login
+		   from accounts where id = $1`, id).
+		Scan(&a.ID, &a.Username, &a.PasswordHash, &a.Role, &a.Banned, &a.CreatedAt, &a.LastLogin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, fmt.Errorf("store: leer cuenta: %w", err)
+	}
+	return a, nil
+}
+
+// --- Mundos y personajes (Task 8) ---------------------------------------------
+
+// World es una fila de worlds (solo lo que el gateway usa). EngineAddress es
+// host:puerto sin esquema.
+type World struct {
+	ID            string
+	Slug          string
+	Name          string
+	EngineAddress string
+	PVP           bool
+	MaxPlayers    int
+	Status        string
+}
+
+const selectWorld = `select id::text, slug, name, engine_address, pvp, max_players, status from worlds`
+
+func scanWorld(row pgx.Row) (World, error) {
+	var w World
+	err := row.Scan(&w.ID, &w.Slug, &w.Name, &w.EngineAddress, &w.PVP, &w.MaxPlayers, &w.Status)
+	return w, err
+}
+
+// ListWorlds devuelve los mundos con status 'active' ordenados por slug.
+func (s *Store) ListWorlds(ctx context.Context) ([]World, error) {
+	rows, err := s.pool.Query(ctx, selectWorld+` where status = 'active' order by slug`)
+	if err != nil {
+		return nil, fmt.Errorf("store: listar mundos: %w", err)
+	}
+	defer rows.Close()
+	var out []World
+	for rows.Next() {
+		w, err := scanWorld(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: listar mundos: %w", err)
+		}
+		out = append(out, w)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: listar mundos: %w", err)
+	}
+	return out, nil
+}
+
+// WorldBySlug devuelve el mundo con ese slug SEA CUAL SEA su status (decidir
+// es cosa del llamador). ErrNotFound si no existe.
+func (s *Store) WorldBySlug(ctx context.Context, slug string) (World, error) {
+	w, err := scanWorld(s.pool.QueryRow(ctx, selectWorld+` where slug = $1`, slug))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return World{}, ErrNotFound
+	}
+	if err != nil {
+		return World{}, fmt.Errorf("store: leer mundo: %w", err)
+	}
+	return w, nil
+}
+
+// AliveCharacter devuelve el id del personaje vivo de la cuenta en ese mundo
+// (como mucho hay uno: índice único parcial characters_one_alive_uidx).
+// ErrNotFound si no tiene ninguno vivo.
+func (s *Store) AliveCharacter(ctx context.Context, accountID, worldID string) (string, error) {
+	var id string
+	err := s.pool.QueryRow(ctx,
+		`select id::text from characters where account_id = $1 and world_id = $2 and status = 'alive'`,
+		accountID, worldID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: leer personaje: %w", err)
+	}
+	return id, nil
+}
+
 // Close cierra el pool y espera a que se devuelvan las conexiones.
 func (s *Store) Close() {
 	s.pool.Close()

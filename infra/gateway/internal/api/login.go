@@ -46,12 +46,19 @@ func (s *Server) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, ok := s.bearerAccount(r)
 		if !ok {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+			writeUnauthorized(w)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), accountIDKey{}, id)))
 	})
+}
+
+// writeUnauthorized es la respuesta única de "no autenticado": 401
+// {"error":"unauthorized"} con WWW-Authenticate: Bearer. La usan RequireAuth y
+// /v1/join (cuenta borrada o baneada), para que ambos casos sean idénticos.
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeError(w, http.StatusUnauthorized, "unauthorized")
 }
 
 // bearerAccount valida la cabecera Authorization: exactamente una, esquema

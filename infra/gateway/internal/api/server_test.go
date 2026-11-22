@@ -37,6 +37,16 @@ type fakeStore struct {
 	sessionErr error // CreateSession / RotateSession
 	touchErr   error
 	nextID     int
+
+	// Task 8: mundos y personajes en memoria (métodos en worlds_test.go).
+	worlds       []store.World
+	chars        []fakeChar
+	worldErr     error // ListWorlds / WorldBySlug
+	charErr      error // AliveCharacter
+	accountIDErr error // AccountByID
+	worldLookups int   // llamadas a ListWorlds + WorldBySlug
+	charLookups  int   // llamadas a AliveCharacter
+	accIDLookups int   // llamadas a AccountByID
 }
 
 // addAccount añade una cuenta al doble y devuelve su id.
