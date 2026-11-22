@@ -574,6 +574,109 @@ func TestRegisterWrongMethod(t *testing.T) {
 	assertJSON(t, rec, http.StatusNotFound, `{"error":"not_found"}`)
 }
 
+// La espera por el semáforo tiene su propio límite: con el único hueco ocupado,
+// la 2.ª petición recibe 503 al vencer argonWait SIN llamar al hasher ni al
+// store; al liberar la 1.ª, esta termina con 201. Plazos acotados: la prueba
+// no puede colgar make test.
+func TestRegisterArgonWaitTimeout(t *testing.T) {
+	st := &fakeStore{}
+	s := newTestServer(st)
+	s.argonSem = make(chan struct{}, 1)
+	s.argonWait = 50 * time.Millisecond
+
+	var hashCalls atomic.Int64
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release) // si la prueba falla a medias, no deja goroutines bloqueadas
+	s.hashPassword = func(pw string) (string, error) {
+		hashCalls.Add(1)
+		<-unblock
+		return "$argon2id$bloqueante", nil
+	}
+
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- postRegister(t, s, registerBody(t, "primero_1", "contraseña valida")) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for hashCalls.Load() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("la 1.ª petición no llegó al hasher en 2 s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	second := make(chan *httptest.ResponseRecorder, 1)
+	start := time.Now()
+	go func() { second <- postRegister(t, s, registerBody(t, "segundo_1", "contraseña valida")) }()
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("la 2.ª petición sigue esperando el semáforo tras 2 s: la espera no tiene límite")
+	}
+	if waited := time.Since(start); waited < s.argonWait {
+		t.Fatalf("la 2.ª petición respondió en %v, antes del límite de espera %v", waited, s.argonWait)
+	}
+	assertJSON(t, rec, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
+	if ra := rec.Header().Get("Retry-After"); ra != "1" {
+		t.Fatalf("Retry-After = %q, se esperaba \"1\"", ra)
+	}
+	if n := hashCalls.Load(); n != 1 {
+		t.Fatalf("hasher llamado %d veces; la 2.ª petición no debía hashear", n)
+	}
+	st.mu.Lock()
+	creates := len(st.creates)
+	st.mu.Unlock()
+	if creates != 0 {
+		t.Fatalf("CreateAccount llamado %d veces antes de liberar la 1.ª", creates)
+	}
+
+	release()
+	select {
+	case rec = <-first:
+	case <-time.After(2 * time.Second):
+		t.Fatal("la 1.ª petición no terminó tras liberar el hasher")
+	}
+	accountID(t, rec)
+	if len(st.creates) != 1 || st.creates[0] != "primero_1" {
+		t.Fatalf("CreateAccount recibió %v; se esperaba solo primero_1", st.creates)
+	}
+	if len(s.argonSem) != 0 {
+		t.Fatalf("quedan %d huecos del semáforo sin liberar", len(s.argonSem))
+	}
+}
+
+// Con el contexto ya cancelado (el cliente se fue) y huecos libres, NO se
+// hashea ni se toca el store. Se repite: sin la comprobación tras adquirir, el
+// select de Go elegiría al azar entre el hueco libre y ctx.Done().
+func TestRegisterCanceledContextDoesNotHash(t *testing.T) {
+	st := &fakeStore{}
+	s := newTestServer(st)
+	var hashCalls atomic.Int64
+	s.hashPassword = func(pw string) (string, error) {
+		hashCalls.Add(1)
+		return "$argon2id$x", nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 50; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/register",
+			strings.NewReader(registerBody(t, "cancelado_1", "contraseña valida"))).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		assertJSON(t, rec, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
+	}
+	if n := hashCalls.Load(); n != 0 {
+		t.Fatalf("hasher llamado %d veces con el contexto cancelado", n)
+	}
+	if len(st.creates) != 0 || len(st.audits) != 0 {
+		t.Fatalf("store tocado con el contexto cancelado: %v / %v", st.creates, st.audits)
+	}
+	if len(s.argonSem) != 0 {
+		t.Fatalf("quedan %d huecos del semáforo sin liberar", len(s.argonSem))
+	}
+}
+
 // El semáforo limita las operaciones argon2 simultáneas a cap(argonSem), aunque
 // lleguen muchas más peticiones a la vez.
 func TestHashConcurrencyLimited(t *testing.T) {

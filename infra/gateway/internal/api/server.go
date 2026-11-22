@@ -58,6 +58,9 @@ type Server struct {
 	// argonSem limita las operaciones argon2id simultáneas (cada una reserva
 	// 64 MiB): capacidad maxConcurrentArgon().
 	argonSem chan struct{}
+	// argonWait es lo máximo que una petición espera un hueco de argonSem antes
+	// de recibir 503 (argonWaitTimeout en producción; las pruebas lo acortan).
+	argonWait time.Duration
 }
 
 // NewServer construye el handler con todas las rutas y middlewares.
@@ -68,6 +71,7 @@ func NewServer(cfg config.Config, st Store, rl RateLimiter, now func() time.Time
 		hashPassword:   auth.HashPassword,
 		verifyPassword: auth.VerifyPassword,
 		argonSem:       make(chan struct{}, maxConcurrentArgon()),
+		argonWait:      argonWaitTimeout,
 	}
 
 	mux := http.NewServeMux()

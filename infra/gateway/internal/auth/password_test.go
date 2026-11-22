@@ -104,9 +104,11 @@ func TestVerifyMalformedHash(t *testing.T) {
 		"truncado a medias":        good[:len(good)/2],
 		"campo de más":             good + "$extra",
 		"m enorme":                 join("", "argon2id", "v=19", "m=4294967295,t=1,p=4", salt, key),
-		"m sobre el máximo":        join("", "argon2id", "v=19", "m=262145,t=1,p=4", salt, key),
+		"m sobre el máximo":        join("", "argon2id", "v=19", "m=131073,t=1,p=4", salt, key),
 		"m desbordado":             join("", "argon2id", "v=19", "m=99999999999999999999,t=1,p=4", salt, key),
 		"t enorme":                 join("", "argon2id", "v=19", "m=65536,t=4294967295,p=4", salt, key),
+		"t sobre el máximo":        join("", "argon2id", "v=19", "m=65536,t=4,p=4", salt, key),
+		"sal enorme":               join("", "argon2id", "v=19", "m=65536,t=1,p=4", strings.Repeat("A", 4000), key),
 		"t cero":                   join("", "argon2id", "v=19", "m=65536,t=0,p=4", salt, key),
 		"p cero":                   join("", "argon2id", "v=19", "m=65536,t=1,p=0", salt, key),
 		"p enorme":                 join("", "argon2id", "v=19", "m=65536,t=1,p=255", salt, key),
@@ -155,6 +157,20 @@ func TestVerifyUsesParamsFromHash(t *testing.T) {
 	ok, err = VerifyPassword("otra-cosa", phc)
 	if err != nil || ok {
 		t.Fatalf("contraseña errónea con parámetros propios = %v, %v", ok, err)
+	}
+}
+
+// Los topes del parser son inclusivos: m=131072 (128 MiB) y t=3 se aceptan.
+func TestVerifyAcceptsParamLimits(t *testing.T) {
+	salt := []byte("0123456789abcdef")
+	for _, phc := range []string{
+		hashWithParams("limite", salt, 1, 128*1024, 4, 32),
+		hashWithParams("limite", salt, 3, 8*1024, 1, 32),
+	} {
+		ok, err := VerifyPassword("limite", phc)
+		if err != nil || !ok {
+			t.Fatalf("VerifyPassword(%q) = %v, %v; se esperaba true en el límite", phc[:32], ok, err)
+		}
 	}
 }
 

@@ -17,6 +17,10 @@ import (
 // maxArgonOps es el tope absoluto de operaciones argon2id simultáneas.
 const maxArgonOps = 4
 
+// argonWaitTimeout: lo máximo que una petición espera turno de argon2 antes de
+// recibir 503 unavailable (con Retry-After: 1).
+const argonWaitTimeout = 3 * time.Second
+
 // auditTimeout limita la escritura del evento de auditoría.
 const auditTimeout = 3 * time.Second
 
@@ -35,14 +39,29 @@ func maxConcurrentArgon() int {
 	return n
 }
 
-// acquireArgon espera un hueco en argonSem o a que se cancele la petición.
+// errArgonUnavailable: no hubo turno de argon2 a tiempo (cola llena durante
+// argonWait) o el cliente ya se fue. El handler responde 503 unavailable.
+var errArgonUnavailable = errors.New("api: sin turno de argon2")
+
+// acquireArgon espera un hueco en argonSem como mucho s.argonWait. Ojo: en
+// net/http r.Context() solo se cancela si el cliente se desconecta (ni
+// WriteTimeout ni ReadTimeout lo cancelan una vez leído el cuerpo), por eso
+// la espera lleva su propio plazo. Tras adquirir se vuelve a mirar el
+// contexto: si ya estaba cancelado y había hueco, select elige rama al azar.
 func (s *Server) acquireArgon(ctx context.Context) (release func(), err error) {
+	wctx, cancel := context.WithTimeout(ctx, s.argonWait)
+	defer cancel()
 	select {
 	case s.argonSem <- struct{}{}:
-		return func() { <-s.argonSem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-wctx.Done():
+		return nil, errArgonUnavailable
 	}
+	release = func() { <-s.argonSem }
+	if wctx.Err() != nil {
+		release()
+		return nil, errArgonUnavailable
+	}
+	return release, nil
 }
 
 // hash calcula el hash de pw con s.hashPassword respetando el semáforo.
@@ -134,13 +153,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	phc, err := s.hash(ctx, req.Password)
 	if err != nil {
-		if ctx.Err() != nil {
-			// El cliente se fue o venció el plazo esperando turno de argon2.
+		if errors.Is(err, errArgonUnavailable) {
+			// Cola de argon2 llena durante argonWait, o el cliente se fue.
+			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusServiceUnavailable, "unavailable")
 			return
 		}
 		slog.Error("registro: no se pudo calcular el hash", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	// Si el cliente se fue durante el hash, no crear una cuenta que no sabrá
+	// que existe (su reintento daría 409).
+	if ctx.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
 

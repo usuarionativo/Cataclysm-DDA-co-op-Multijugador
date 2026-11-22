@@ -29,8 +29,8 @@ const (
 // que una verificación reserve memoria o CPU desmesuradas ni que argon2 entre
 // en pánico (t=0 o p=0).
 const (
-	maxMemoryKiB = 256 * 1024 // 256 MiB
-	maxTime      = 10
+	maxMemoryKiB = 128 * 1024 // 128 MiB (producción usa 64 MiB)
+	maxTime      = 3          // producción usa 1
 	maxThreads   = 16
 	minSaltLen   = 8
 	maxSaltLen   = 64
@@ -103,11 +103,14 @@ func parsePHC(s string) (phcHash, error) {
 	if !ok1 || !ok2 || !ok3 || t < 1 || p < 1 || m < 8*p {
 		return ph, ErrMalformedHash
 	}
+	// Longitudes codificadas antes de decodificar: no reservar por campos enormes.
+	if len(parts[4]) > b64.EncodedLen(maxSaltLen) {
+		return ph, ErrMalformedHash
+	}
 	salt, err := b64.DecodeString(parts[4])
 	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
 		return ph, ErrMalformedHash
 	}
-	// Comprobar la longitud codificada antes de decodificar: no reservar por un hash enorme.
 	if len(parts[5]) > b64.EncodedLen(maxKeyLen) {
 		return ph, ErrMalformedHash
 	}
