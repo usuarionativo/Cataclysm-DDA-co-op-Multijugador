@@ -51,7 +51,7 @@ expect_fail() {
 expect_val()  { local got; got="$(val "$2")"; if [ "$got" = "$3" ]; then echo "OK $1"; else echo "FAIL $1 (esperado '$3', obtenido '$got')"; FAILS=$((FAILS+1)); fi; }
 
 cleanup() {
-  sql "delete from characters where name like 'st_${SFX}%'; delete from sessions where user_agent = 'st_${SFX}'; delete from accounts where lower(username) like 'st_${SFX}%'; delete from worlds where slug like 'st_${SFX}%';"
+  sql "delete from characters where name like 'st_${SFX}%'; delete from sessions where user_agent = 'st_${SFX}'; delete from accounts where lower(username) like 'st_${SFX}%'; delete from worlds where slug like 'st_${SFX}%'; update worlds set engine_address='127.0.0.1:7777' where slug='valle-muerto' and engine_address <> '127.0.0.1:7777';"
 }
 trap cleanup EXIT
 
@@ -94,6 +94,64 @@ expect_val  session_cascade_deleted "select count(*) from sessions where user_ag
 expect_ok   world_clock_insert "insert into worlds(slug,name,engine_address) values ('st_${SFX}_w2','w2','e:2'); insert into world_clock(world_id) select id from worlds where slug='st_${SFX}_w2'"
 expect_ok   world_delete_cascades_clock "delete from worlds where slug='st_${SFX}_w2'"
 expect_val  world_clock_cascade_deleted "select count(*) from world_clock wc where not exists (select 1 from worlds w where w.id=wc.world_id)" 0
+
+# 8. mundo por defecto (migracion 000002)
+expect_val  default_world_single "select count(*) from worlds where slug='valle-muerto'" 1
+expect_val  default_world_fields "select name||'|'||engine_address||'|'||pvp||'|'||max_players||'|'||status from worlds where slug='valle-muerto' and engine_address='127.0.0.1:7777'" 'Valle Muerto|127.0.0.1:7777|false|8|active'
+expect_val  default_world_clock  "select current_turn from world_clock where world_id=(select id from worlds where slug='valle-muerto')" 0
+
+# 9. idempotencia: ejecutar DIRECTAMENTE el up dos veces (sin migrate) no cambia el numero de filas
+cnt() { val "select (select count(*) from worlds)||'/'||(select count(*) from world_clock)"; }
+run_seed_sql() { "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$HERE/../migrations/000002_default_world.up.sql" >/dev/null 2>&1; }
+BEFORE="$(cnt)"
+if run_seed_sql && run_seed_sql; then AFTER="$(cnt)"; else AFTER="la ejecucion directa fallo"; fi
+if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then echo "OK seed_up_idempotent_direct ($BEFORE)"; else echo "FAIL seed_up_idempotent_direct (antes '$BEFORE', despues '$AFTER')"; FAILS=$((FAILS+1)); fi
+# sin "on conflict" el segundo insert fallaria con 23505 en worlds_slug_key
+expect_fail seed_duplicate_without_on_conflict 23505 worlds_slug_key "insert into worlds(slug,name,engine_address) values ('valle-muerto','x','x:1')"
+
+# 10. make seed / db/seed.sh: validacion ANTES de tocar nada
+SEEDSH="$HERE/../seed.sh"
+addr_now() { val "select engine_address from worlds where slug='valle-muerto'"; }
+seed_rejects() {  # <nombre> <valor>: debe salir con codigo != 0 y dejar la direccion intacta
+  local before after rc
+  before="$(addr_now)"
+  ENGINE_ADDRESS="$2" bash "$SEEDSH" >/dev/null 2>&1; rc=$?
+  after="$(addr_now)"
+  if [ "$rc" -ne 0 ] && [ "$before" = "$after" ] && [ -n "$before" ]; then echo "OK $1"; else echo "FAIL $1 (rc=$rc, antes '$before', despues '$after')"; FAILS=$((FAILS+1)); fi
+}
+seed_rejects seed_rejects_empty        ""
+seed_rejects seed_rejects_no_colon     "bad"
+seed_rejects seed_rejects_bad_chars    "ho st:77"
+seed_rejects seed_rejects_empty_host   ":7777"
+seed_rejects seed_rejects_port_70000   "127.0.0.1:70000"
+seed_rejects seed_rejects_port_0       "127.0.0.1:0"
+seed_rejects seed_rejects_injection    "x'; drop table worlds; --:1"
+expect_val  worlds_table_survives_injection "select count(*) from worlds where slug='valle-muerto'" 1
+if ENGINE_ADDRESS="10.1.2.3:9999" bash "$SEEDSH" >/dev/null 2>&1; then
+  expect_val seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
+else echo "FAIL seed_changes_address (seed.sh fallo)"; FAILS=$((FAILS+1)); fi
+if ENGINE_ADDRESS="127.0.0.1:7777" bash "$SEEDSH" >/dev/null 2>&1; then
+  expect_val seed_restores_default "select engine_address from worlds where slug='valle-muerto'" "127.0.0.1:7777"
+else echo "FAIL seed_restores_default (seed.sh fallo)"; FAILS=$((FAILS+1)); fi
+# mismo recorrido a traves de "make seed" (si hay make en el PATH; en MSYS2: export PATH=$PATH:/c/msys64/usr/bin)
+if command -v make >/dev/null 2>&1; then
+  MKDIR="$HERE/../.."
+  make -C "$MKDIR" seed ENGINE_ADDRESS="10.1.2.3:9999" >/dev/null 2>&1
+  expect_val make_seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
+  make -C "$MKDIR" seed ENGINE_ADDRESS="x'; drop table worlds; --:1" >/dev/null 2>&1; rc=$?
+  if [ "$rc" -ne 0 ]; then echo "OK make_seed_rejects_injection"; else echo "FAIL make_seed_rejects_injection (rc=0)"; FAILS=$((FAILS+1)); fi
+  expect_val make_seed_injection_untouched "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
+  make -C "$MKDIR" seed ENGINE_ADDRESS="127.0.0.1:7777" >/dev/null 2>&1
+  expect_val make_seed_restores_default "select engine_address from worlds where slug='valle-muerto'" "127.0.0.1:7777"
+else
+  echo "FAIL make_seed (make no esta en el PATH)"; FAILS=$((FAILS+1))
+fi
+# el camino psql (-v addr + :'addr' por stdin) NO ejecuta una cadena maliciosa: se guarda como texto literal
+EVIL="x'; drop table worlds; --:1"
+printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'st_${SFX}_w';" \
+  | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$EVIL" >/dev/null 2>&1
+expect_val  psql_variable_keeps_injection_literal "select count(*) from worlds where slug='st_${SFX}_w' and engine_address = \$\$x'; drop table worlds; --:1\$\$" 1
+expect_val  psql_variable_worlds_still_exist "select to_regclass('public.worlds') is not null" t
 
 if [ "$FAILS" -ne 0 ]; then echo "RESULTADO: $FAILS comprobaciones FAIL"; exit 1; fi
 echo "RESULTADO: todo OK"

@@ -60,7 +60,7 @@ make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BOR
 make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
 ```
 
-`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. Con la migración actual, `down 1` elimina todo el esquema y sus datos.
+`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000002` aplicada borra el mundo por defecto; la siguiente vez (`000001`) elimina todo el esquema y sus datos.
 
 `infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir, así que se puede repetir. Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen.
 
@@ -72,6 +72,19 @@ Reglas de borrado:
 - `sessions.account_id` y `world_clock.world_id`: `on delete cascade` (datos derivados).
 - Un solo personaje vivo por cuenta y mundo (índice único parcial `where status='alive'`); puede haber varios muertos. `username` es único sin distinguir mayúsculas (`lower(username)`).
 - `gen_random_uuid()` es nativo de PostgreSQL 13+: no hace falta `pgcrypto`.
+
+## Mundo por defecto
+
+La migración `000002_default_world` crea el mundo `valle-muerto` (nombre "Valle Muerto", `engine_address` `127.0.0.1:7777`, `pvp` false, `max_players` 8, `status` `active`) y su fila en `world_clock` con `current_turn` 0. El `up` usa `on conflict ... do nothing`: ejecutarlo varias veces (incluso directamente con `psql`, sin `migrate`) no duplica filas ni falla.
+
+```sh
+make -C infra seed ENGINE_ADDRESS=host:puerto   # actualiza worlds.engine_address de 'valle-muerto'
+make -C infra seed ENGINE_ADDRESS=127.0.0.1:7777   # restaura el valor por defecto
+```
+
+`make seed` valida la dirección ANTES de ejecutar nada: debe cumplir `^[A-Za-z0-9._-]+:[0-9]{1,5}$` (host no vacío con letras, dígitos, `.`, `_`, `-`) y el puerto debe estar entre 1 y 65535. Si no, imprime un error en español, sale con código distinto de cero y no toca la base. El valor se pasa a `psql` como variable (`-v addr=...`, usada como `:'addr'`), nunca concatenado en el SQL, y el `Makefile` lo entrega al script `infra/db/seed.sh` como argumento entrecomillado del shell; una cadena como `x'; drop table worlds; --:1` se rechaza en la validación y, aunque llegara a `psql`, se guardaría como texto literal (ambas cosas están en `schema_test.sh`). Si el mundo `valle-muerto` no existe (migraciones no aplicadas) el script falla con un mensaje claro.
+
+El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay personajes en ese mundo, `characters.world_id` es `on delete restrict`: el `delete` falla (23503), la transacción se revierte (el mundo, su reloj y los personajes siguen intactos) y `make migrate-down` termina con error. Efecto secundario de `golang-migrate`: la migración queda marcada como "dirty"; tras comprobar que no se perdió nada, hay que limpiarlo con `migrate ... force 2` (la versión que sigue aplicada) antes de volver a usar `migrate`. Para revertir todo el esquema hay que ejecutar `make migrate-down CONFIRM=yes` dos veces (cada vez deshace solo la última migración).
 
 ## Verificación manual
 

@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql migrate migrate-down test-schema clean
+.PHONY: help up down ps logs psql migrate migrate-down test-schema seed clean
 
 help: ## Lista los objetivos
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
@@ -39,6 +39,9 @@ endif
 
 test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
 	bash db/tests/schema_test.sh
+
+seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto
+	@bash db/seed.sh "$$ENGINE_ADDRESS"
 
 clean: ## BORRA los volumenes; exige CONFIRM=yes (make clean CONFIRM=yes)
 ifeq ($(CONFIRM),yes)
