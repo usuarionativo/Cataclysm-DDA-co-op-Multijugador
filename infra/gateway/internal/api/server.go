@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/cdda-coop/infra/gateway/internal/auth"
 	"github.com/cdda-coop/infra/gateway/internal/config"
 )
 
@@ -25,6 +26,11 @@ const pingTimeout = 2 * time.Second
 // (Ruling 1).
 type Store interface {
 	Ping(ctx context.Context) error
+	// CreateAccount inserta la cuenta y devuelve su uuid; store.ErrUsernameTaken
+	// si el usuario ya existe (sin distinguir mayúsculas).
+	CreateAccount(ctx context.Context, username, hash string) (string, error)
+	// Audit añade una fila a audit_log (world_id null). payload nunca lleva secretos.
+	Audit(ctx context.Context, actor, event string, payload map[string]any) error
 }
 
 // RateLimiter decide si una petición con esa clave cabe en el límite
@@ -42,15 +48,31 @@ type Server struct {
 	rl      RateLimiter
 	now     func() time.Time
 	handler http.Handler
+
+	// hashPassword y verifyPassword son auth.HashPassword y auth.VerifyPassword
+	// en producción; las pruebas los sustituyen (p. ej. para contar
+	// verificaciones, Ruling 5). Llamarlos SIEMPRE a través de s.hash / s.verify,
+	// que respetan argonSem.
+	hashPassword   func(pw string) (string, error)
+	verifyPassword func(pw, phc string) (bool, error)
+	// argonSem limita las operaciones argon2id simultáneas (cada una reserva
+	// 64 MiB): capacidad maxConcurrentArgon().
+	argonSem chan struct{}
 }
 
 // NewServer construye el handler con todas las rutas y middlewares.
 // now se inyecta para que las pruebas controlen el reloj.
 func NewServer(cfg config.Config, st Store, rl RateLimiter, now func() time.Time) http.Handler {
-	s := &Server{cfg: cfg, st: st, rl: rl, now: now}
+	s := &Server{
+		cfg: cfg, st: st, rl: rl, now: now,
+		hashPassword:   auth.HashPassword,
+		verifyPassword: auth.VerifyPassword,
+		argonSem:       make(chan struct{}, maxConcurrentArgon()),
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /v1/register", s.handleRegister)
 	mux.HandleFunc("/", handleNotFound)
 
 	// Orden: el recover es el más externo; el límite de cuerpo se aplica a todo.

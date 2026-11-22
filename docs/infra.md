@@ -89,7 +89,7 @@ El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay person
 
 ## Gateway
 
-Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). En esta fase solo tiene `GET /healthz`; las cuentas, sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). Rutas actuales: `GET /healthz` y `POST /v1/register`; las sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
 
 Versión de Go: el plan partía de Go 1.22, pero está fuera de soporte y las versiones actuales de `golang.org/x/crypto`, `golang-jwt/jwt/v5` y `go-redis/v9` exigen Go ≥ 1.23 (`golang.org/x/crypto` v0.59 ya pide Go ≥ 1.26); además, publicado Go 1.27, Go 1.25 también queda fuera de soporte (Go solo mantiene las dos últimas versiones). Con `GOTOOLCHAIN=local` (el Dockerfile nunca descarga otra versión) eso sería un fallo de compilación. Por eso la imagen de build/test es `golang:1.27-alpine` (la estable más reciente el 2026-11-22) y `go.mod` declara `go 1.27`. Volver atrás es cambiar esas dos líneas.
 
@@ -109,6 +109,42 @@ curl -i http://127.0.0.1:8080/healthz
 - `503 {"error":"unavailable"}` si no. El proceso no se cae: al volver PostgreSQL vuelve a responder 200 sin reiniciar (comprobado con `docker compose stop postgres` / `start postgres`). Mientras PostgreSQL está caído el contenedor pasa a `unhealthy`, pero compose no lo reinicia.
 - Cualquier otra ruta o método: `404 {"error":"not_found"}`. Un pánico en un handler se convierte en `500 {"error":"internal"}`.
 - Todos los cuerpos de petición están limitados a 4 KiB (middleware con `http.MaxBytesReader`): un `Content-Length` mayor recibe `413 {"error":"payload_too_large"}` sin llegar al handler; un cuerpo sin `Content-Length` se corta al leerlo y el handler debe responder 413.
+
+### `POST /v1/register`
+
+Cuerpo JSON `{"username":"...","password":"..."}` (máximo 4 KiB).
+
+| Respuesta | Cuándo |
+|---|---|
+| `201 {"account_id":"<uuid>"}` | cuenta creada |
+| `400 {"error":"bad_request"}` | cuerpo vacío, JSON malformado, `null` o algo que no es un objeto, tipo erróneo (p. ej. `"username":123`), **campos desconocidos** (p. ej. `email`) o **cualquier dato detrás** del objeto (basura, un segundo objeto); solo se admiten espacios al final |
+| `400 {"error":"invalid_username"}` | el usuario no cumple las reglas (se comprueba antes que la contraseña) |
+| `400 {"error":"invalid_password"}` | la contraseña no cumple las reglas (o falta) |
+| `409 {"error":"username_taken"}` | ya existe una cuenta con ese usuario, sin distinguir mayúsculas |
+| `413 {"error":"payload_too_large"}` | cuerpo de más de 4 KiB, con o sin `Content-Length` (si falta, el handler lee el resto, como mucho 4 KiB, antes de decidir entre 400 y 413) |
+| `503 {"error":"unavailable"}` | PostgreSQL no responde o el cliente se fue mientras esperaba turno de hash |
+| `500 {"error":"internal"}` | no se pudo calcular el hash (sin entropía; no debería ocurrir) |
+
+Ninguna respuesta lleva detalles internos. Las peticiones inválidas (400/413) no tocan la base de datos (lo comprueba `TestRegisterInvalidInputs`). Otro método sobre la ruta da `404 {"error":"not_found"}`.
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/v1/register -d '{"username":"Ana_1","password":"una contraseña larga"}'
+```
+
+Reglas:
+
+- **Usuario**: se pasan a minúsculas SOLO las letras ASCII `A`-`Z` y el resultado debe cumplir `^[a-z0-9_]{3,32}$`. Se guarda ya normalizado (`Ana_1` → `ana_1`); `Ana_1` y `ana_1` son la misma cuenta (además, el índice único de la base es `lower(username)`). Cualquier carácter no ASCII se **rechaza**, nunca se pliega: `ñandú`, `ſam` (s larga), `Kelvin` con el signo Kelvin `K` (U+212A), letras de ancho completo `ａｂｃ`, cirílicas parecidas o espacios de ancho cero dan `invalid_username`. Los espacios no se recortan: `" ana"` es inválido.
+- **Contraseña**: de 8 a 128 **caracteres** (puntos de código Unicode, no bytes): `ññññññññ` (8 caracteres, 16 bytes) vale; 7 caracteres o 129 no. Debe ser UTF-8 válido (el decodificador JSON ya sustituye los bytes inválidos). Se hashea tal cual: sin recortar espacios ni normalizar Unicode (una contraseña escrita en NFC y la misma en NFD son distintas). 128 caracteres son como mucho 512 bytes.
+
+Hash de la contraseña (`internal/auth`):
+
+- argon2id con `t=1`, `m=65536` KiB (64 MiB), `p=4`, clave de 32 bytes y sal aleatoria de 16 bytes (`crypto/rand`); formato PHC `$argon2id$v=19$m=65536,t=1,p=4$<sal>$<hash>` con base64 estándar sin relleno. La contraseña en claro no se guarda ni se registra nunca.
+- La verificación lee los parámetros **del propio hash** (no de las constantes), compara en tiempo constante y rechaza sin pánico los hashes mal formados o no soportados (otro algoritmo, versión distinta de 19, campos de más o de menos, base64 inválido, `t=0`, `p=0`). Para que un hash manipulado en la base no agote la memoria, al leerlo se exige `m ≤ 262144` KiB (256 MiB), `t ≤ 10`, `p ≤ 16`, sal de 8 a 64 bytes y clave de 16 a 64 bytes.
+- **Límite de hashes simultáneos**: cada operación argon2id reserva 64 MiB, así que el servidor deja como mucho `min(número de CPU, 4)` operaciones a la vez (semáforo `argonSem`); las demás peticiones esperan su turno (y si el cliente se va mientras espera, `503`). Con 4 CPU el pico es 4 × 64 MiB = 256 MiB aunque lleguen cientos de registros a la vez. El login de la Task 6 usará el mismo semáforo.
+
+Auditoría: cada registro correcto añade una fila a `audit_log` con `event_type='register'`, `actor` = usuario normalizado, `world_id` nulo y `payload` `{"account_id":"<uuid>"}` (nunca la contraseña ni el hash). Si esa inserción falla, la cuenta ya está creada: se responde `201` igualmente y se registra un aviso (`level=WARN`, con el evento, el `account_id` y el error, sin secretos). La inserción usa su propio plazo (3 s), así que se guarda aunque el cliente corte la conexión justo después de crear la cuenta.
+
+Concurrencia: dos registros simultáneos del mismo usuario los resuelve el índice único de PostgreSQL (`accounts_username_lower_uidx`): uno recibe `201` y el resto `409`, nunca `500` (el SQLSTATE `23505` sobre ese índice se traduce a `ErrUsernameTaken`; lo prueban `TestRegisterConcurrentSameUsername`, con 20 goroutines, y `TestCreateAccountConcurrent`).
 
 ### Variables de entorno
 

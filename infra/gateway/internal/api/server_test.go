@@ -7,21 +7,57 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cdda-coop/infra/gateway/internal/config"
 )
 
-// fakeStore implementa Store; pingErr decide la respuesta de Ping.
+// fakeStore implementa Store; pingErr decide la respuesta de Ping. createErr y
+// auditErr deciden las de CreateAccount y Audit (register_test.go). Seguro para
+// uso concurrente.
 type fakeStore struct {
-	pingErr error
-	pings   int
+	mu        sync.Mutex
+	pingErr   error
+	pings     int
+	createErr error
+	auditErr  error
+	creates   []string // usuarios recibidos por CreateAccount
+	hashes    []string // hashes recibidos por CreateAccount
+	audits    []fakeAudit
 }
 
+type fakeAudit struct {
+	actor, event string
+	payload      map[string]any
+}
+
+const fakeAccountID = "00000000-0000-4000-8000-000000000001"
+
 func (f *fakeStore) Ping(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.pings++
 	return f.pingErr
+}
+
+func (f *fakeStore) CreateAccount(ctx context.Context, username, hash string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creates = append(f.creates, username)
+	f.hashes = append(f.hashes, hash)
+	if f.createErr != nil {
+		return "", f.createErr
+	}
+	return fakeAccountID, nil
+}
+
+func (f *fakeStore) Audit(ctx context.Context, actor, event string, payload map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.audits = append(f.audits, fakeAudit{actor, event, payload})
+	return f.auditErr
 }
 
 // allowAll implementa RateLimiter dejando pasar todo (solo pruebas).
