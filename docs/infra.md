@@ -31,8 +31,10 @@ make -C infra ps       # estado
 make -C infra logs     # registros (Ctrl+C para salir)
 make -C infra psql     # consola psql dentro del contenedor
 make -C infra down     # detiene, conserva los datos
-make -C infra clean    # down -v: BORRA los volúmenes pgdata y redisdata
+make -C infra clean CONFIRM=yes   # down -v: BORRA los volúmenes pgdata y redisdata
 ```
+
+`make clean` sin `CONFIRM=yes` no hace nada: imprime un aviso en español y termina con código 1. `make psql` necesita una terminal interactiva (TTY); sin ella, usar `docker compose exec -T postgres ...` como en "Verificación manual".
 
 En PowerShell, sin `make`, el equivalente directo:
 
@@ -70,4 +72,5 @@ Sin contraseña Redis responde `NOAUTH Authentication required.`
 ## Seguridad (alcance actual)
 
 - Puertos solo en `127.0.0.1`. Redis exige contraseña (`--requirepass`).
+- La contraseña de Redis es visible en la línea de comandos del contenedor (`docker inspect`): limitación aceptada en desarrollo local.
 - Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).

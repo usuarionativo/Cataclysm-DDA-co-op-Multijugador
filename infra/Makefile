@@ -1,4 +1,4 @@
-# Uso en MSYS2: export PATH=/c/msys64/usr/bin:$PATH ; make -C infra help
+# Uso en MSYS2: export PATH=$PATH:/c/msys64/usr/bin (make AL FINAL del PATH) ; make -C infra help
 export MSYS_NO_PATHCONV=1
 # El make de MSYS2 ejecuta las recetas con un entorno casi vacio (sin USERPROFILE ni
 # ProgramFiles): el plugin "docker compose" no se encuentra y se usa el binario
@@ -25,6 +25,11 @@ logs: ## Sigue los registros
 psql: ## Abre psql dentro del contenedor de PostgreSQL
 	$(COMPOSE) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
 
-clean: ## BORRA los volumenes (se pierden TODOS los datos de la base y de Redis)
-	@echo "ATENCION: esto borra los volumenes pgdata y redisdata (datos perdidos)."
+clean: ## BORRA los volumenes; exige CONFIRM=yes (make clean CONFIRM=yes)
+ifeq ($(CONFIRM),yes)
 	$(COMPOSE) down -v
+else
+	@echo "ERROR: 'make clean' borraria los volumenes pgdata y redisdata (TODOS los datos de PostgreSQL y Redis)."
+	@echo "No se ha tocado nada. Para confirmar: make clean CONFIRM=yes"
+	@exit 1
+endif
