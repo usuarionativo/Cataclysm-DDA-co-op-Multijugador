@@ -1,0 +1,73 @@
+# Infraestructura (fases I0-I2)
+
+Entorno de contenedores del servidor co-op de Cataclysm-DDA. Todo vive en `infra/`.
+Esta primera parte (I0) levanta PostgreSQL 16 y Redis 7. El motor C++ no se toca.
+
+## Requisitos
+
+- Docker Desktop en marcha (probado con Docker 27.4.0 y Compose v2.31.0). Comprobar con `docker info`.
+- `make` de MSYS2 (GNU Make 4.4.1, en `C:\msys64\usr\bin`). No hacen falta Go, `psql` ni `redis-cli` en el equipo: se usan dentro de los contenedores.
+- Puertos libres en `127.0.0.1`: `5433` (PostgreSQL) y `6380` (Redis). Solo escuchan en el bucle local.
+
+## Primer arranque
+
+```sh
+cp infra/.env.example infra/.env
+# editar infra/.env y sustituir cada CAMBIAME por un valor aleatorio, p. ej.:
+#   openssl rand -hex 24
+```
+
+`infra/.env` está en `.gitignore`: nunca se sube al repositorio. `infra/.env.example` no lleva secretos reales.
+
+## Comandos
+
+En Git Bash / MSYS2 (añadir `make` al final del PATH; si se pone al principio, el `docker` de Windows puede perder sus plugins):
+
+```sh
+export PATH=$PATH:/c/msys64/usr/bin
+make -C infra help     # lista los objetivos
+make -C infra up       # levanta postgres y redis y espera a que estén healthy
+make -C infra ps       # estado
+make -C infra logs     # registros (Ctrl+C para salir)
+make -C infra psql     # consola psql dentro del contenedor
+make -C infra down     # detiene, conserva los datos
+make -C infra clean    # down -v: BORRA los volúmenes pgdata y redisdata
+```
+
+En PowerShell, sin `make`, el equivalente directo:
+
+```powershell
+cd infra
+docker compose up -d --wait
+docker compose ps
+docker compose down
+```
+
+Notas de MSYS2:
+
+- El `Makefile` exporta `MSYS_NO_PATHCONV=1` para que MSYS no convierta rutas tipo `/migrations` en rutas de Windows al llamar a `docker`.
+- El `make` de MSYS2 ejecuta las recetas con un entorno casi vacío (sin `USERPROFILE` ni `ProgramFiles`), y en ese entorno `docker compose` (plugin) no se encuentra. El `Makefile` detecta esto y usa el binario independiente `docker-compose` (mismo Compose v2) que está en el PATH de Docker Desktop.
+
+## Verificación manual
+
+```sh
+docker compose -f infra/docker-compose.yml exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "select 1"'   # 1
+docker compose -f infra/docker-compose.yml exec -T redis sh -c 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping'            # PONG
+docker compose -f infra/docker-compose.yml exec -T redis redis-cli -a incorrecta --no-auth-warning ping                           # WRONGPASS
+```
+
+Sin contraseña Redis responde `NOAUTH Authentication required.`
+
+## Línea base medida (2026-11-22, antes de levantar nada)
+
+- Docker 27.4.0, Compose v2.31.0-desktop.2; la VM de Docker tiene unos 4,3 GB de RAM.
+- Disco: C: de 466 GB, 453 GB usados, 13 GB libres (98 %).
+- `docker system df` **falla** en esta máquina: `error getting build cache usage ... lstat .../snapshots/4938/fs: no such file or directory`. Es una caché de build corrupta de Docker Desktop, anterior a este trabajo; no se ha ejecutado ningún `prune`. Alternativa usada: `docker images`, `docker volume ls`, `docker ps -a` y `df -h /c`. Había 38 imágenes, 78 volúmenes y 22 contenedores ya existentes (muchos en marcha).
+- Las imágenes `postgres:16-alpine` (395 MB) y `redis:7-alpine` (57 MB) ya estaban descargadas, así que I0 no añadió imágenes.
+- Consumo con la pila en marcha: postgres ~32 MiB, redis ~3 MiB de RAM; los volúmenes `cdda-infra_pgdata` y `cdda-infra_redisdata` ocupan unas decenas de MB.
+- Espacio libre de C: tras levantar la pila: 13 GB (sin cambio apreciable).
+
+## Seguridad (alcance actual)
+
+- Puertos solo en `127.0.0.1`. Redis exige contraseña (`--requirepass`).
+- Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).
