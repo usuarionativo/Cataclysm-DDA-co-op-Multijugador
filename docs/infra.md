@@ -342,7 +342,7 @@ sig_b64     = base64url SIN relleno de HMAC-SHA256(TICKET_SECRET, payload_b64)
 
 ### Vectores de prueba (`infra/gateway/testdata/ticket_vectors.json`)
 
-Archivo pensado para que las pruebas del motor C++ (I3) lo lean **sin cambios**. Lo genera el propio código de forma determinista y `TestVectorsFileUpToDate` falla si el archivo commiteado no es byte a byte lo que genera el código; `TestVectorsFile` lo lee como lo hará el motor y comprueba cada caso contra `Verify`. Regenerarlo:
+Archivo pensado para que las pruebas del motor C++ (I3) lo lean **sin cambios**: **es el contrato** entre el gateway y el motor. Un verificador del motor solo es conforme si devuelve el `expect` de **todos** los casos; si uno falla, el motor está aceptando o rechazando algo distinto que el gateway, aunque los demás pasen. Lo genera el propio código de forma determinista y `TestVectorsFileUpToDate` falla si el archivo commiteado no es byte a byte lo que genera el código; `TestVectorsFile` lo lee como lo hará el motor y comprueba cada caso contra `Verify`. Regenerarlo:
 
 ```sh
 make -C infra vectors   # go test ./internal/ticket -run TestVectorsFileUpToDate -update dentro de Docker
@@ -363,9 +363,19 @@ Esquema (JSON, UTF-8):
 | `cases[].ticket` | cadena | el ticket **byte a byte** (sin recortar: algunos casos llevan `\n` o espacios a propósito) |
 | `cases[].want_world` | cadena | el uuid de mundo que pasa el verificador (algunos casos lo ponen en mayúsculas a propósito) |
 | `cases[].expect` | cadena | resultado esperado (uno de `expect_values`) |
-| `cases[].payload` | objeto, solo si `expect = ok` | `{"acc","wld","chr" (null o uuid),"exp"}` que debe devolver la verificación |
+| `cases[].payload` | objeto, solo si `expect = ok` | `{"acc","wld","chr" (null o uuid),"exp"}` que debe devolver la verificación. **`exp` puede valer hasta 9223372036854775807** (caso `valid_exp_int64_max`): hay que leerlo como entero de 64 bits, nunca como `double` (pierde precisión) |
 
-Incluye, entre otros: válido con `chr`, válido con `chr` null, válido a 1 s de caducar, caducado justo en `exp`, caducado, otro mundo, caducado **y** de otro mundo (gana `expired`), firma con un byte alterado, otro secreto, payload alterado con la firma vieja, firma truncada, basura con firma mala (gana `bad_signature`), y malformados: vacío, sin punto, dos puntos, partes vacías, carácter no base64url, relleno `=` en firma y en payload, salto de línea final e interno, espacio, base64 no canónico, demasiado largo, y payloads **con firma válida** que no cumplen la gramática (JSON roto, campo extra, otro orden, espacios, uuid en mayúsculas, `exp` cadena/decimal/negativo, `acc` null, falta `chr`).
+55 casos. Incluye, entre otros:
+
+- **Válidos**: con `chr`, con `chr` null, a 1 s de caducar, y `exp` = int64 máximo.
+- **Caducidad y mundo**: caducado justo en `exp`, caducado, `exp` 0, otro mundo, mundo pedido en mayúsculas, caducado **y** de otro mundo (gana `expired`).
+- **Firma**: un byte alterado, otro secreto, payload alterado con la firma vieja, firma intercambiada, firma truncada, basura con firma mala (gana `bad_signature`), y **firma base64 no canónica** (`bad_signature_noncanonical_base64`: el último de los 43 caracteres con sus 2 bits sobrantes a 1, p. ej. `…XQls` → `…XQlt`; un decodificador **laxo** la lee como los mismos 32 bytes de la firma válida, así que un motor con base64 laxo la aceptaría: el contrato exige `bad_signature`). El generador comprueba esa propiedad con un decodificador laxo de referencia y aborta si no se cumple.
+- **Longitud**: `malformed_over_max_length_valid_ticket_plus_padding` (un ticket válido con `A` añadidas hasta 1025 bytes: **solo** el tope de 1024 lo hace `malformed`; sin el tope sería `bad_signature`) y `bad_signature_exactly_max_length_valid_ticket_plus_padding` (lo mismo con 1024 bytes exactos: pasa el tope y falla la firma; detecta un `>=` en lugar de `>`). `malformed_too_long_padded_payload_validly_signed` es un payload largo firmado (también lo rechaza la gramática).
+- **Estructura**: vacío, sin punto, dos puntos, partes vacías, carácter no base64url, relleno `=` en firma y en payload, salto de línea final e interno, espacio, payload base64 no canónico firmado, y `payload_b64` firmado con `len % 4 == 1` (el payload válido de 204 caracteres más una `A` suelta: un decodificador que ignore el carácter suelto obtendría exactamente el payload válido).
+- **Gramática del payload, todos con firma válida** (para que lleguen al paso 3) y `expect: malformed`:
+  - JSON roto, campo extra, otro orden, espacios, uuid en mayúsculas, `acc` null, falta `chr`.
+  - `exp` como cadena, decimal, negativo, con cero a la izquierda, con exponente (`1e9`), de 20 dígitos, int64 máximo + 1 (`9223372036854775808`) y `9999999999999999999`. Estos tres últimos detectan `strtoull`/`double`/desbordamiento en C++.
+  - Bytes fuera de la gramática: NUL final (un motor que trate el payload como cadena C lo cortaría ahí y vería JSON válido), tabulador interno, `\r\n` final, un dígito de ancho completo `１` (U+FF11) dentro de un uuid, y un byte UTF-8 inválido (`\xff`) final.
 
 ### `gateway verify-ticket`
 

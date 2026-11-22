@@ -2,9 +2,12 @@ package ticket
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +83,29 @@ func nonCanonicalTail(s string) (string, bool) {
 	return s[:len(s)-1] + string(alphabet[v|1]), true
 }
 
+// mustNonCanonical es nonCanonicalTail para el generador: entra en pánico si
+// la longitud no deja bits sobrantes (un cambio de longitud del payload o de
+// la firma no debe degradar el caso en silencio) y comprueba que un
+// decodificador LAXO de referencia (base64.RawURLEncoding sin Strict) da
+// exactamente los mismos bytes que la forma canónica: si no, el vector no
+// probaría lo que dice probar.
+func mustNonCanonical(s, what string) string {
+	mod, ok := nonCanonicalTail(s)
+	if !ok {
+		panic("vectores: " + what + " (longitud " + strconv.Itoa(len(s)) + ") no tiene bits sobrantes: el caso no canónico no se puede construir")
+	}
+	lax := base64.RawURLEncoding
+	want, err1 := lax.DecodeString(s)
+	got, err2 := lax.DecodeString(mod)
+	if err1 != nil || err2 != nil || !bytes.Equal(want, got) {
+		panic("vectores: la variante no canónica de " + what + " no decodifica (laxo) a los mismos bytes")
+	}
+	if _, err := b64.Strict().DecodeString(mod); err == nil {
+		panic("vectores: la variante no canónica de " + what + " la acepta el decodificador estricto")
+	}
+	return mod
+}
+
 func buildVectors() vectorFile {
 	secret := []byte(vectorSecret)
 	pl := func(chr *string, exp int64) Payload { return Payload{Acc: vAcc, Wld: vWld, Chr: chr, Exp: exp} }
@@ -104,7 +130,24 @@ func buildVectors() vectorFile {
 	t64, _, _ := strings.Cut(Sign(secret, tampered), ".")
 	otherSecret := []byte("another-secret-that-is-not-the-test-one-000")
 	garbage := b64.EncodeToString([]byte("not json at all"))
-	nonCanon, _ := nonCanonicalTail(n64)
+	nonCanon := mustNonCanonical(n64, "payload_b64 con chr null")
+	// Firma de 43 caracteres: el último lleva 2 bits sobrantes. Un decodificador
+	// laxo la lee como la firma válida; el contrato exige bad_signature.
+	nonCanonSig := mustNonCanonical(sig, "sig_b64")
+	// Ticket válido alargado con 'A' hasta MaxTicketLen+1 / MaxTicketLen bytes:
+	// solo el tope de longitud lo hace malformed (sin el tope sería
+	// bad_signature: la firma ya no mide 32 bytes).
+	overLong := tokValid + strings.Repeat("A", MaxTicketLen+1-len(tokValid))
+	exactLen := tokValid + strings.Repeat("A", MaxTicketLen-len(tokValid))
+	// payload_b64 con len % 4 == 1 (imposible en base64 válido), firmado: el
+	// payload válido con chr (153 bytes → 204 caracteres, len % 4 == 0) más UN
+	// carácter suelto. Un decodificador que ignore ese carácter obtendría
+	// exactamente el payload válido: el contrato exige malformed.
+	if len(p64)%4 != 0 {
+		panic("vectores: el payload_b64 con chr ya no mide un múltiplo de 4 (" + strconv.Itoa(len(p64)) + "): rehacer el caso len % 4 == 1")
+	}
+	n64mod1 := p64 + "A"
+	canonNull := `{"acc":"` + vAcc + `","wld":"` + vWld + `","chr":null,"exp":1795000060}`
 	padded := b64.EncodeToString([]byte(`{"acc":"` + vAcc + `","wld":"` + vWld + `","chr":null,"exp":1795000060}`))
 	paddedStd := padded + strings.Repeat("=", (4-len(padded)%4)%4)
 	longPayload := `{"acc":"` + vAcc + `","wld":"` + vWld + `","chr":null,"exp":1795000060,"pad":"` + strings.Repeat("x", 800) + `"}`
@@ -149,7 +192,23 @@ func buildVectors() vectorFile {
 		{Name: "malformed_inner_newline", Ticket: p64[:20] + "\n" + p64[20:] + "." + sig, WantWorld: vWld, Expect: mal},
 		{Name: "malformed_space", Ticket: p64 + " ." + sig, WantWorld: vWld, Expect: mal},
 		{Name: "malformed_noncanonical_base64_payload_validly_signed", Ticket: nonCanon + "." + macB64(secret, nonCanon), WantWorld: vWld, Expect: mal},
-		{Name: "malformed_too_long", Ticket: rawTicket(secret, longPayload), WantWorld: vWld, Expect: mal},
+		{Name: "malformed_too_long_padded_payload_validly_signed", Ticket: rawTicket(secret, longPayload), WantWorld: vWld, Expect: mal},
+		// --- ronda de arreglos 1: base64 estricto, tope de longitud y bordes de la gramática ---
+		{Name: "bad_signature_noncanonical_base64", Ticket: p64 + "." + nonCanonSig, WantWorld: vWld, Expect: bad},
+		{Name: "malformed_over_max_length_valid_ticket_plus_padding", Ticket: overLong, WantWorld: vWld, Expect: mal},
+		{Name: "bad_signature_exactly_max_length_valid_ticket_plus_padding", Ticket: exactLen, WantWorld: vWld, Expect: bad},
+		{Name: "malformed_payload_b64_len_mod4_eq1_validly_signed", Ticket: n64mod1 + "." + macB64(secret, n64mod1), WantWorld: vWld, Expect: mal},
+		{Name: "valid_exp_int64_max", Ticket: Sign(secret, pl(nil, math.MaxInt64)), WantWorld: vWld, Expect: ok, Payload: vp(pl(nil, math.MaxInt64))},
+		payloadCase("malformed_exp_leading_zero_validly_signed", `{`+base+`,"chr":null,"exp":01795000060}`),
+		payloadCase("malformed_exp_exponent_validly_signed", `{`+base+`,"chr":null,"exp":1e9}`),
+		payloadCase("malformed_exp_20_digits_validly_signed", `{`+base+`,"chr":null,"exp":18446744073709551616}`),
+		payloadCase("malformed_exp_int64_max_plus_one_validly_signed", `{`+base+`,"chr":null,"exp":9223372036854775808}`),
+		payloadCase("malformed_exp_19_digits_over_int64_validly_signed", `{`+base+`,"chr":null,"exp":9999999999999999999}`),
+		payloadCase("malformed_payload_trailing_nul_validly_signed", canonNull+"\x00"),
+		payloadCase("malformed_payload_inner_tab_validly_signed", `{"acc":"`+vAcc+`",`+"\t"+`"wld":"`+vWld+`","chr":null,"exp":1795000060}`),
+		payloadCase("malformed_payload_trailing_crlf_validly_signed", canonNull+"\r\n"),
+		payloadCase("malformed_payload_non_ascii_digit_validly_signed", `{"acc":"`+"１"+vAcc[1:]+`","wld":"`+vWld+`","chr":null,"exp":1795000060}`),
+		payloadCase("malformed_payload_invalid_utf8_validly_signed", canonNull+"\xff"),
 		{Name: "malformed_garbage_json_validly_signed", Ticket: garbage + "." + macB64(secret, garbage), WantWorld: vWld, Expect: mal},
 		payloadCase("malformed_truncated_json_validly_signed", `{`+base+`,"chr":null,"exp":1795000060`),
 		payloadCase("malformed_extra_field_validly_signed", `{`+base+`,"chr":null,"exp":1795000060,"role":"admin"}`),

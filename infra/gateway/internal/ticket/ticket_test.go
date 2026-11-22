@@ -289,6 +289,30 @@ func TestVerifyNonCanonicalBase64Payload(t *testing.T) {
 	wantErr(t, "base64 no canónico", err, ErrMalformed)
 }
 
+// Firma base64 no canónica: el último de los 43 caracteres lleva 2 bits
+// sobrantes; ponerlos a 1 da un texto que un decodificador LAXO lee como los
+// mismos 32 bytes de la firma válida. El contrato exige bad_signature.
+func TestVerifyNonCanonicalBase64Signature(t *testing.T) {
+	for _, chr := range []*string{strp(tChr), nil} {
+		tok := Sign(tSecret, validPayload(chr))
+		if _, err := Verify(tSecret, tok, tNow, tWld); err != nil {
+			t.Fatalf("control positivo: %v", err)
+		}
+		p64, sig, _ := strings.Cut(tok, ".")
+		mod, ok := nonCanonicalTail(sig)
+		if !ok || mod == sig {
+			t.Fatalf("la firma de %d caracteres no tiene bits sobrantes", len(sig))
+		}
+		laxWant, _ := base64.RawURLEncoding.DecodeString(sig)
+		laxGot, err := base64.RawURLEncoding.DecodeString(mod)
+		if err != nil || string(laxGot) != string(laxWant) {
+			t.Fatalf("la variante no decodifica (laxo) a los mismos bytes: %v", err)
+		}
+		_, err = Verify(tSecret, p64+"."+mod, tNow, tWld)
+		wantErr(t, "firma no canónica", err, ErrBadSignature)
+	}
+}
+
 func TestVerifyMaxLength(t *testing.T) {
 	tok := Sign(tSecret, validPayload(nil))
 	// Sin el tope esto sería una firma mala; con el tope es malformado antes de
