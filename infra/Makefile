@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql clean
+.PHONY: help up down ps logs psql migrate migrate-down test-schema clean
 
 help: ## Lista los objetivos
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
@@ -24,6 +24,15 @@ logs: ## Sigue los registros
 
 psql: ## Abre psql dentro del contenedor de PostgreSQL
 	$(COMPOSE) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
+
+migrate: ## Aplica las migraciones pendientes (up)
+	$(COMPOSE) run --rm migrator
+
+migrate-down: ## Revierte UNA migracion (down 1)
+	$(COMPOSE) run --rm --entrypoint sh migrator -c 'migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable" down 1'
+
+test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
+	bash db/tests/schema_test.sh
 
 clean: ## BORRA los volumenes; exige CONFIRM=yes (make clean CONFIRM=yes)
 ifeq ($(CONFIRM),yes)

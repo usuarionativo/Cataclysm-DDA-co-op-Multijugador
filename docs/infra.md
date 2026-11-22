@@ -50,6 +50,25 @@ Notas de MSYS2:
 - El `Makefile` exporta `MSYS_NO_PATHCONV=1` para que MSYS no convierta rutas tipo `/migrations` en rutas de Windows al llamar a `docker`.
 - El `make` de MSYS2 ejecuta las recetas con un entorno casi vacío (sin `USERPROFILE` ni `ProgramFiles`), y en ese entorno `docker compose` (plugin) no se encuentra. El `Makefile` detecta esto y usa el binario independiente `docker-compose` (mismo Compose v2) que está en el PATH de Docker Desktop.
 
+## Migraciones y esquema
+
+Las migraciones están en `infra/db/migrations` (formato `golang-migrate`: `NNNNNN_nombre.up.sql` / `.down.sql`) y las aplica el servicio `migrator` (`migrate/migrate:v4.17.1`, montaje de solo lectura, perfil `tools`: `make up` no lo arranca).
+
+```sh
+make -C infra migrate        # aplica las migraciones pendientes (up); "no change" si no hay nada
+make -C infra migrate-down   # revierte UNA migración (down 1)
+make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
+```
+
+`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir, así que se puede repetir.
+
+Reglas de borrado:
+
+- `characters.account_id` y `characters.world_id`: `on delete restrict`. Borrar una cuenta o un mundo que tenga personajes **falla** (no se pierden personajes por accidente).
+- `sessions.account_id` y `world_clock.world_id`: `on delete cascade` (datos derivados).
+- Un solo personaje vivo por cuenta y mundo (índice único parcial `where status='alive'`); puede haber varios muertos. `username` es único sin distinguir mayúsculas (`lower(username)`).
+- `gen_random_uuid()` es nativo de PostgreSQL 13+: no hace falta `pgcrypto`.
+
 ## Verificación manual
 
 ```sh
