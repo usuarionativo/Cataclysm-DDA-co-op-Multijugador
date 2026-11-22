@@ -1,6 +1,6 @@
 module github.com/cdda-coop/infra/gateway
 
-go 1.22
+go 1.27
 
 require github.com/jackc/pgx/v5 v5.7.1
 

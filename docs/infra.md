@@ -89,7 +89,9 @@ El `down` de `000002` borra el reloj y el mundo `valle-muerto`. Si ya hay person
 
 ## Gateway
 
-Servidor HTTP en Go 1.22 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). En esta fase solo tiene `GET /healthz`; las cuentas, sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+Servidor HTTP en Go 1.27 (`infra/gateway`, módulo `github.com/cdda-coop/infra/gateway`). En esta fase solo tiene `GET /healthz`; las cuentas, sesiones, límites y tickets llegan en las tareas siguientes. Go no hace falta en el equipo: se compila y se prueba dentro de Docker.
+
+Versión de Go: el plan partía de Go 1.22, pero está fuera de soporte y las versiones actuales de `golang.org/x/crypto`, `golang-jwt/jwt/v5` y `go-redis/v9` exigen Go ≥ 1.23 (`golang.org/x/crypto` v0.59 ya pide Go ≥ 1.26); además, publicado Go 1.27, Go 1.25 también queda fuera de soporte (Go solo mantiene las dos últimas versiones). Con `GOTOOLCHAIN=local` (el Dockerfile nunca descarga otra versión) eso sería un fallo de compilación. Por eso la imagen de build/test es `golang:1.27-alpine` (la estable más reciente el 2026-11-22) y `go.mod` declara `go 1.27`. Volver atrás es cambiar esas dos líneas.
 
 ```sh
 make -C infra up      # construye la imagen del gateway si cambió (--build) y levanta postgres, redis y gateway
@@ -124,7 +126,7 @@ Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben s
 
 ### Imágenes y apagado
 
-- `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.22-alpine`, unos 430 MB, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB).
+- `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.27-alpine`, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB).
 - `docker compose stop gateway` envía `SIGTERM`: el gateway deja de aceptar conexiones, termina las peticiones en curso (hasta 10 s), cierra el pool de PostgreSQL y sale con código 0.
 
 ### Limitador temporal

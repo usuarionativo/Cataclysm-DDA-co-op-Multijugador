@@ -3,7 +3,7 @@
 # Sin directiva "# syntax": las cache mounts las soporta el BuildKit integrado
 # y así no se descarga la imagen del frontend.
 
-FROM golang:1.22-alpine AS base
+FROM golang:1.27-alpine AS base
 # GOTOOLCHAIN=local: nunca descargar otra versión de Go aunque una dependencia la pida.
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 WORKDIR /src
