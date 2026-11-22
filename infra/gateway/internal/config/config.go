@@ -48,5 +48,11 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("config: %s debe tener al menos %d caracteres", s.name, MinSecretLen)
 		}
 	}
+	// Secretos distintos: en I3 TICKET_SECRET se copiará al entorno del motor C++; si fuera
+	// igual a JWT_SECRET, una fuga del motor permitiría falsificar access tokens de cualquier
+	// cuenta. El error nombra ambas variables, nunca su valor.
+	if cfg.JWTSecret == cfg.TicketSecret {
+		return Config{}, fmt.Errorf("config: JWT_SECRET y TICKET_SECRET deben ser distintos")
+	}
 	return cfg, nil
 }

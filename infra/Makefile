@@ -28,12 +28,14 @@ psql: ## Abre psql dentro del contenedor de PostgreSQL
 migrate: ## Aplica las migraciones pendientes (up)
 	$(COMPOSE) run --rm migrator
 
-migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); exige CONFIRM=yes
-ifeq ($(CONFIRM),yes)
+# Guardas de los objetivos destructivos (migrate-down, clean): CONFIRM=yes debe venir EXACTO y en
+# la LINEA DE COMANDOS de make; $(origin CONFIRM) descarta un CONFIRM exportado en el entorno.
+migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); exige CONFIRM=yes exacto en la linea de comandos
+ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
 	$(COMPOSE) run --rm --entrypoint sh migrator -c 'migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable" down 1'
 else
 	@echo "ERROR: 'make migrate-down' revertiria una migracion: hoy eso BORRA las tablas del esquema y TODOS sus datos (cuentas, mundos, personajes, sesiones)."
-	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes"
+	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
 	@exit 1
 endif
 
@@ -57,11 +59,11 @@ vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (deter
 seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto
 	@bash db/seed.sh "$$ENGINE_ADDRESS"
 
-clean: ## BORRA los volumenes; exige CONFIRM=yes (make clean CONFIRM=yes)
-ifeq ($(CONFIRM),yes)
+clean: ## BORRA los volumenes; exige CONFIRM=yes exacto en la linea de comandos (make clean CONFIRM=yes)
+ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
 	$(COMPOSE) down -v
 else
 	@echo "ERROR: 'make clean' borraria los volumenes pgdata y redisdata (TODOS los datos de PostgreSQL y Redis)."
-	@echo "No se ha tocado nada. Para confirmar: make clean CONFIRM=yes"
+	@echo "No se ha tocado nada. Para confirmar: make clean CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
 	@exit 1
 endif

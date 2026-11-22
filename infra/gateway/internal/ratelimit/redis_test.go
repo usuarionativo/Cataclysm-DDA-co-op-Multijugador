@@ -212,7 +212,8 @@ func TestWindowResets(t *testing.T) {
 }
 
 // Tras Allow la clave SIEMPRE tiene TTL (si no, un fallo entre INCR y EXPIRE
-// dejaría una clave eterna que bloquearía para siempre). Incluye el caso de una
+// dejaría una clave eterna: no bloquearía, porque la ventana forma parte de la
+// clave, pero filtraría memoria en Redis). Incluye el caso de una
 // clave que ya existía sin TTL (lo que dejaría una caída entre INCR y EXPIRE
 // de una implementación no atómica): Allow debe repararla.
 func TestKeyAlwaysHasTTL(t *testing.T) {
@@ -310,7 +311,7 @@ func TestCrashBetweenIncrAndExpire(t *testing.T) {
 			t.Fatal(err)
 		}
 		if ttl <= 0 {
-			t.Fatalf("intento %d: la clave existe sin TTL (PTTL = %v): bloquearía para siempre", i+1, ttl)
+			t.Fatalf("intento %d: la clave existe sin TTL (PTTL = %v): nunca caducaría (fuga de memoria)", i+1, ttl)
 		}
 	}
 }

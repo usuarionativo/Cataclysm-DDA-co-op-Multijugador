@@ -3,7 +3,9 @@
 # (make -C infra migrate). Ejecuta psql DENTRO del contenedor postgres.
 # Uso:  bash infra/db/tests/schema_test.sh      (o: make -C infra test-schema)
 # Cada comprobacion imprime "OK <nombre>" o "FAIL <nombre>"; sale con 1 si hay algun FAIL.
-# Es repetible: usa un sufijo unico por ejecucion y borra sus filas al salir (trap).
+# Es repetible: usa un sufijo unico por ejecucion y borra sus filas al salir (tambien con trap si
+# termina a mitad o con INT/TERM). No depende de la engine_address configurada de 'valle-muerto':
+# la guarda al empezar y la restaura EXACTAMENTE al salir (FAIL si no puede).
 export MSYS_NO_PATHCONV=1
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../.." || exit 1   # infra/: compose toma docker-compose.yml y .env de aqui
@@ -50,10 +52,59 @@ expect_fail() {
 }
 expect_val()  { local got; got="$(val "$2")"; if [ "$got" = "$3" ]; then echo "OK $1"; else echo "FAIL $1 (esperado '$3', obtenido '$got')"; FAILS=$((FAILS+1)); fi; }
 
-cleanup() {
-  sql "delete from characters where name like 'st_${SFX}%'; delete from sessions where user_agent = 'st_${SFX}'; delete from accounts where lower(username) like 'st_${SFX}%'; delete from worlds where slug like 'st_${SFX}%'; update worlds set engine_address='127.0.0.1:7777' where slug='valle-muerto' and engine_address <> '127.0.0.1:7777';"
+ADDR_RE='^[A-Za-z0-9._-]+:[0-9]{1,5}$'   # misma gramatica que db/seed.sh
+
+# --- mundo real 'valle-muerto': debe existir; se GUARDA su engine_address y se restaura tal cual -
+# La prueba cambia temporalmente esa direccion (pasos de make seed). Nunca crea el mundo: si falta,
+# falla aqui sin tocar nada (make -C infra migrate lo crea).
+if [ "$(val "select count(*) from worlds where slug='valle-muerto'")" != "1" ]; then
+  echo "FAIL preflight_default_world: no existe el mundo 'valle-muerto' (o no se pudo consultar la base). No se ha tocado nada. Ejecute make -C infra migrate."
+  echo "RESULTADO: 1 comprobaciones FAIL"; exit 1
+fi
+SAVED_ADDR="$(val "select engine_address from worlds where slug='valle-muerto'")"
+if [ -z "$SAVED_ADDR" ]; then
+  echo "FAIL preflight_saved_address: no se pudo leer engine_address de 'valle-muerto'. No se ha tocado nada."
+  echo "RESULTADO: 1 comprobaciones FAIL"; exit 1
+fi
+echo "INFO engine_address de 'valle-muerto' guardada al empezar: $SAVED_ADDR (se restaurara al salir)"
+# Direccion de prueba distinta de la guardada.
+TEST_ADDR="10.1.2.3:9999"; [ "$TEST_ADDR" = "$SAVED_ADDR" ] && TEST_ADDR="10.1.2.4:9998"
+
+# restore_addr: vuelve a poner EXACTAMENTE la direccion guardada (variable psql, nunca concatenada).
+restore_addr() {
+  printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'valle-muerto' and engine_address is distinct from :'addr';" \
+    | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$SAVED_ADDR" >/dev/null 2>&1
 }
-trap cleanup EXIT
+
+# cleanup: borra SOLO las filas de esta ejecucion (prefijo literal con starts_with: en LIKE el '_'
+# seria comodin) y restaura la direccion guardada. Devuelve 1 (y lo informa) si algo falla.
+CLEANED=0
+cleanup() {
+  local p="st_${SFX}" ok=1 left got
+  CLEANED=1
+  if ! sql "delete from characters where starts_with(name, '$p'); delete from sessions where user_agent = '$p'; delete from accounts where starts_with(lower(username), '$p'); delete from worlds where starts_with(slug, '$p');"; then
+    echo "FAIL cleanup_rows: $(short_err)"; ok=0
+  fi
+  left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$p') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$p'))")"
+  if [ "$left" != "0" ]; then echo "FAIL cleanup_rows_left (quedan '$left' filas de esta ejecucion)"; ok=0; fi
+  restore_addr || { echo "FAIL cleanup_restore_address (fallo el update)"; ok=0; }
+  got="$(val "select engine_address from worlds where slug='valle-muerto'")"
+  if [ "$got" = "$SAVED_ADDR" ]; then
+    echo "OK engine_address_restored_after_run ($got, igual a la guardada al empezar)"
+  else
+    echo "FAIL engine_address_restored_after_run (guardada '$SAVED_ADDR', ahora '$got')"; ok=0
+  fi
+  [ "$ok" = "1" ]
+}
+# Salida anomala (exit a mitad, INT/TERM): limpiar igualmente y no dar por buena la ejecucion.
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  if [ "$CLEANED" != "1" ]; then cleanup || rc=1; fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
 
 # --- fixtures ---
 sql "insert into accounts(username,password_hash) values ('st_${SFX}_A','x'),('st_${SFX}_B','x'),('st_${SFX}_C','x');
@@ -97,7 +148,10 @@ expect_val  world_clock_cascade_deleted "select count(*) from world_clock wc whe
 
 # 8. mundo por defecto (migracion 000002)
 expect_val  default_world_single "select count(*) from worlds where slug='valle-muerto'" 1
-expect_val  default_world_fields "select name||'|'||engine_address||'|'||pvp||'|'||max_players||'|'||status from worlds where slug='valle-muerto' and engine_address='127.0.0.1:7777'" 'Valle Muerto|127.0.0.1:7777|false|8|active'
+# engine_address es configuracion del operador (make seed): no se exige un valor concreto, solo
+# la gramatica host:puerto.
+expect_val  default_world_fields "select name||'|'||pvp||'|'||max_players||'|'||status from worlds where slug='valle-muerto'" 'Valle Muerto|false|8|active'
+expect_val  default_world_address_grammar "select (engine_address ~ '$ADDR_RE')::text from worlds where slug='valle-muerto'" true
 expect_val  default_world_clock  "select current_turn from world_clock where world_id=(select id from worlds where slug='valle-muerto')" 0
 
 # 9. idempotencia: ejecutar DIRECTAMENTE el up dos veces (sin migrate) no cambia el numero de filas
@@ -106,8 +160,10 @@ run_seed_sql() { "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1
 BEFORE="$(cnt)"
 if run_seed_sql && run_seed_sql; then AFTER="$(cnt)"; else AFTER="la ejecucion directa fallo"; fi
 if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then echo "OK seed_up_idempotent_direct ($BEFORE)"; else echo "FAIL seed_up_idempotent_direct (antes '$BEFORE', despues '$AFTER')"; FAILS=$((FAILS+1)); fi
-# sin "on conflict" el segundo insert fallaria con 23505 en worlds_slug_key
-expect_fail seed_duplicate_without_on_conflict 23505 worlds_slug_key "insert into worlds(slug,name,engine_address) values ('valle-muerto','x','x:1')"
+# sin "on conflict" el segundo insert fallaria con 23505 en worlds_slug_key. El preflight ya exige
+# que 'valle-muerto' exista; ademas va en una transaccion con rollback: aunque el insert llegara a
+# funcionar (FAIL), no deja ninguna fila.
+expect_fail seed_duplicate_without_on_conflict 23505 worlds_slug_key "begin; insert into worlds(slug,name,engine_address) values ('valle-muerto','x','x:1'); rollback;"
 
 # 10. make seed / db/seed.sh: validacion ANTES de tocar nada
 SEEDSH="$HERE/../seed.sh"
@@ -127,22 +183,23 @@ seed_rejects seed_rejects_port_70000   "127.0.0.1:70000"
 seed_rejects seed_rejects_port_0       "127.0.0.1:0"
 seed_rejects seed_rejects_injection    "x'; drop table worlds; --:1"
 expect_val  worlds_table_survives_injection "select count(*) from worlds where slug='valle-muerto'" 1
-if ENGINE_ADDRESS="10.1.2.3:9999" bash "$SEEDSH" >/dev/null 2>&1; then
-  expect_val seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
+# "Valor sin cambios" = la direccion GUARDADA al empezar (no un valor por defecto fijo).
+if ENGINE_ADDRESS="$TEST_ADDR" bash "$SEEDSH" >/dev/null 2>&1; then
+  expect_val seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
 else echo "FAIL seed_changes_address (seed.sh fallo)"; FAILS=$((FAILS+1)); fi
-if ENGINE_ADDRESS="127.0.0.1:7777" bash "$SEEDSH" >/dev/null 2>&1; then
-  expect_val seed_restores_default "select engine_address from worlds where slug='valle-muerto'" "127.0.0.1:7777"
-else echo "FAIL seed_restores_default (seed.sh fallo)"; FAILS=$((FAILS+1)); fi
+if ENGINE_ADDRESS="$SAVED_ADDR" bash "$SEEDSH" >/dev/null 2>&1; then
+  expect_val seed_restores_saved "select engine_address from worlds where slug='valle-muerto'" "$SAVED_ADDR"
+else echo "FAIL seed_restores_saved (seed.sh fallo con la direccion guardada '$SAVED_ADDR')"; FAILS=$((FAILS+1)); fi
 # mismo recorrido a traves de "make seed" (si hay make en el PATH; en MSYS2: export PATH=$PATH:/c/msys64/usr/bin)
 if command -v make >/dev/null 2>&1; then
   MKDIR="$HERE/../.."
-  make -C "$MKDIR" seed ENGINE_ADDRESS="10.1.2.3:9999" >/dev/null 2>&1
-  expect_val make_seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
+  make -C "$MKDIR" seed ENGINE_ADDRESS="$TEST_ADDR" >/dev/null 2>&1
+  expect_val make_seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
   make -C "$MKDIR" seed ENGINE_ADDRESS="x'; drop table worlds; --:1" >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne 0 ]; then echo "OK make_seed_rejects_injection"; else echo "FAIL make_seed_rejects_injection (rc=0)"; FAILS=$((FAILS+1)); fi
-  expect_val make_seed_injection_untouched "select engine_address from worlds where slug='valle-muerto'" "10.1.2.3:9999"
-  make -C "$MKDIR" seed ENGINE_ADDRESS="127.0.0.1:7777" >/dev/null 2>&1
-  expect_val make_seed_restores_default "select engine_address from worlds where slug='valle-muerto'" "127.0.0.1:7777"
+  expect_val make_seed_injection_untouched "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
+  make -C "$MKDIR" seed ENGINE_ADDRESS="$SAVED_ADDR" >/dev/null 2>&1
+  expect_val make_seed_restores_saved "select engine_address from worlds where slug='valle-muerto'" "$SAVED_ADDR"
 else
   echo "FAIL make_seed (make no esta en el PATH)"; FAILS=$((FAILS+1))
 fi
@@ -152,6 +209,9 @@ printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'st_${SFX
   | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$EVIL" >/dev/null 2>&1
 expect_val  psql_variable_keeps_injection_literal "select count(*) from worlds where slug='st_${SFX}_w' and engine_address = \$\$x'; drop table worlds; --:1\$\$" 1
 expect_val  psql_variable_worlds_still_exist "select to_regclass('public.worlds') is not null" t
+
+# limpieza explicita (cuenta como comprobacion: borra las filas st_ y restaura la direccion guardada)
+cleanup || FAILS=$((FAILS+1))
 
 if [ "$FAILS" -ne 0 ]; then echo "RESULTADO: $FAILS comprobaciones FAIL"; exit 1; fi
 echo "RESULTADO: todo OK"

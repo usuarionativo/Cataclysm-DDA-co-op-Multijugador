@@ -35,13 +35,13 @@ make -C infra down     # detiene, conserva los datos
 make -C infra clean CONFIRM=yes   # down -v: BORRA los volúmenes pgdata y redisdata
 ```
 
-`make clean` sin `CONFIRM=yes` no hace nada: imprime un aviso en español y termina con código 1. `make psql` necesita una terminal interactiva (TTY); sin ella, usar `docker compose exec -T postgres ...` como en "Verificación manual".
+`make clean` sin `CONFIRM=yes` (exacto, en la línea de comandos de make) no hace nada: imprime un aviso en español y termina con código 1. Un `CONFIRM=yes` exportado en el entorno (`export CONFIRM=yes`, o `CONFIRM=yes make clean`) **no** vale: el `Makefile` comprueba `$(origin CONFIRM)` además del valor, igual que en `make migrate-down`. `make psql` necesita una terminal interactiva (TTY); sin ella, usar `docker compose exec -T postgres ...` como en "Verificación manual".
 
 En PowerShell, sin `make`, el equivalente directo:
 
 ```powershell
 cd infra
-docker compose up -d --wait
+docker compose up -d --wait --build
 docker compose ps
 docker compose down
 ```
@@ -62,9 +62,9 @@ make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BOR
 make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
 ```
 
-`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000002` aplicada borra el mundo por defecto; la siguiente vez (`000001`) elimina todo el esquema y sus datos.
+`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make; un `CONFIRM` exportado en el entorno, `CONFIRM=YES` o `CONFIRM=yesno` no valen) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000002` aplicada borra el mundo por defecto; la siguiente vez (`000001`) elimina todo el esquema y sus datos.
 
-`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir, así que se puede repetir. Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen.
+`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir (prefijo literal con `starts_with`, también si termina a mitad o con Ctrl+C; si la limpieza falla, da `FAIL`), así que se puede repetir. No depende de la `engine_address` configurada de `valle-muerto` (`make seed`): exige que el mundo exista (si no, `FAIL` sin tocar nada), guarda su dirección al empezar, la cambia temporalmente para probar `make seed` y la **restaura exactamente** al salir (comprobación `engine_address_restored_after_run`). Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen.
 
 La URL de conexión del `migrator` lleva la contraseña y es visible con `docker inspect` (limitación aceptada en local). Si la contraseña contiene `@`, `/` o `:` la URL se rompe: la contraseña generada en `infra/.env` debe ser alfanumérica (p. ej. `openssl rand -hex 24`).
 
@@ -238,17 +238,21 @@ El gateway lee cinco variables, todas obligatorias. Si falta una (o está vacía
 | `DATABASE_URL` | la construye `docker-compose.yml`: `postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable` |
 | `REDIS_URL` | la construye `docker-compose.yml`: `redis://:${REDIS_PASSWORD}@redis:6379/0` |
 | `JWT_SECRET` | `infra/.env`; mínimo 32 caracteres |
-| `TICKET_SECRET` | `infra/.env`; mínimo 32 caracteres |
+| `TICKET_SECRET` | `infra/.env`; mínimo 32 caracteres; **distinto** de `JWT_SECRET` |
 | `LISTEN_ADDR` | fija en compose: `:8080` dentro del contenedor |
+
+`JWT_SECRET` y `TICKET_SECRET` deben ser **distintos**: si son iguales, el gateway no arranca (`config: JWT_SECRET y TICKET_SECRET deben ser distintos`; el error nombra ambas variables y nunca su valor; `TestLoadEqualSecretsRejected`). Motivo: en I3 `TICKET_SECRET` se copiará al entorno del motor C++, y si coincidiera con `JWT_SECRET` una fuga del motor permitiría falsificar access tokens de cualquier cuenta.
 
 Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben ser alfanuméricas (`openssl rand -hex 24`). Generar los secretos del gateway con `openssl rand -hex 32` (64 caracteres) y añadirlos a `infra/.env`; con los `CAMBIAME` de `.env.example` el gateway se niega a arrancar por ser demasiado cortos. `GATEWAY_PORT` (opcional, por defecto `8080`) cambia el puerto del host, siempre en `127.0.0.1`. Como con el `migrator`, las URL con contraseña son visibles con `docker inspect` (aceptado en local). El gateway no escribe en sus registros ni secretos ni cuerpos de petición.
 
 ### Imágenes y apagado
 
-- `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.27-alpine`, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB).
+- `infra/gateway/Dockerfile` tiene las etapas `test` (sobre `golang:1.27-alpine`, solo para `make test`), `build` (cachés de módulos y de compilación de BuildKit, `--mount=type=cache`) y `runtime` (`alpine:3.20` con el binario estático, usuario sin privilegios `gateway` uid 10001, unos 22 MB). **Aviso**: `alpine:3.20` está fuera de soporte desde abril de 2026 (sin parches de seguridad); se migrará en I4 a una Alpine con soporte o a una imagen distroless con el healthcheck escrito en Go. En I2 no se cambia.
 - `docker compose stop gateway` envía `SIGTERM`: el gateway deja de aceptar conexiones, termina las peticiones en curso (hasta 10 s), cierra el pool de PostgreSQL y sale con código 0.
 
 ### Límite de peticiones
+
+**Desviación de la spec (§7.1)**: la spec decía que Redis guardaría las «sesiones». No es así: las sesiones (refresh tokens hasheados, rotación, revocación) viven en **PostgreSQL** (tabla `sessions`, §5 de la spec), con transacciones y auditoría. Redis lo usa **solo el gateway**, y solo para el límite de peticiones (contadores desechables que caducan solos).
 
 Dos limitadores sobre Redis (`internal/ratelimit`, `go-redis/v9`), ambos con **ventana fija de 60 s**:
 
@@ -257,7 +261,7 @@ Dos limitadores sobre Redis (`internal/ratelimit`, `go-redis/v9`), ambos con **v
 | Global por IP | middleware de **toda** petición: dentro del `recover`, **antes** de leer el cuerpo, del 413, del 415, del 404 y de `RequireAuth`. Cubre todas las rutas (`/healthz`, `/v1/refresh` y rutas inexistentes incluidas) | `ip:<ip>` | 60 peticiones |
 | Login por IP y usuario | dentro de `POST /v1/login`, **después** de leer el JSON y normalizar el usuario y **antes** de buscar la cuenta y de verificar la contraseña | `login:<ip>:<usuario normalizado>` (o `login:<ip>:invalid` si el usuario no es válido) | 5 intentos |
 
-- **Clave en Redis**: `rl:` + clave lógica + `:` + número de ventana (`floor(unix / 60)`), p. ej. `rl:login:172.26.0.1:ana_1:29900880`. Cada ventana tiene su propio contador; el reloj del gateway decide la ventana (en las pruebas se inyecta). El `INCR` y el `PEXPIRE` (TTL de 2 ventanas, solo para que Redis borre contadores viejos) van en **un único script Lua, atómico**: una caída entre los dos no puede dejar una clave sin TTL que bloquee para siempre, y si el script encuentra una clave sin TTL se lo pone (`TestKeyAlwaysHasTTL`, `TestCrashBetweenIncrAndExpire`).
+- **Clave en Redis**: `rl:` + clave lógica + `:` + número de ventana (`floor(unix / 60)`), p. ej. `rl:login:172.26.0.1:ana_1:29900880`. Cada ventana tiene su propio contador; el reloj del gateway decide la ventana (en las pruebas se inyecta). El `INCR` y el `PEXPIRE` (TTL de 2 ventanas, solo para que Redis borre contadores viejos) van en **un único script Lua, atómico**: una caída entre los dos no puede dejar una clave sin TTL, y si el script encuentra una clave huérfana sin TTL se lo pone (`TestKeyAlwaysHasTTL`, `TestCrashBetweenIncrAndExpire`). Una clave sin TTL no bloquearía a nadie (el número de ventana forma parte de la clave, así que la ventana siguiente usa otra): solo dejaría memoria sin liberar en Redis.
 - **Sin inyección en la clave**: el usuario normalizado solo puede contener `[a-z0-9_]` (3-32), el marcador `invalid` es fijo y la IP sale de `netip` (forma canónica) o es el texto fijo `unknown`. Nunca entra texto del cliente sin validar. (`invalid` coincide con un usuario real posible llamado `invalid`; como la clave lleva también la IP, compartir cubo solo afecta a los intentos de esa misma IP: inocuo.)
 - **Todas las peticiones cuentan**, también las bloqueadas, pero la ventana es fija: insistir no alarga el bloqueo; al cambiar de ventana el contador empieza de cero.
 - **Compromiso de la ventana fija**: alrededor del borde de una ventana un cliente puede encadenar hasta 2× el límite (p. ej. 5 intentos en el segundo 59 y otros 5 en el segundo 0 de la siguiente). Es aceptable para frenar fuerza bruta; una ventana deslizante costaría más memoria y complejidad.
@@ -410,9 +414,10 @@ printf '%s\n' "$TICKET" | docker compose -f infra/docker-compose.yml run --rm -T
 | `join_unknown_world`, `join_without_content_type` | `404 {"error":"unknown_world"}`; con Bearer válido pero sin `Content-Type` → `415 {"error":"unsupported_media_type"}` |
 | `refresh`, `refresh_reuse_old`, `refresh_new_revoked_by_reuse` | rotación `200` con refresh nuevo; el viejo otra vez → `401 {"error":"invalid_token"}`; y el nuevo también queda muerto (el reuso revocó todas las sesiones) → `401` |
 | `login_after_revoke_all`, `logout`, `logout_idempotent`, `refresh_after_logout` | nuevo login `200`; `POST /v1/logout` → `204` sin cuerpo (y otra vez `204`); ese refresh después → `401` |
-| `no_plaintext_db` | `pg_dump` dentro del contenedor: la contraseña de la ejecución aparece **0** veces. Control positivo: el nombre de usuario sí aparece (si no, la búsqueda no vale y el paso falla) |
+| `no_plaintext_db` | `pg_dump` dentro del contenedor: la contraseña de la ejecución, **cada** access token, **cada** refresh token y el ticket aparecen **0** veces. Control positivo: el nombre de usuario sí aparece (si no, la búsqueda no vale y el paso falla). `E2E_SELFCHECK=1 bash infra/e2e/e2e.sh` prueba esta comprobación con volcados falsos (un token, el ticket o la contraseña en el volcado → falla; volcado limpio → pasa) **sin tocar la pila** |
 | `no_plaintext_logs` | `docker compose logs gateway`: la contraseña, los access/refresh tokens y el ticket aparecen **0** veces. Control positivo: el `account_id` de la ejecución aparece (lo escribe el aviso de reuso de refresh). Cubre **solo** el servicio `gateway` (no postgres ni redis) y, como el gateway no tiene registro de accesos, es sobre todo una guarda de regresión (detecta que alguien añada un log con el cuerpo o un token) |
-| `cleanup` | siempre (también si un paso falla a mitad; `trap EXIT`): borra **solo** las filas de esta ejecución (sesiones y personajes de su cuenta, filas de `audit_log` con actor = su usuario, el usuario inexistente probado o su `account_id`, y la cuenta) y comprueba que quedan 0. Las claves `rl:` de Redis se dejan: caducan solas |
+| `register_id_matches_db` | el `account_id` devuelto por el registro es el id de ese usuario en la base (si no, aborta) |
+| `cleanup` | siempre (también si un paso falla a mitad; `trap EXIT`): borra **solo** las filas de esta ejecución y comprueba que quedan 0. La cuenta se elige **únicamente por el nombre de usuario** de la ejecución (`e2e_<16 hex>`, validado con regex); el `account_id` del gateway solo se compara con el id de ese usuario en la base y, si no coincide (o no es un UUID), el recorrido **falla** (`cleanup_account_id`) y se borra solo por nombre. Se borran las sesiones y personajes de esa cuenta, las filas de `audit_log` cuyo actor es su usuario, el usuario inexistente probado o el id de esa cuenta, y la cuenta. Las claves `rl:` de Redis se dejan: caducan solas |
 
 **Secretos**: cada ejecución usa un usuario `e2e_<16 hex>` y una contraseña aleatoria nuevos. La contraseña, los tokens y el ticket solo viven en variables del shell **no exportadas** (no pasan al entorno de ningún proceso hijo): llegan a `curl` por stdin como archivo de configuración (`curl -K -`, escrito con el `printf` interno de bash), el ticket llega a `verify-ticket` por stdin y las búsquedas de secretos se hacen con coincidencias de cadena de bash; nada de eso aparece en la línea de comandos (argv) de `curl`, `grep` ni ningún otro proceso (`ps`), ni se escribe en disco, y nunca se imprime. Límites: están en la memoria de bash y de `curl`/`docker` mientras corren, y viajan en claro por HTTP en `127.0.0.1` (sin TLS en esta etapa).
 
@@ -455,11 +460,13 @@ Aceptadas para desarrollo local en `127.0.0.1`; hay que resolverlas antes de exp
 4. **Access tokens no revocables**: tras un logout, un reuso de refresh o un baneo, un access token ya emitido sigue valiendo hasta **15 min** en todas las rutas con Bearer, **incluido `/v1/join` tras un logout o un reuso**: quien haya robado el token puede seguir pidiendo tickets de entrada (y entrar al motor) hasta que caduque. `/v1/join` solo rechaza cuentas baneadas o borradas (no mira las sesiones).
 5. **Ventana de 60 s tras un baneo**: un ticket emitido justo antes del baneo sigue siendo válido para el motor hasta su `exp`; no hay canal de revocación gateway → motor.
 6. **Un refresh antiguo filtrado puede cerrar todas las sesiones de la víctima** (la detección de reuso revoca en bloque) durante sus 7 días de vida.
-7. **Registros durante una caída de Redis**: cada petición escribe un aviso del limitador y una línea de go-redis (~0,75 s por petición); el healthcheck solo ya produce ~24 líneas/min. **No hay rotación de registros de Docker** configurada en compose (`logging: max-size/max-file`) ni limitación de esos avisos; con el disco C: al 98-99 % es un riesgo real si Redis se queda caído mucho tiempo.
+7. **Registros durante una caída de Redis**: cada petición escribe un aviso del limitador y una línea de go-redis (~0,75 s por petición); el healthcheck solo ya produce ~24 líneas/min. Esos avisos no se limitan; desde la revisión final sí hay **rotación de registros de Docker** en compose (anclaje `x-logging`: `json-file`, `max-size: 10m`, `max-file: 3`, es decir, como mucho ~30 MB por contenedor en todos los servicios), así que una caída larga ya no puede llenar el disco.
 8. **Secretos visibles con `docker inspect`**: las URL de conexión con contraseña (`migrator`, `gateway`) y la contraseña de Redis en su línea de comandos.
 9. **Límite por IP compartido en local** y **sin límite específico de registro** (solo el global de 60/min por IP); el *password spraying* desde muchas IP queda fuera de esta etapa (Ruling 9).
 10. **IP por `RemoteAddr`**: detrás de un proxy todo el tráfico compartiría su IP; habrá que decidir qué cabeceras aceptar.
 11. **Sin copia de seguridad programada** de PostgreSQL (`pg_dump` periódico pendiente para I3).
+12. **NAT de Docker Desktop: todos los clientes llegan con la misma IP**. Por el puerto publicado, cada conexión llega al gateway con la IP de la pasarela del bridge de Docker (p. ej. `172.26.0.1`), no con la del cliente. Consecuencias: el límite global de 60/min lo comparten **todos** los clientes; la clave de login `(IP, usuario)` degenera en una clave **por usuario**, lo que reintroduce el bloqueo dirigido del login de una víctima (fallar 5 veces con su nombre) que el Ruling 9 quería evitar; y el motor (I3/I4) también vería a todos los jugadores con una sola IP. Arreglo: un proxy de confianza delante (PROXY protocol, o `X-Forwarded-For` aceptado **solo** de ese proxy) o DNAT en Linux que conserve la IP de origen; se hará junto con TLS, antes de escuchar en una interfaz que no sea el bucle local.
+13. **Imagen runtime fuera de soporte**: `alpine:3.20` dejó de recibir parches en abril de 2026. Migración prevista en I4 (Alpine con soporte o distroless con healthcheck en Go).
 
 ## Cómo levantar, probar y limpiar
 
@@ -472,11 +479,11 @@ export PATH=$PATH:/c/msys64/usr/bin          # make AL FINAL del PATH (al princi
 cp infra/.env.example infra/.env
 # Sustituir cada CAMBIAME de infra/.env por un valor aleatorio ALFANUMÉRICO:
 #   POSTGRES_PASSWORD y REDIS_PASSWORD:   openssl rand -hex 24
-#   JWT_SECRET y TICKET_SECRET (distintos): openssl rand -hex 32
+#   JWT_SECRET y TICKET_SECRET (distintos: si son iguales el gateway no arranca): openssl rand -hex 32
 make -C infra up            # construye el gateway y levanta postgres, redis y gateway (espera a healthy)
 make -C infra migrate       # crea el esquema y el mundo valle-muerto
 make -C infra test-schema   # prueba del esquema: OK/FAIL por comprobación
-make -C infra test          # pruebas Go del gateway (141 de nivel superior, 231 con subtests)
+make -C infra test          # pruebas Go del gateway (143 de nivel superior, 233 con subtests)
 make -C infra e2e           # recorrido completo con curl: termina en "E2E OK"
 ```
 
@@ -485,7 +492,7 @@ make -C infra e2e           # recorrido completo con curl: termina en "E2E OK"
 ### Limpiar
 
 - `make -C infra down`: para los contenedores y **conserva** los datos.
-- `make -C infra clean CONFIRM=yes`: `docker compose down -v`: para los contenedores y **borra los volúmenes** del proyecto: `cdda-infra_pgdata` (toda la base: cuentas, mundos, personajes, sesiones, auditoría), `cdda-infra_redisdata` (contadores del límite) y `cdda-infra_gotestcache` (caché de compilación de las pruebas, ~0,9 GB). Las imágenes no se borran. Después hay que volver a `make up` y `make migrate`. Sin `CONFIRM=yes` exacto en la línea de comandos no hace nada.
+- `make -C infra clean CONFIRM=yes`: `docker compose down -v`: para los contenedores y **borra los volúmenes** del proyecto: `cdda-infra_pgdata` (toda la base: cuentas, mundos, personajes, sesiones, auditoría), `cdda-infra_redisdata` (contadores del límite) y `cdda-infra_gotestcache` (caché de compilación de las pruebas, ~0,9 GB). Las imágenes no se borran. Después hay que volver a `make up` y `make migrate`. Sin `CONFIRM=yes` exacto en la línea de comandos no hace nada (un `CONFIRM` exportado en el entorno no cuenta).
 - `make e2e` borra sus propias filas al terminar (también si falla a mitad): no hace falta limpiar nada a mano tras un recorrido.
 
 ### PowerShell
@@ -520,11 +527,11 @@ Comparación con la línea base de la Task 1 (arriba). `docker system df` sigue 
 | Volúmenes (total) | 78 | 81: `cdda-infra_pgdata` 63 MB, `cdda-infra_redisdata` 8 KB, `cdda-infra_gotestcache` 906 MB |
 | Contenedores (total, incluidos parados) | 22 | 26 (`gateway`, `postgres`, `redis` en marcha y `migrator` terminado) |
 | Memoria (`docker stats --no-stream`) | postgres ~32 MiB, redis ~3 MiB | gateway 134 MiB (tras varios argon2id de 64 MiB; Go conserva el montón), postgres 28 MiB, redis 4 MiB, de 4,3 GB de la VM |
-| Pruebas | — | `make test`: 141 pruebas de nivel superior, 231 con subtests, 0 fallos, 0 omitidas; `make e2e`: 25 líneas `OK` (24 pasos + limpieza) con 18 peticiones |
+| Pruebas | — | `make test`: 141 pruebas de nivel superior, 231 con subtests, 0 fallos, 0 omitidas; `make e2e`: 25 líneas `OK` (24 pasos + limpieza) con 18 peticiones. Tras la revisión final: 143 / 233 pruebas Go y 26 líneas `OK` en el e2e (nuevo paso `register_id_matches_db`) |
 
 Lo más grande y prescindible es `cdda-infra_gotestcache` (~0,9 GB; se regenera en la siguiente `make test`) y la imagen de pruebas: si falta disco se pueden borrar con `docker volume rm cdda-infra_gotestcache` y `docker rmi cdda-infra-gateway-test:dev`.
 
 ## Qué sigue
 
 - **I3 · motor ↔ base de datos**: el motor C++ validará el ticket de entrada. Sus oráculos son `infra/gateway/testdata/ticket_vectors.json` (debe dar el `expect` de los 55 casos, sin cambios) y `gateway verify-ticket`; ver «Ticket de entrada: formato y contrato con el motor C++» (comparación en tiempo constante, base64url estricto, `exp` como int64 con comprobación de desbordamiento, sin tope de `exp`). El motor **crea el personaje en su primera entrada** (el ticket llega con `chr: null`) y decide `max_players`. También queda para I3 la copia de seguridad programada con `pg_dump`.
-- **I4 · motor en un contenedor**: el motor se unirá a la red de compose. Antes de exponer nada fuera de `127.0.0.1` hay que resolver la lista «Seguridad pospuesta» (TLS como mínimo), configurar la **rotación de registros de Docker** (`logging: max-size/max-file`) y **limitar los avisos** que se repiten mientras Redis está caído.
+- **I4 · motor en un contenedor**: el motor se unirá a la red de compose. Antes de exponer nada fuera de `127.0.0.1` hay que resolver la lista «Seguridad pospuesta» (TLS como mínimo), poner un proxy de confianza para la IP real de los clientes (punto 12), migrar la imagen runtime fuera de `alpine:3.20` y **limitar los avisos** que se repiten mientras Redis está caído (la rotación de registros de Docker ya está en compose).

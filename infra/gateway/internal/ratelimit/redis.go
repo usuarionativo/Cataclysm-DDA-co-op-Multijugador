@@ -6,8 +6,10 @@
 // ventana de reloj. La ventana la decide el reloj inyectado (now), no el TTL de
 // Redis; el TTL (2 ventanas) solo sirve para que Redis borre los contadores
 // viejos. El INCR y el PEXPIRE van en UN script Lua (atómico): una caída
-// entre los dos no puede dejar nunca una clave sin TTL que bloquee para
-// siempre; además, si el script encuentra una clave sin TTL, se lo pone.
+// entre los dos no puede dejar una clave sin TTL; además, si el script
+// encuentra una clave huérfana sin TTL, se lo pone. Una clave sin TTL no
+// bloquearía a nadie (el número de ventana forma parte de la clave: en la
+// ventana siguiente se usa otra clave), solo dejaría memoria sin liberar.
 //
 // Compromiso conocido de la ventana fija: un cliente puede hacer `limit`
 // intentos al final de una ventana y otros `limit` al principio de la

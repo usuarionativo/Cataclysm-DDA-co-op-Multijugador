@@ -79,3 +79,31 @@ func TestLoadShortSecret(t *testing.T) {
 		t.Fatalf("Load con secretos de 32 caracteres: %v", err)
 	}
 }
+
+func TestLoadEqualSecretsRejected(t *testing.T) {
+	setAll(t)
+	same := "secreto-compartido-de-prueba-de-32-caracteres-o-mas"
+	t.Setenv("JWT_SECRET", same)
+	t.Setenv("TICKET_SECRET", same)
+	_, err := Load()
+	if err == nil {
+		t.Fatalf("Load con JWT_SECRET == TICKET_SECRET: se esperaba error")
+	}
+	for _, name := range []string{"JWT_SECRET", "TICKET_SECRET"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Fatalf("el error no nombra %s: %q", name, err)
+		}
+	}
+	if strings.Contains(err.Error(), same) {
+		t.Fatalf("el error contiene el valor del secreto: %q", err)
+	}
+}
+
+func TestLoadDistinctSecretsAccepted(t *testing.T) {
+	setAll(t)
+	t.Setenv("JWT_SECRET", strings.Repeat("d", 32))
+	t.Setenv("TICKET_SECRET", strings.Repeat("d", 31)+"e") // difieren en un solo byte
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load con secretos distintos: %v", err)
+	}
+}

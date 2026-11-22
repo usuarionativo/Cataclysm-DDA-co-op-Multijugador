@@ -37,9 +37,15 @@
 #   verify-ticket, psql, pg_dump y docker logs no pasan por el gateway (no cuentan).
 #
 # LIMPIEZA: al salir (trap EXIT, tambien si un paso falla a mitad) se borran SOLO las filas de
-# esta ejecucion: sesiones y personajes de la cuenta, filas de audit_log cuyo actor es el
-# usuario, el usuario inexistente o el account_id, y la cuenta. Las claves rl: de Redis se dejan
-# (caducan solas).
+# esta ejecucion. La cuenta se elige UNICAMENTE por el nombre de usuario de la ejecucion
+# (e2e_<hex>, validado con regex); el account_id que devuelve el gateway solo se usa para
+# compararlo con el id de ese usuario en la base (si no coincide: FAIL y se borra por nombre).
+# Se borran las sesiones y personajes de esa cuenta, las filas de audit_log cuyo actor es el
+# usuario, el usuario inexistente de la ejecucion o el id de esa cuenta, y la cuenta. Las claves
+# rl: de Redis se dejan (caducan solas).
+#
+# AUTOVERIFICACION: E2E_SELFCHECK=1 bash e2e/e2e.sh prueba la comprobacion "sin texto en claro
+# en la base" con volcados falsos (sin tocar la pila).
 set -u
 export MSYS_NO_PATHCONV=1
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -49,12 +55,69 @@ BASE="${E2E_BASE_URL:-http://127.0.0.1:8080}"
 PLANNED=18
 WORLD_SLUG="valle-muerto"
 
+FAILS=0
+count_in() { # count_in <texto> <aguja> -> numero de apariciones (bash puro)
+  local hay="$1" needle="$2" rest
+  [ -z "$needle" ] && { echo 0; return; }
+  rest="${hay//"$needle"/}"
+  echo $(( (${#hay} - ${#rest}) / ${#needle} ))
+}
+# check_dump <volcado> <rc de pg_dump>: comprobacion "sin texto en claro en la base". Cuenta en el
+# volcado la contrasena Y cada token/ticket de SECRETS (todos deben dar 0), con los controles
+# positivos (cabecera de pg_dump y el usuario de la ejecucion presente). Deja el veredicto en
+# DUMP_OK (1/0) y el texto en DUMP_MSG (sin secretos: solo recuentos).
+check_dump() {
+  local dump="$1" rc="$2" n_pw n_user n s i=0 leaks=""
+  DUMP_OK=0
+  if [ "$rc" -ne 0 ] || [[ "$dump" != *"PostgreSQL database dump"* ]]; then
+    DUMP_MSG="pg_dump fallo (rc=$rc): ${dump:0:200}"; return 1
+  fi
+  n_user="$(count_in "$dump" "$E2E_USER")"
+  if [ "$n_user" -lt 1 ]; then
+    DUMP_MSG="control positivo fallido: el usuario $E2E_USER no aparece en el volcado (${#dump} bytes): la busqueda no es fiable"; return 1
+  fi
+  n_pw="$(count_in "$dump" "$PW")"; [ "$n_pw" -ne 0 ] && leaks="$leaks contrasena=$n_pw"
+  for s in "${SECRETS[@]}"; do
+    i=$((i + 1))
+    n="$(count_in "$dump" "$s")"; [ "$n" -ne 0 ] && leaks="$leaks secreto#$i=$n"
+  done
+  if [ -n "$leaks" ]; then
+    DUMP_MSG="texto en claro en el volcado de la base:$leaks (secreto#1..: access/refresh/ticket por orden de aparicion)"; return 1
+  fi
+  DUMP_OK=1
+  DUMP_MSG="pg_dump ${#dump} bytes: contrasena y ${#SECRETS[@]} tokens/ticket con 0 apariciones; control positivo: usuario $n_user"
+}
+
+# --- modo de autoverificacion: E2E_SELFCHECK=1 bash e2e/e2e.sh -------------------------------
+# No toca la pila (ni docker ni curl): alimenta check_dump con volcados FALSOS y exige que un
+# token, el ticket o la contrasena en el volcado hagan fallar el paso, y que un volcado limpio pase.
+if [ -n "${E2E_SELFCHECK:-}" ]; then
+  E2E_USER="e2e_00112233aabbccdd"; PW="Pw-fake-password-selfcheck-0000000-x"
+  SECRETS=("fakeAccess.eyJ0ZXN0IjoxfQ.sig1" "fakeRefreshTokenAAAABBBBCCCC" "fakeTicketPayload.sig2")
+  HDR="-- PostgreSQL database dump"$'\n'
+  ROW=$'\n'"COPY public.accounts (id, username) FROM stdin;"$'\n'"1f0e	$E2E_USER"$'\n'
+  sc() { # sc <nombre> <esperado ok|fail> <volcado> [rc]
+    check_dump "$3" "${4:-0}"
+    local got=fail; [ "$DUMP_OK" = "1" ] && got=ok
+    if [ "$got" = "$2" ]; then echo "OK selfcheck_$1 ($got: $DUMP_MSG)"; else echo "FAIL selfcheck_$1 (esperado $2, obtenido $got: $DUMP_MSG)"; FAILS=$((FAILS + 1)); fi
+  }
+  sc clean_dump_passes        ok   "$HDR$ROW"
+  sc access_token_in_dump     fail "$HDR$ROW"$'\n'"x	${SECRETS[0]}"
+  sc refresh_token_in_dump    fail "$HDR$ROW"$'\n'"\\x00	${SECRETS[1]}	2026"
+  sc ticket_in_dump           fail "$HDR${SECRETS[2]}$ROW"
+  sc password_in_dump         fail "$HDR$ROW$PW"
+  sc missing_user_control     fail "$HDR"$'\n'"COPY public.accounts (id, username) FROM stdin;"
+  sc missing_dump_header      fail "$ROW"
+  sc pg_dump_nonzero_rc       fail "$HDR$ROW" 1
+  if [ "$FAILS" -ne 0 ]; then echo "E2E SELFCHECK FAIL: $FAILS"; exit 1; fi
+  echo "E2E SELFCHECK OK"; exit 0
+fi
+
 if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose); else COMPOSE=(docker-compose); fi
 CURL="$(command -v curl || true)"
 [ -z "$CURL" ] && [ -x /mingw64/bin/curl ] && CURL=/mingw64/bin/curl
 if [ -z "$CURL" ]; then echo "FAIL setup: no se encuentra curl"; exit 1; fi
 
-FAILS=0
 REQS=0
 ok()   { echo "OK $1"; }
 fail() { echo "FAIL $1: $2"; FAILS=$((FAILS + 1)); }
@@ -140,23 +203,38 @@ cleanup() {
   local rc=$? out
   trap - EXIT
   if [ "$ATTEMPTED_REGISTER" = "1" ]; then
-    out="$(psql_q "begin;
+    # La cuenta a borrar se elige SOLO por el nombre de usuario de esta ejecucion (validado con
+    # regex). El account_id que devolvio el gateway no decide que se borra: solo se compara con
+    # el id de ese usuario en la base; si no coincide, la ejecucion FALLA y se borra por nombre.
+    if ! [[ "$E2E_USER" =~ ^e2e_[0-9a-f]{16}$ && "$UNKNOWN_USER" =~ ^e2e_nx_[0-9a-f]{16}$ ]]; then
+      fail cleanup "nombres de usuario de la ejecucion invalidos: no se borra nada"
+    else
+      local db_acc
+      db_acc="$(psql_q "select id from accounts where lower(username) = lower(:'u');" "u=$E2E_USER")"
+      if [ -n "$db_acc" ] && ! [[ "$db_acc" =~ $UUID_RE ]]; then
+        fail cleanup "no se pudo leer el id del usuario $E2E_USER en la base: ${db_acc:0:200}"; db_acc=""
+      fi
+      if [ -n "$ACC_ID" ] && ! { [[ "$ACC_ID" =~ $UUID_RE ]] && [ "$ACC_ID" = "$db_acc" ]; }; then
+        fail cleanup_account_id "el account_id del gateway (${ACC_ID:0:60}) no coincide con el id del usuario $E2E_USER en la base (${db_acc:-ninguno}): se borra SOLO por nombre de usuario"
+      fi
+      out="$(psql_q "begin;
 create temp table e2e_acc on commit drop as
-  select id from accounts where id::text = :'acc' or lower(username) = lower(:'u');
+  select id from accounts where lower(username) = lower(:'u');
 delete from sessions   where account_id in (select id from e2e_acc);
 delete from characters where account_id in (select id from e2e_acc);
 delete from audit_log  where actor in (:'u', :'nx') or actor in (select id::text from e2e_acc);
 delete from accounts   where id in (select id from e2e_acc);
 commit;
-select (select count(*) from accounts where lower(username) = lower(:'u') or id::text = :'acc')
-     + (select count(*) from sessions s where s.account_id::text = :'acc')
-     + (select count(*) from characters c where c.account_id::text = :'acc')
-     + (select count(*) from audit_log where actor in (:'u', :'nx', :'acc'));" \
-      "u=$E2E_USER" "nx=$UNKNOWN_USER" "acc=${ACC_ID:-00000000-0000-0000-0000-000000000000}")"
-    if [ "$out" = "0" ]; then
-      ok "cleanup (filas de esta ejecucion borradas; quedan 0)"
-    else
-      fail cleanup "no se pudieron borrar las filas de esta ejecucion: ${out:0:300}"
+select (select count(*) from accounts where lower(username) = lower(:'u'))
+     + (select count(*) from sessions s where s.account_id::text = :'dbacc')
+     + (select count(*) from characters c where c.account_id::text = :'dbacc')
+     + (select count(*) from audit_log where actor in (:'u', :'nx', :'dbacc'));" \
+        "u=$E2E_USER" "nx=$UNKNOWN_USER" "dbacc=${db_acc:-00000000-0000-0000-0000-000000000000}")"
+      if [ "$out" = "0" ]; then
+        ok "cleanup (filas de esta ejecucion borradas por nombre de usuario; quedan 0)"
+      else
+        fail cleanup "no se pudieron borrar las filas de esta ejecucion: ${out:0:300}"
+      fi
     fi
     local totals
     totals="$(psql_q "select 'accounts=' || (select count(*) from accounts) || ' sessions=' || (select count(*) from sessions) || ' characters=' || (select count(*) from characters) || ' audit_log=' || (select count(*) from audit_log);")"
@@ -219,6 +297,9 @@ req POST /v1/register - "{\"username\":\"$E2E_USER\",\"password\":\"$PW\"}" json
 ACC_ID="$(jstr "$BODY" account_id)"
 if [ "$ST" = "201" ] && [[ "$ACC_ID" =~ $UUID_RE ]] && [ "$BODY" = "{\"account_id\":\"$ACC_ID\"}" ]; then
   ok "register (201, account_id=$ACC_ID)"
+  REG_DB_ID="$(psql_q "select id from accounts where lower(username) = lower(:'u');" "u=$E2E_USER")"
+  if [ "$REG_DB_ID" = "$ACC_ID" ]; then ok "register_id_matches_db (el id del usuario $E2E_USER en la base es el devuelto)"
+  else abort register_id_matches_db "el account_id devuelto no es el id de $E2E_USER en la base (${REG_DB_ID:0:80})"; fi
 else
   abort register "esperado 201 {\"account_id\":<uuid>}, obtenido $(show)"
 fi
@@ -349,24 +430,10 @@ else
 fi
 
 # --- 11. sin texto en claro en la base ni en los registros -----------------------------------
-count_in() { # count_in <texto> <aguja> -> numero de apariciones (bash puro)
-  local hay="$1" needle="$2" rest
-  [ -z "$needle" ] && { echo 0; return; }
-  rest="${hay//"$needle"/}"
-  echo $(( (${#hay} - ${#rest}) / ${#needle} ))
-}
+# (count_in y check_dump estan definidos arriba; E2E_SELFCHECK=1 los prueba sin la pila)
 DUMP="$("${COMPOSE[@]}" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' 2>&1)"
 dump_rc=$?
-n_pw="$(count_in "$DUMP" "$PW")"; n_user="$(count_in "$DUMP" "$E2E_USER")"
-if [ $dump_rc -ne 0 ] || [[ "$DUMP" != *"PostgreSQL database dump"* ]]; then
-  fail no_plaintext_db "pg_dump fallo (rc=$dump_rc): ${DUMP:0:200}"
-elif [ "$n_user" -lt 1 ]; then
-  fail no_plaintext_db "control positivo fallido: el usuario $E2E_USER no aparece en el volcado (${#DUMP} bytes): la busqueda no es fiable"
-elif [ "$n_pw" -ne 0 ]; then
-  fail no_plaintext_db "la contrasena aparece $n_pw vez/veces en el volcado de la base"
-else
-  ok "no_plaintext_db (pg_dump ${#DUMP} bytes: contrasena 0 apariciones; control positivo: usuario $n_user)"
-fi
+if check_dump "$DUMP" "$dump_rc"; then ok "no_plaintext_db ($DUMP_MSG)"; else fail no_plaintext_db "$DUMP_MSG"; fi
 DUMP=""
 LOGS="$("${COMPOSE[@]}" logs --no-color gateway 2>&1)"
 n_acc="$(count_in "$LOGS" "$ACC_ID")"
