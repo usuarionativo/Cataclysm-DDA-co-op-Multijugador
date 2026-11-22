@@ -56,11 +56,15 @@ Las migraciones están en `infra/db/migrations` (formato `golang-migrate`: `NNNN
 
 ```sh
 make -C infra migrate        # aplica las migraciones pendientes (up); "no change" si no hay nada
-make -C infra migrate-down   # revierte UNA migración (down 1)
+make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BORRA tablas y datos
 make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
 ```
 
-`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir, así que se puede repetir.
+`make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. Con la migración actual, `down 1` elimina todo el esquema y sus datos.
+
+`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir, así que se puede repetir. Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen.
+
+La URL de conexión del `migrator` lleva la contraseña y es visible con `docker inspect` (limitación aceptada en local). Si la contraseña contiene `@`, `/` o `:` la URL se rompe: la contraseña generada en `infra/.env` debe ser alfanumérica (p. ej. `openssl rand -hex 24`).
 
 Reglas de borrado:
 

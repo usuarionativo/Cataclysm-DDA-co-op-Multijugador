@@ -28,8 +28,14 @@ psql: ## Abre psql dentro del contenedor de PostgreSQL
 migrate: ## Aplica las migraciones pendientes (up)
 	$(COMPOSE) run --rm migrator
 
-migrate-down: ## Revierte UNA migracion (down 1)
+migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); exige CONFIRM=yes
+ifeq ($(CONFIRM),yes)
 	$(COMPOSE) run --rm --entrypoint sh migrator -c 'migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$POSTGRES_DB?sslmode=disable" down 1'
+else
+	@echo "ERROR: 'make migrate-down' revertiria una migracion: hoy eso BORRA las tablas del esquema y TODOS sus datos (cuentas, mundos, personajes, sesiones)."
+	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes"
+	@exit 1
+endif
 
 test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
 	bash db/tests/schema_test.sh
