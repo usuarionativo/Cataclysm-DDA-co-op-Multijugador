@@ -7,6 +7,9 @@
 # termina a mitad o con INT/TERM). No depende de la engine_address configurada de 'valle-muerto':
 # la guarda al empezar y la restaura EXACTAMENTE al salir (FAIL si no puede).
 export MSYS_NO_PATHCONV=1
+# --selfcheck equivale a SCHEMA_TEST_SELFCHECK=1 (el Makefile lo pasa como argumento: bajo el make
+# de MSYS2 las variables de entorno no llegan a este bash).
+[ "$1" = "--selfcheck" ] && SCHEMA_TEST_SELFCHECK=1
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../.." || exit 1   # infra/: compose toma docker-compose.yml y .env de aqui
 if docker compose version >/dev/null 2>&1; then
@@ -89,33 +92,36 @@ restore_addr() {
 # migrate-down real sobre la base de desarrollo; todo "down" de esta prueba va a $SCR.
 SCR="cdda_scratch_${SFX}"
 REF="cdda_scratch_${SFX}_ref"
-TMPB=""                                  # directorio temporal de volcados falsos (mktemp -d)
-BKDIR="$HERE/../../backups"              # infra/backups (directorio por defecto de la guarda)
-BKFILE="$BKDIR/cdda-st-${SFX}.dump"      # volcado falso en el directorio por defecto
-BKDIR_CREATED=0
+# Volcados falsos: SOLO en un directorio propio bajo infra/ (ignorado por git, .test-backups-*),
+# que la guarda recibe por BACKUP_DIR (relativo a infra/). La prueba NUNCA escribe en el
+# infra/backups/ real: un SIGKILL no se puede atrapar y un volcado falso alli abriria la guarda.
+TB=".test-backups-${SFX}"                # ruta relativa a infra/ (la que ve la guarda)
+TMPB=""                                  # ruta absoluta de $TB una vez creado
+REAL_BK="$HERE/../../backups"            # infra/backups real: solo se limpian restos de versiones antiguas
 
-# cleanup: borra SOLO las filas de esta ejecucion (prefijo literal con starts_with: en LIKE el '_'
-# seria comodin) y restaura la direccion guardada. Devuelve 1 (y lo informa) si algo falla.
-# Cuentas, personajes y sesiones usan el prefijo st_<sfx>; los mundos, st-<sfx> (CHECK de 000003).
+# cleanup: borra SOLO las filas de esta ejecucion (prefijo literal con delimitador y starts_with:
+# en LIKE el '_' seria comodin) y restaura la direccion guardada. Devuelve 1 si algo falla.
+# Cuentas y personajes usan el prefijo st_<sfx>_; las sesiones, user_agent st_<sfx> exacto; los
+# mundos, st-<sfx>- (CHECK de 000003).
 CLEANED=0
 cleanup() {
-  local p="st_${SFX}" pw="st-${SFX}" ok=1 left got
+  local p="st_${SFX}_" pw="st-${SFX}-" pa="st_${SFX}" ok=1 left got
   CLEANED=1
-  if ! sql "delete from characters where starts_with(name, '$p'); delete from sessions where user_agent = '$p'; delete from accounts where starts_with(lower(username), '$p'); delete from worlds where starts_with(slug, '$pw');"; then
+  if ! sql "delete from characters where starts_with(name, '$p'); delete from sessions where user_agent = '$pa'; delete from accounts where starts_with(lower(username), '$p'); delete from worlds where starts_with(slug, '$pw');"; then
     echo "FAIL cleanup_rows: $(short_err)"; ok=0
   fi
-  left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$p') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$pw'))")"
+  left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$pa') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$pw'))")"
   if [ "$left" != "0" ]; then echo "FAIL cleanup_rows_left (quedan '$left' filas de esta ejecucion)"; ok=0; fi
-  # bases de usar y tirar, volcados falsos y (si lo creo esta prueba) infra/backups vacio
+  # bases de usar y tirar y el directorio propio de volcados falsos
   for d in "$SCR" "$REF"; do
     if ! psql_in postgres "drop database if exists $d with (force)"; then echo "FAIL cleanup_drop_$d: $(short_err)"; ok=0; fi
   done
   left="$(val_in postgres "select count(*) from pg_database where datname in ('$SCR','$REF')")"
   if [ "$left" != "0" ]; then echo "FAIL cleanup_scratch_dbs_left ('$left')"; ok=0; fi
-  [ -n "$TMPB" ] && rm -rf "$TMPB"
-  rm -f "$BKFILE"
-  if [ "$BKDIR_CREATED" = "1" ]; then rmdir "$BKDIR" 2>/dev/null; fi
-  if [ -e "$BKFILE" ]; then echo "FAIL cleanup_dummy_backup_left ($BKFILE)"; ok=0; fi
+  if [ -n "$TMPB" ]; then
+    rm -rf "$TMPB"
+    if [ -e "$TMPB" ]; then echo "FAIL cleanup_test_backups_left ($TB)"; ok=0; fi
+  fi
   restore_addr || { echo "FAIL cleanup_restore_address (fallo el update)"; ok=0; }
   got="$(val "select engine_address from worlds where slug='valle-muerto'")"
   if [ "$got" = "$SAVED_ADDR" ]; then
@@ -134,6 +140,22 @@ on_exit() {
 }
 trap on_exit EXIT
 trap 'exit 130' INT TERM
+
+# Restos de ejecuciones MATADAS (SIGKILL/OOM no pasan por el trap):
+# - volcados falsos que una version anterior de esta prueba escribia en el infra/backups/ real:
+#   se borran (abririan la guarda durante 1 h);
+# - bases cdda_scratch_% y directorios .test-backups-* de otras ejecuciones: solo se INFORMAN
+#   (podrian ser de una ejecucion en curso; se borran a mano).
+for f in "$REAL_BK"/cdda-st-*.dump; do
+  [ -e "$f" ] || continue
+  if rm -f "$f"; then echo "INFO borrado volcado falso de una ejecucion anterior: infra/backups/${f##*/}"
+  else echo "FAIL stale_dummy_backup_remove ($f)"; FAILS=$((FAILS+1)); fi
+done
+stale_dbs="$(val_in postgres "select coalesce(string_agg(datname, ' ' order by datname), '') from pg_database where starts_with(datname, 'cdda_scratch_')")"
+[ -n "$stale_dbs" ] && echo "INFO bases de usar y tirar de ejecuciones anteriores (borrar a mano si ya no corre ninguna prueba): $stale_dbs"
+for d in "$HERE"/../../.test-backups-*; do
+  [ -e "$d" ] && echo "INFO directorio de volcados de prueba de una ejecucion anterior: infra/${d##*/}"
+done
 
 # --- fixtures ---
 sql "insert into accounts(username,password_hash) values ('st_${SFX}_A','x'),('st_${SFX}_B','x'),('st_${SFX}_C','x');
@@ -321,68 +343,96 @@ schema_of() {
     | tr -d '\r' | grep -v -e '^\\restrict' -e '^\\unrestrict' -e '^--' -e '^$'
 }
 
-# Seguridad: antes de lanzar NINGUN "make migrate-down" real, la receta (make -n) debe pasar
-# MIGRATE_DB=$SCR tanto a la guarda como al "down 1"; si no (Makefile antiguo o roto), la seccion
+# Seguridad: antes de lanzar NINGUN "make migrate-down" real, la receta (make -n, y tambien con
+# -i, que ignoraria el fallo de una linea aparte) debe tener la guarda y el "down 1" en la MISMA
+# linea unidos por "&&", con MIGRATE_DB=$SCR en ambos; si no (Makefile antiguo o roto), la seccion
 # entera se salta con FAIL: esta prueba jamas puede revertir la base de desarrollo.
-dry="$(command -v make >/dev/null 2>&1 && make -n -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" 2>&1)"
-shape="$(printf '%s\n' "$dry" | awk -v db="$SCR" '/guard_migrate_down\.sh/ && !g {g=NR; gd=index($0, db) > 0} /down 1/ && !d {d=NR; dd=index($0, db) > 0} END {print (g>0 && d>g && gd && dd) ? "ok" : "mal g=" g " d=" d " gd=" gd " dd=" dd}')"
+recipe_shape() {  # <args extra de make...>: "ok" o el motivo
+  make -n "$@" -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" BACKUP_DIR="$TB" 2>&1 | awk -v db="$SCR" -v tb="$TB" '
+    /guard_migrate_down\.sh/ && !seen { seen=1; g=index($0, "guard_migrate_down.sh"); a=index($0, "&&"); d=index($0, "down 1")
+      ok = (a > g && d > a && index(substr($0, 1, a), db) > 0 && index(substr($0, a), db) > 0 && index(substr($0, 1, a), tb) > 0) }
+    END { print (seen && ok) ? "ok" : "mal (seen=" seen+0 " ok=" ok+0 ")" }'
+}
+shape="$(command -v make >/dev/null 2>&1 && recipe_shape)"
+shape_i="$(command -v make >/dev/null 2>&1 && recipe_shape -i)"
 if ! command -v make >/dev/null 2>&1; then
   echo "FAIL migrate_down_guard (make no esta en el PATH)"; FAILS=$((FAILS+1))
-elif [ "$shape" != "ok" ]; then
-  echo "FAIL migrate_down_recipe_runs_guard_first_on_MIGRATE_DB ($shape): se saltan las pruebas de migrate-down"; FAILS=$((FAILS+1))
+elif [ "$shape" != "ok" ] || [ "$shape_i" != "ok" ]; then
+  echo "FAIL migrate_down_recipe_guard_and_down_one_line ($shape / -i: $shape_i): se saltan las pruebas de migrate-down"; FAILS=$((FAILS+1))
 elif ! psql_in postgres "create database $SCR" || ! psql_in postgres "create database $REF"; then
   echo "FAIL scratch_create: $(short_err)"; FAILS=$((FAILS+1))
+elif ! mkdir "$HERE/../../$TB"; then
+  echo "FAIL test_backups_dir_create ($TB)"; FAILS=$((FAILS+1))
 else
-  TMPB="$(mktemp -d)"
-  echo "OK migrate_down_recipe_runs_guard_first_on_MIGRATE_DB"
+  TMPB="$(cd "$HERE/../../$TB" && pwd)"
+  echo "OK migrate_down_recipe_guard_and_down_one_line (con y sin make -i)"
+  # BACKUP_DIR y FORCE_WITH_BACKUP exportados en el entorno no llegan a la guarda (make -n)
+  envline="$(BACKUP_DIR="$TB" FORCE_WITH_BACKUP=yes make -n -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" 2>&1 | grep guard_migrate_down.sh)"
+  case "$envline" in
+    *"guard_migrate_down.sh \"$SCR\" \"\" \"\""*) echo "OK make_env_backup_dir_and_force_ignored";;
+    *) echo "FAIL make_env_backup_dir_and_force_ignored: $envline"; FAILS=$((FAILS+1));;
+  esac
   # base sin esquema (sin tabla characters): nada que proteger, la guarda deja seguir
-  guard_case guard_no_characters_table_proceeds 0 "$REF" "" "$TMPB"
+  guard_case guard_no_characters_table_proceeds 0 "$REF" "" "$TB"
   make_case  scratch_migrate_up 0 migrate MIGRATE_DB="$SCR"
   expect_val_in() { local got; got="$(val_in "$2" "$3")"; if [ "$got" = "$4" ]; then echo "OK $1"; else echo "FAIL $1 (esperado '$4', obtenido '$got')"; FAILS=$((FAILS+1)); fi; }
   expect_val_in scratch_at_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
-  guard_case guard_empty_characters_proceeds 0 "$SCR" "" "$TMPB"
+  guard_case guard_empty_characters_proceeds 0 "$SCR" "" "$TB"
   # personaje desechable (cuenta y mundo desechables) en la base de usar y tirar
   if psql_in "$SCR" "insert into accounts(username,password_hash) values ('st_${SFX}_g','x');
        insert into worlds(slug,name,engine_address) values ('st-${SFX}-g','g','e:1');
        insert into characters(account_id,world_id,name) select a.id, w.id, 'st_${SFX}_gc' from accounts a, worlds w where a.username='st_${SFX}_g' and w.slug='st-${SFX}-g'"; then
     echo "OK scratch_character_fixture"
   else echo "FAIL scratch_character_fixture: $(short_err)"; FAILS=$((FAILS+1)); fi
-  guard_case guard_refuses_with_character        1 "$SCR" ""    "$TMPB"
-  out="$(bash "$GUARD" "$SCR" "" "$TMPB" 2>&1)"
+  guard_case guard_refuses_with_character        1 "$SCR" ""    "$TB"
+  out="$(bash "$GUARD" "$SCR" "" "$TB" 2>&1)"
   case "$out" in *"1 personaje"*) echo "OK guard_message_counts_characters";; *) echo "FAIL guard_message_counts_characters: $(printf '%s' "$out" | head -2 | tr '\r\n' '  ')"; FAILS=$((FAILS+1));; esac
-  guard_case guard_refuses_force_no_backups      1 "$SCR" yes   "$TMPB"
-  guard_case guard_refuses_force_missing_dir     1 "$SCR" yes   "$TMPB/no-existe"
-  printf 'x' > "$TMPB/cdda-old.dump"; touch -d '2 hours ago' "$TMPB/cdda-old.dump"
-  guard_case guard_refuses_force_old_backup      1 "$SCR" yes   "$TMPB"
-  printf 'x' > "$TMPB/cdda-future.dump"; touch -d '2 hours' "$TMPB/cdda-future.dump"
-  guard_case guard_refuses_force_future_backup   1 "$SCR" yes   "$TMPB"
+  # Volcados falsos (solo en $TB). Un volcado valido = cabecera "PGDMP" (pg_dump -Fc), no vacio,
+  # nombre cdda-*.dump y < 1 h. Cada caso negativo se anade ANTES del valido.
+  pgdmp() { printf 'PGDMP\001\016\000\004\010' > "$1"; }   # cabecera de pg_dump -Fc + unos bytes
+  guard_case guard_refuses_force_no_backups      1 "$SCR" yes   "$TB"
+  guard_case guard_refuses_force_missing_dir     1 "$SCR" yes   "$TB/no-existe"
+  printf 'x' > "$TMPB/cdda-onebyte.dump"
+  guard_case guard_refuses_force_one_byte_file   1 "$SCR" yes   "$TB"
+  printf 'hola, esto no es un volcado de pg_dump\n' > "$TMPB/cdda-junk.dump"
+  guard_case guard_refuses_force_arbitrary_bytes 1 "$SCR" yes   "$TB"
+  printf 'PGDM' > "$TMPB/cdda-short.dump"
+  guard_case guard_refuses_force_truncated_header 1 "$SCR" yes  "$TB"
   : > "$TMPB/cdda-empty.dump"
-  guard_case guard_refuses_force_empty_backup    1 "$SCR" yes   "$TMPB"
-  printf 'x' > "$TMPB/cdda-x.sql"; printf 'x' > "$TMPB/x-cdda.dump"
-  guard_case guard_refuses_force_wrong_name      1 "$SCR" yes   "$TMPB"
-  printf 'x' > "$TMPB/cdda-x.dump"
-  guard_case guard_force_fresh_backup_proceeds   0 "$SCR" yes   "$TMPB"
-  guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TMPB"
-  guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TMPB"
-  guard_case guard_refuses_force_yes_space       1 "$SCR" "yes " "$TMPB"
-  guard_case guard_refuses_unknown_db            1 "${SCR}_nope" "" "$TMPB"
-  guard_case guard_refuses_invalid_db_name       1 "x;drop" ""  "$TMPB"
+  guard_case guard_refuses_force_empty_backup    1 "$SCR" yes   "$TB"
+  pgdmp "$TMPB/cdda-old.dump"; touch -d '2 hours ago' "$TMPB/cdda-old.dump"
+  guard_case guard_refuses_force_old_pgdmp       1 "$SCR" yes   "$TB"
+  pgdmp "$TMPB/cdda-future.dump"; touch -d '2 hours' "$TMPB/cdda-future.dump"
+  guard_case guard_refuses_force_future_pgdmp    1 "$SCR" yes   "$TB"
+  pgdmp "$TMPB/cdda-x.sql"; pgdmp "$TMPB/x-cdda.dump"
+  guard_case guard_refuses_force_wrong_name      1 "$SCR" yes   "$TB"
+  # directorio de volcados: solo rutas relativas dentro de infra/
+  guard_case guard_refuses_backup_dir_absolute   1 "$SCR" yes   "$TMPB"
+  guard_case guard_refuses_backup_dir_dotdot     1 "$SCR" yes   "../infra/$TB"
+  guard_case guard_refuses_backup_dir_dotdot_mid 1 "$SCR" yes   "$TB/../$TB"
+  guard_case guard_refuses_backup_dir_bad_chars  1 "$SCR" yes   "$TB x"
+  pgdmp "$TMPB/cdda-x.dump"
+  guard_case guard_force_fresh_pgdmp_proceeds    0 "$SCR" yes   "$TB"
+  guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TB"
+  guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TB"
+  guard_case guard_refuses_force_yes_space       1 "$SCR" "yes " "$TB"
+  guard_case guard_refuses_unknown_db            1 "${SCR}_nope" "" "$TB"
+  guard_case guard_refuses_invalid_db_name       1 "x;drop" ""  "$TB"
+  guard_case guard_refuses_db_name_digit_first   1 "1cdda" ""   "$TB"
   # a traves de make (sobre $SCR): CONFIRM=yes no basta con un personaje presente
   make_case  make_migrate_down_refused_with_character 1 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
   expect_val_in make_refused_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
   expect_val_in make_refused_character_kept    "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
   make_case  make_migrate_down_no_confirm_refused 1 migrate-down MIGRATE_DB="$SCR"
-  # volcado reciente en el directorio por defecto (infra/backups): FORCE_WITH_BACKUP exportado en el
-  # entorno NO vale (solo en la linea de comandos de make, como CONFIRM)
-  if [ ! -d "$BKDIR" ]; then mkdir "$BKDIR" && BKDIR_CREATED=1; fi
-  printf 'x' > "$BKFILE"
-  out="$(FORCE_WITH_BACKUP=yes make -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" 2>&1)"; rc=$?
+  # con un volcado valido en $TB (BACKUP_DIR en la linea de comandos): FORCE_WITH_BACKUP exportado
+  # en el entorno NO vale (solo en la linea de comandos de make, como CONFIRM)
+  out="$(FORCE_WITH_BACKUP=yes make -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" BACKUP_DIR="$TB" 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then echo "OK make_env_force_ignored"; else echo "FAIL make_env_force_ignored (rc=0)"; FAILS=$((FAILS+1)); fi
   expect_val_in make_env_force_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
-  make_case  make_force_with_fresh_backup_proceeds 0 migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes MIGRATE_DB="$SCR"
+  make_case  make_force_with_fresh_backup_proceeds 0 migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes MIGRATE_DB="$SCR" BACKUP_DIR="$TB"
   expect_val_in make_force_down_to_version_2   "$SCR" "select version||'/'||dirty from schema_migrations" '2/false'
   expect_val_in make_force_down_character_kept "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
-  rm -f "$BKFILE"; if [ "$BKDIR_CREATED" = "1" ]; then rmdir "$BKDIR" 2>/dev/null && BKDIR_CREATED=0; fi
+  rm -f "$TMPB"/*
   make_case  scratch_migrate_up_again_1 0 migrate MIGRATE_DB="$SCR"
   expect_val_in scratch_back_to_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
   # sin personajes: la guarda deja seguir y el down de 000003 deja EXACTAMENTE el esquema de 000002

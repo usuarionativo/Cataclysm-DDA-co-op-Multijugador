@@ -273,5 +273,7 @@ VERSION.txt
 infra/.env
 # estado de buildx creado por "make" de MSYS2 (sin HOME) al construir el gateway
 infra/.docker/
-# volcados de la base (llevan hashes de contrasenas): nunca al repositorio
+# volcados de la base (llevan hashes de contraseñas): nunca al repositorio
 infra/backups/
+# volcados falsos de infra/db/tests/schema_test.sh (directorio propio por ejecución)
+infra/.test-backups-*/

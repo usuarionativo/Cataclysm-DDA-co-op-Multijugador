@@ -4,14 +4,18 @@
 #     base               base a revertir; vacio = la de infra/.env (POSTGRES_DB del contenedor)
 #     force_with_backup  "yes" exacto para forzar con personajes (el Makefile solo lo pasa si
 #                        FORCE_WITH_BACKUP=yes vino en la LINEA DE COMANDOS de make)
-#     dir_volcados       por defecto infra/backups (solo las pruebas lo cambian)
+#     dir_volcados       ruta RELATIVA a infra/ (sin '..'); vacio = backups. El Makefile la pasa
+#                        solo si BACKUP_DIR vino en la linea de comandos (las pruebas usan
+#                        .test-backups-<hex> y nunca escriben en infra/backups)
 #   Salida 0 = se puede seguir; distinta de 0 = negado (mensaje en espanol, nada tocado).
 #
 # Regla: si la tabla characters tiene filas, se niega SIEMPRE (CONFIRM=yes no basta), sea cual
 # sea la migracion que se revertiria: el down de 000001 hace DROP TABLE characters (un
 # "on delete restrict" no frena un DROP) y el de 000003 borra la columna saved_at. Solo se
-# permite con force_with_backup=yes Y un volcado infra/backups/cdda-*.dump no vacio con menos
-# de 1 hora (el formato de "make backup"). Falla cerrada: si no puede consultar la base, niega.
+# permite con force_with_backup=yes Y un volcado <dir>/cdda-*.dump de menos de 1 hora que empiece
+# por la cabecera "PGDMP" de pg_dump en formato personalizado (-Fc, el de "make backup"). Falla
+# cerrada: si no puede consultar la base, niega. Nombre de base: ^[a-z][a-z0-9_]{0,62}$ (la misma
+# regla que MIGRATE_SH del Makefile y docs/infra.md).
 export MSYS_NO_PATHCONV=1
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/.." || exit 1   # infra/: compose toma docker-compose.yml y .env de aqui
@@ -25,6 +29,11 @@ deny() {
   echo "No se ha tocado nada." >&2
   exit 1
 }
+
+# directorio de volcados: relativo a infra/, solo [A-Za-z0-9._/-], sin componentes '..'
+if ! [[ "$bdir" =~ ^[A-Za-z0-9._-][A-Za-z0-9._/-]*$ ]] || [[ "/$bdir/" == *"/../"* ]]; then
+  deny "BACKUP_DIR no valido: debe ser una ruta relativa dentro de infra/ (letras, digitos, '.', '_', '-', '/'; sin '..')."
+fi
 
 if [ -n "$db" ] && ! [[ "$db" =~ ^[a-z][a-z0-9_]{0,62}$ ]]; then
   deny "nombre de base no valido (use solo a-z, 0-9 y '_', empezando por letra)."
@@ -49,20 +58,22 @@ if [ "$n" -eq 0 ]; then
 fi
 
 if [ "$force" != "yes" ]; then
-  deny "$name tiene $n personaje(s) (tabla characters). Revertir migraciones los pondria en riesgo: el down de 000001 hace DROP TABLE characters y el de 000003 borra characters.saved_at. CONFIRM=yes no basta. Para forzarlo: haga antes un volcado (infra/backups/cdda-*.dump, de menos de 1 hora) y repita con FORCE_WITH_BACKUP=yes en la linea de comandos de make."
+  deny "$name tiene $n personaje(s) (tabla characters). Revertir migraciones los pondria en riesgo: el down de 000001 hace DROP TABLE characters y el de 000003 borra characters.saved_at. CONFIRM=yes no basta. Para forzarlo: haga antes un volcado de pg_dump -Fc (infra/backups/cdda-*.dump, de menos de 1 hora) y repita con FORCE_WITH_BACKUP=yes en la linea de comandos de make."
 fi
 
 now="$(date +%s)"
 fresh=""
 for f in "$bdir"/cdda-*.dump; do
   [ -f "$f" ] && [ -s "$f" ] || continue
+  # cabecera de pg_dump -Fc: un archivo cualquiera (o el de 1 byte de una prueba matada) no vale
+  [ "$(head -c 5 "$f" 2>/dev/null)" = "PGDMP" ] || continue
   m="$(date -r "$f" +%s 2>/dev/null)" || continue
   age=$((now - m))
   # un archivo con fecha futura (reloj o touch) no cuenta: dejaria la guarda abierta para siempre
   if [ "$age" -ge -60 ] && [ "$age" -lt "$MAX_AGE" ]; then fresh="$f"; fresh_age="$age"; break; fi
 done
 if [ -z "$fresh" ]; then
-  deny "$name tiene $n personaje(s) y FORCE_WITH_BACKUP=yes exige un volcado reciente: no hay ningun archivo $bdir/cdda-*.dump no vacio de menos de 1 hora."
+  deny "$name tiene $n personaje(s) y FORCE_WITH_BACKUP=yes exige un volcado reciente: no hay ningun archivo $bdir/cdda-*.dump con cabecera PGDMP (pg_dump -Fc) de menos de 1 hora."
 fi
 echo "AVISO: $name tiene $n personaje(s); se sigue por FORCE_WITH_BACKUP=yes con el volcado $fresh (hace ${fresh_age} s)."
 exit 0

@@ -27,11 +27,14 @@ psql: ## Abre psql dentro del contenedor de PostgreSQL
 
 # MIGRATE_DB (solo en la linea de comandos; vacio = POSTGRES_DB de infra/.env): base sobre la que
 # actuan migrate y migrate-down. La usa schema_test.sh para probar migrate-down en una base de
-# usar y tirar sin tocar la de desarrollo. FORCE_WITH_BACKUP igual: solo en la linea de comandos.
+# usar y tirar sin tocar la de desarrollo. FORCE_WITH_BACKUP y BACKUP_DIR (directorio de volcados
+# para la guarda, relativo a infra/; por defecto backups) igual: solo en la linea de comandos.
 MIGRATE_DB_ARG = $(if $(filter command line,$(origin MIGRATE_DB)),$(MIGRATE_DB))
 FORCE_ARG = $(if $(filter command line,$(origin FORCE_WITH_BACKUP)),$(FORCE_WITH_BACKUP))
-# Prefijo comun del comando migrate dentro del contenedor ($$1 = MIGRATE_DB o vacio).
-MIGRATE_SH = db="$${1:-$$POSTGRES_DB}"; case "$$db" in ""|*[!a-z0-9_]*) echo "ERROR: MIGRATE_DB no valido" >&2; exit 2;; esac; migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$db?sslmode=disable"
+BACKUP_DIR_ARG = $(if $(filter command line,$(origin BACKUP_DIR)),$(BACKUP_DIR))
+# Prefijo comun del comando migrate dentro del contenedor ($$1 = MIGRATE_DB o vacio). Nombre de
+# base: ^[a-z][a-z0-9_]{0,62}$ (misma regla que db/guard_migrate_down.sh).
+MIGRATE_SH = db="$${1:-$$POSTGRES_DB}"; case "$$db" in ""|[!a-z]*|*[!a-z0-9_]*) echo "ERROR: MIGRATE_DB no valido" >&2; exit 2;; esac; [ $${\#db} -le 63 ] || { echo "ERROR: MIGRATE_DB demasiado largo" >&2; exit 2; }; migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$db?sslmode=disable"
 
 migrate: ## Aplica las migraciones pendientes (up); MIGRATE_DB=base para otra base
 	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) up' _ "$(MIGRATE_DB_ARG)"
@@ -39,11 +42,12 @@ migrate: ## Aplica las migraciones pendientes (up); MIGRATE_DB=base para otra ba
 # Guardas de los objetivos destructivos (migrate-down, clean): CONFIRM=yes debe venir EXACTO y en
 # la LINEA DE COMANDOS de make; $(origin CONFIRM) descarta un CONFIRM exportado en el entorno.
 # migrate-down ademas pasa por db/guard_migrate_down.sh: si characters tiene filas se niega aunque
-# venga CONFIRM=yes, salvo FORCE_WITH_BACKUP=yes con un infra/backups/cdda-*.dump de menos de 1 h.
-migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); CONFIRM=yes y sin personajes (o FORCE_WITH_BACKUP=yes + volcado < 1 h)
+# venga CONFIRM=yes, salvo FORCE_WITH_BACKUP=yes con un infra/backups/cdda-*.dump (cabecera PGDMP de
+# pg_dump -Fc) de menos de 1 h. Guarda y "down 1" van en UNA linea unidas por && para que
+# make -i / -k (o "i" en MAKEFLAGS) no puedan ignorar el fallo de la guarda.
+migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); CONFIRM=yes y sin personajes (o FORCE_WITH_BACKUP=yes + volcado pg_dump -Fc < 1 h)
 ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
-	@bash db/guard_migrate_down.sh "$(MIGRATE_DB_ARG)" "$(FORCE_ARG)"
-	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) down 1' _ "$(MIGRATE_DB_ARG)"
+	bash db/guard_migrate_down.sh "$(MIGRATE_DB_ARG)" "$(FORCE_ARG)" "$(BACKUP_DIR_ARG)" && $(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) down 1' _ "$(MIGRATE_DB_ARG)"
 else
 	@echo "ERROR: 'make migrate-down' revertiria una migracion: hoy eso BORRA las tablas del esquema y TODOS sus datos (cuentas, mundos, personajes, sesiones)."
 	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
@@ -51,8 +55,11 @@ else
 	@exit 1
 endif
 
-test-schema: ## Prueba del esquema (requiere pila arriba y migrada)
-	bash db/tests/schema_test.sh
+# Bajo el make de MSYS2 las variables de entorno no llegan al bash de las recetas (ni exportadas en
+# la propia linea): la autoverificacion se pide en la LINEA DE COMANDOS de make y llega al script
+# como argumento: make test-schema SCHEMA_TEST_SELFCHECK=1
+test-schema: ## Prueba del esquema (pila arriba y migrada); make test-schema SCHEMA_TEST_SELFCHECK=1 para la autoverificacion
+	bash db/tests/schema_test.sh $(if $(SCHEMA_TEST_SELFCHECK),--selfcheck)
 
 test: ## Pruebas Go del gateway (go test -p 1 ./... contra el postgres/redis de compose)
 	$(COMPOSE) --profile test run --rm --build gateway-test

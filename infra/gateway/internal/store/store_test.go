@@ -508,9 +508,11 @@ func TestSessionByHashReportsBanned(t *testing.T) {
 	}
 }
 
-// --- Mundos (I3, Task 1): ListWorlds ordena por slug en orden de BYTES (collate "C").
-// La base usa en_US.utf8, cuya intercalación ignora '-' en el primer nivel: sin
-// collate "C" "…-ab" saldría antes que "…-a-c". En bytes '-' (0x2d) < 'b' (0x62).
+// --- Mundos (I3, Task 1): ListWorlds ordena por slug en orden de BYTES (collate "C"):
+// "…-a-c" antes que "…-ab", porque '-' (0x2d) < 'b' (0x62). Esta prueba usa la tabla
+// real; en la imagen postgres:16-alpine (musl) en_US.utf8 ya compara por bytes, así que
+// por sí sola NO detecta la falta de collate "C" (con glibc sí cambiaría el orden). Eso
+// lo fija TestListWorldsByteOrderIgnoresColumnCollation con una intercalación ICU.
 func TestListWorldsByteOrder(t *testing.T) {
 	st := testStore(t)
 	ctx := context.Background()
