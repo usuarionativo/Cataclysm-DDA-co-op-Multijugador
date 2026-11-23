@@ -824,6 +824,8 @@ db_result server_db::query( const std::string &sql,
         if( status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK ) {
             const char *state = PQresultErrorField( res.get(), PG_DIAG_SQLSTATE );
             out.sqlstate = state == nullptr ? std::string() : std::string( state );
+            const char *constraint = PQresultErrorField( res.get(), PG_DIAG_CONSTRAINT_NAME );
+            out.constraint = constraint == nullptr ? std::string() : std::string( constraint );
             const char *primary = PQresultErrorField( res.get(), PG_DIAG_MESSAGE_PRIMARY );
             out.error = clean_error( primary != nullptr ? primary :
                                      PQresultErrorMessage( res.get() ) );

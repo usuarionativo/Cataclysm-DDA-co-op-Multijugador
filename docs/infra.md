@@ -321,9 +321,9 @@ El servidor dedicado (`cataclysm-server`) habla con PostgreSQL por `libpq` desde
 ### Opción CMake `DB`
 
 - `DB` está **apagada por defecto**. `-DDB=ON` exige `-DNET=ON` (si no, CMake se para con «DB=ON requires NET=ON»).
-- Afecta **solo** al objetivo `cataclysm-server`: añade `src/server_db.cpp` y `src/server_ticket.cpp` a sus fuentes, la definición `CATA_SERVER_DB` y las bibliotecas `libpq` y `OpenSSL::Crypto`, todo `PRIVATE`. No hay ninguna definición global: la biblioteca de objetos del motor (`cataclysm-common`) y el cliente (`cataclysm`) no se recompilan ni enlazan `libpq`. `server_db.cpp` y `server_ticket.cpp` están excluidos de las fuentes del motor aunque el `GLOB` de `src/*.cpp` los encuentre.
+- Afecta **solo** al objetivo `cataclysm-server`: añade los archivos de `SERVER_DB_SOURCES` (`src/server_db.cpp`, `src/server_ticket.cpp`, `src/server_character_spike.cpp`, `src/server_characters.cpp`, `src/server_characters_selftest.cpp`, `src/server_db_writer.cpp`) a sus fuentes, la definición `CATA_SERVER_DB` y las bibliotecas `libpq` y `OpenSSL::Crypto`, todo `PRIVATE`. No hay ninguna definición global: la biblioteca de objetos del motor (`cataclysm-common`) y el cliente (`cataclysm`) no se recompilan ni enlazan `libpq`. `server_db.cpp` y `server_ticket.cpp` están excluidos de las fuentes del motor aunque el `GLOB` de `src/*.cpp` los encuentre.
 - `libpq` se busca con `pkg-config libpq` (el paquete de MSYS2 trae `libpq.pc`) y `find_path`/`find_library`, también en `$MSYSTEM_PREFIX` y `C:/msys64/ucrt64`. El motor se enlaza en estático (`DYNAMIC_LINKING=OFF`, `-static`), pero `libpq` se enlaza con su **biblioteca de importación** (`libpq.dll.a`), así que **`cataclysm-server.exe` con `DB=ON` necesita `libpq.dll`** (y las DLL de las que depende: OpenSSL, libintl…) al ejecutarse: están en `C:\msys64\ucrt64\bin`, que debe estar en el `PATH` (en la shell de MSYS2 UCRT64 ya lo está). Motivo: la `libpq.a` estática de MSYS2 trae su propia emulación de pthreads (`pthread-win32.c`), que choca con winpthread (`std::thread`) al enlazar («multiple definition of `pthread_mutex_lock`»); además su lista estática de `libpq.pc` está incompleta (faltan `pgcommon_shlib` y `libiconv`) y pondría un `-lzstd` del sistema delante del `zstd` propio del motor (`src/third-party`). `OpenSSL::Crypto` sí va en estático (`libcrypto.a`); lo usa la verificación del ticket (`server_ticket`). `libpq.dll` lleva su propia copia de OpenSSL: nunca se pasan objetos de OpenSSL a través de esa frontera.
-- Con `DB=OFF`, `--db-selftest` y `--ticket-selftest` no existen (el servidor los rechaza como argumentos desconocidos, código 2) y el binario no contiene `libpq` ni OpenSSL.
+- Con `DB=OFF`, `--db-selftest`, `--ticket-selftest` y `--characters-selftest` no existen (el servidor los rechaza como argumentos desconocidos, código 2) y el binario no contiene `libpq` ni OpenSSL.
 
 Paquetes (MSYS2 UCRT64), una vez:
 
@@ -420,6 +420,104 @@ make -C infra engine-spike SPIKE_SABOTAGE=truncate  # sabotaje: debe terminar en
 - `infra/engine-spike.sh` crea como propietario (psql dentro del contenedor) una cuenta desechable `spike_<hex>`, pasa su id y el de `valle-muerto` al servidor solo por el entorno del hijo (`SPIKE_ACCOUNT_ID`, `SPIKE_WORLD_ID`), lanza el servidor con `infra/engine-env.sh --db cdda_test` (rol `cdda_engine`) y un `--user-dir` nuevo `.spike-user-<hex>/`, y al salir (también con Ctrl+C) borra los personajes de la cuenta, la cuenta y el directorio y comprueba que no queda nada (`limpieza OK: characters=0/0 accounts=0`).
 - Al empezar barre las cuentas obsoletas de ejecuciones matadas (`username like 'spike\_%' escape '\'`) y sus personajes, **solo en `cdda_test`**, e informa de cuántas filas borró. `bash infra/engine-spike.sh --sweep-only` hace solo ese barrido (sin arrancar el motor).
 - Escribe en la tabla **real** `characters` de `cdda_test` (Ruling 11), nunca en `cdda`. No imprime secretos.
+
+### Repositorio de personajes (`server_characters`) y escritor asíncrono (`server_db_writer`)
+
+Task 8b de I3. Dos módulos nuevos, solo en `cataclysm-server` con `DB=ON` (en `SERVER_DB_SOURCES`, fuera del `GLOB` del motor, como `server_db.cpp`): `src/server_characters.h/.cpp` (repositorio: funciones SQL bloqueantes) y `src/server_db_writer.h/.cpp` (escritor asíncrono con su propio hilo). El autotest está en `src/server_characters_selftest.cpp`.
+
+**Regla de hilos.** Las funciones del repositorio reciben el `server_db` **del llamador** (que pertenece a su hilo: un `server_db` por hilo) y **bloquean** (plazos de `server_db`). **El hilo del tick nunca toca la base**: solo encola en el escritor (`enqueue_*`, `register_character`) y recoge sus eventos (`poll_events()`, `stats()`), todo O(1) bajo un cerrojo corto y sin E/S. Las lecturas (admisión: `check_account`, `alive_character`, `create_character`) correrán en un hilo de BD propio de las Tasks 9/10, nunca en el tick; la deserialización del avatar sí va en el tick (Task 7).
+
+#### API del repositorio
+
+```cpp
+bool world_id_by_slug( server_db &, const std::string &slug, std::string &world_id, std::string &err );
+enum class account_state { ok, banned, missing, unavailable };
+account_state check_account( server_db &, const std::string &acc, std::string &err );
+struct stored_character { std::string id, name, data, status; int version;
+                          std::optional<int> savegame_version; bool pos_known; int x, y, z; };
+enum class repo_status { ok, not_found, conflict, transient_error, permanent_error };
+struct repo_result { repo_status status; std::string sqlstate, error; bool unknown_class; };
+repo_result alive_character( server_db &, acc, world, stored_character &out );
+repo_result create_character( server_db &, acc, world, name, data, x, y, z, savegame_version,
+                              stored_character &out, bool &created );
+repo_result save_character( server_db &, id, expected_version, data, x, y, z, savegame_version, int &new_version );
+repo_result mark_dead( server_db &, id, expected_version, cause, int &new_version );
+repo_result append_audit( server_db &, world, actor, event_type, payload_json );
+repo_result update_clock( server_db &, world, int64_t turn, bool &applied );
+error_class classify( const db_result &, bool *unknown = nullptr );   // transient | permanent
+```
+
+SQL exacto y por qué respeta los permisos del rol `cdda_engine` (Task 8a):
+
+| Función | Sentencia | Permiso que usa |
+|---|---|---|
+| `world_id_by_slug` | `select id::text from worlds where slug = $1` (slug validado `^[a-z0-9-]{1,64}$`) | SELECT en `worlds` |
+| `check_account` | `select id, banned from accounts where id = $1::uuid` (nunca `select *` ni `FOR SHARE/UPDATE`) | SELECT solo de `(id, banned)` |
+| `alive_character` | `select id::text, name, data::text, status, version, savegame_version, pos_x, pos_y, pos_z from characters where account_id = $1::uuid and world_id = $2::uuid and status = 'alive'` | SELECT de tabla |
+| `create_character` | `insert into characters (account_id, world_id, name, data, pos_x, pos_y, pos_z, saved_at, savegame_version) values ($1::uuid, $2::uuid, $3, $4::jsonb, $5::int, $6::int, $7::int, now(), $8::int) returning id::text, version` | INSERT solo de esas 9 columnas (`id`, `status`, `version`, `created_at` salen de sus valores por defecto); RETURNING por el SELECT |
+| `save_character` | `update characters set data=$1::jsonb, pos_x=$2::int, pos_y=$3::int, pos_z=$4::int, savegame_version=$5::int, version=version+1, saved_at=now() where id=$6::uuid and version=$7::int and status='alive' returning version` | UPDATE de columnas permitidas; el WHERE solo lee |
+| `mark_dead` | `update characters set status='dead', died_at=now(), death_cause=$2, version=version+1, saved_at=now() where id=$1::uuid and version=$3::int and status='alive' returning version` | ídem |
+| `append_audit` | `insert into audit_log (world_id, actor, event_type, payload) values ($1::uuid, $2, $3, $4::jsonb)` | INSERT + secuencia (el rol **no** puede leer `audit_log`) |
+| `update_clock` | `update world_clock set current_turn=$2::bigint, updated_at=now() where world_id=$1::uuid and current_turn <= $2::bigint` (+ `select 1 from world_clock where world_id = $1::uuid` solo si no tocó filas) | UPDATE de `(current_turn, updated_at)`; sin INSERT |
+
+Reglas comunes: todo valor va como parámetro de `PQexecParams`; los UUID se validan como texto canónico en minúsculas **antes** de enviarlos; `data` y los `payload` van como `$n::jsonb`; un parámetro con un byte NUL se rechaza antes de enviar (`permanent_error` sin SQLSTATE: `libpq` lo cortaría en silencio); el nombre se valida (1-128 bytes, sin caracteres de control); `death_cause` y `actor` se sanean (controles → espacio; como mucho 256/128 bytes cortados en una frontera UTF-8); `event_type` debe cumplir `^[a-z0-9_.:-]{1,64}$`; `savegame_version > 0`. Cada escritura es **una** sentencia (su propia transacción).
+
+Semántica:
+
+- `create_character` con `23505` sobre `characters_one_alive_uidx` (otra llamada ganó la carrera, o la cuenta ya tiene un personaje vivo) **relee** el vivo y lo devuelve con `created=false`: los dos llamadores reciben el mismo `id`. Si al releer ya no hay vivo (el ganador murió entre medias) → `transient_error`. Cualquier otro `23505`/`23503` → `permanent_error`. La restricción se reconoce por `db_result.constraint` (`PG_DIAG_CONSTRAINT_NAME`, campo añadido a `server_db` en esta tarea), no por el texto del mensaje.
+- `save_character` y `mark_dead` con cero filas (versión distinta, personaje muerto o inexistente) → `conflict`: **nunca** se sobrescribe; decide el llamador. Un guardado tardío de un muerto (con su versión actual) también es `conflict` gracias a `and status='alive'`.
+- `update_clock`: el reloj nunca retrocede. `ok` + `applied=true` si avanzó (o era el mismo turno); `ok` + `applied=false` si la fila tiene un turno posterior (inofensivo; se distingue con el segundo SELECT); `permanent_error` si el mundo no tiene fila de reloj (el rol no puede crearla).
+- `check_account`: `missing` si no existe (o el id no es un UUID canónico); `unavailable` si la consulta no se pudo ejecutar (base caída o cualquier error SQL, con el SQLSTATE en `err`). La admisión **falla cerrada** con todo lo que no sea `ok`.
+- `alive_character`: `pos_known=false` (y `x/y/z` a 0) si alguna `pos_*` es NULL; `savegame_version` vacío si la fila es anterior a la migración 000004 (reglas de la Task 7 para NULL: las aplica la Task 10).
+
+#### Clasificación de errores (`classify`)
+
+| SQLSTATE | Clase | Ejemplos |
+|---|---|---|
+| vacío con `ok=false` (fallo del cliente) | transitorio | conexión perdida, sin conexión, «reconexión aplazada», memoria de `libpq` |
+| `08` excepción de conexión | transitorio | `08006`, `08001` |
+| `57` intervención del operador | transitorio | `57014` (statement_timeout), `57P01` (backend terminado) |
+| `53` recursos insuficientes | transitorio | `53300` |
+| `40` rollback de transacción | transitorio | `40001`, `40P01` |
+| `55` objeto en estado no válido | transitorio | `55P03` (lock no disponible) |
+| `58` error del sistema | transitorio | `58030` |
+| `22` excepción de datos | **permanente** | `22P02`, `22P05` (`\u0000` en jsonb), `22021` (UTF-8 inválido) |
+| `23` violación de integridad | **permanente** | `23505` (salvo la carrera manejada antes), `23503`, `23514` |
+| `42` sintaxis o acceso | **permanente** | `42501`, `42P01` |
+| cualquier otra (`0A`, `25`, `28`, `XX`, `P0`…) | **permanente** y marcada como **desconocida** | el escritor lo dice a gritos en su línea de error |
+
+Los errores permanentes **nunca** se reintentan.
+
+#### Escritor asíncrono (`db_writer`)
+
+- **Hilos**: un hilo trabajador por escritor, que crea **su propio** `server_db` dentro de ese hilo (conecta nada más arrancar y pone `application_name` = `options.application_name`, por defecto `cataclysm-server-writer`, tras cada (re)conexión, para encontrarlo en `pg_stat_activity`); la cadena de conexión se borra de memoria en cuanto conecta (`PQreset` usa la copia de `libpq`). Una cola FIFO protegida por un mutex y una variable de condición.
+- **API** (todas no bloqueantes): `start(conninfo, options, err)`, `register_character(id, version)` (versión esperada; tras cada escritura correcta el escritor incrementa su copia), `enqueue_save(id, data, x, y, z, savegame_version)`, `enqueue_mark_dead(id, cause)`, `enqueue_audit(world, actor, event, payload)`, `enqueue_clock(world, turn)`, `poll_events()`, `stats()` (cola, en curso, completados, fusionados, `dropped_overflow`, reintentos, fallos permanentes, conflictos, omitidos, perdidos al parar, avisos, clase y SQLSTATE del último error, conectado y pid del backend; sin secretos), `pending()` (vista de la cola, para pruebas) y `stop(drain, timeout_ms)`.
+- **Fusión**: mientras el trabajo pendiente más nuevo de un personaje sea un guardado, otro guardado sustituye su contenido en el sitio: solo se escribe la instantánea más nueva. Nunca se salta un `mark_dead` intermedio; tras encolar un `mark_dead` se rechazan más guardados de ese personaje. El reloj se fusiona por mundo (turno mayor).
+- **Tope** (`max_queue`, 1000 por defecto): con la cola llena se descarta la auditoría/reloj **más antigua** (`dropped_overflow`); si no queda ninguna, se descarta la auditoría/reloj entrante. Los guardados y `mark_dead` **nunca** se descartan por el tope (como mucho uno pendiente por personaje).
+- **Orden**: los trabajos de un mismo personaje se escriben en el orden en que se encolaron.
+- **Fallo transitorio**: el trabajo se queda en la **cabeza** y se reintenta con espera exponencial (`retry_min`..`retry_max`, 500 ms..10 s por defecto); la reconexión usa la limitación de `ensure_connected` (intervalo = `retry_min`) y «reconexión aplazada» es un fallo transitorio más (la espera evita el bucle en vacío). Si mientras tanto llegó un guardado más nuevo del mismo personaje, el fallido se descarta por superado.
+- **Fallo permanente**: el trabajo se descarta, se encola un evento `permanent_failure` y la cola sigue (el personaje **no** se bloquea).
+- **Conflicto de versión**: evento `conflict` y el escritor **deja de guardar** ese personaje hasta que se vuelva a registrar (`register_character` con la versión de la fila).
+- **Eventos** (`poll_events()`, para el tick; los produce el hilo trabajador): `{kind, job, character_id, sqlstate, message}` con `kind` = `conflict`, `permanent_failure` o `recovered` (la base volvió tras fallos transitorios).
+- **Avisos**: como mucho una línea cada `warn_interval` (10 s) para fallos transitorios y otra para permanentes, con contadores, SQLSTATE y el mensaje principal (sin datos, sin la cadena de conexión ni la contraseña; `libpq` puede nombrar host y puerto), más una línea al recuperarse. Por defecto a stderr con el prefijo `[db-writer]` (o a `options.log`, llamado en el hilo trabajador sin el cerrojo).
+- **Apagado**: `stop(false, …)` termina tras el trabajo en curso y todo lo pendiente se pierde; `stop(true, timeout)` sigue escribiendo hasta vaciar la cola o agotar el plazo: con la base arriba lo escribe todo; con la base caída vuelve al agotarse el plazo y devuelve cuántos trabajos se **perdieron** (y lo registra). En ambos casos puede esperar además a la única llamada a la base en curso (acotada por los plazos de `server_db`: conexión 5 s por host; consulta `statement_timeout` + keepalive). `stop` se llama desde un solo hilo (el dueño); el destructor hace `stop(false)`.
+- **Riesgos conocidos (para la Task 10)**:
+  - `stop()` (y el destructor, que hace `stop(false)`) **puede esperar la llamada a la base en curso**: hasta ~5 s si está conectando a un host que no responde, o `statement_timeout` (5 s) más la ventana de keepalive si el servidor enmudece a mitad de consulta. No llamarlo desde el tick si eso importa (en el apagado es aceptable).
+  - El escritor **no puede olvidar un personaje**: `register_character` añade una entrada (unos bytes) que nunca se borra; con un servidor que corre semanas y miles de personajes distintos crece sin límite práctico pero sin cota. Arreglo previsto (pequeño): `forget_character(id)` que borre la entrada cuando no queden trabajos pendientes de ese personaje.
+  - Una **contraseña errónea** (o cualquier fallo de autenticación) en `DATABASE_URL` cuenta como **transitoria** (la conexión falla sin SQLSTATE): el escritor reintenta para siempre con espera y un aviso cada 10 s, sin escribir nada. Distinguirla exige diseño (p. ej. `PQconnectionNeedsPassword`/`PQconnectionUsedPassword` en `server_db::connect`): queda como riesgo; el aviso periódico la hace visible.
+- **Caso conocido (resultado desconocido)**: si la conexión cae después de que el servidor aplicara un guardado pero antes de recibir la respuesta, el reintento encuentra la versión ya incrementada y da `conflict` (no se sobrescribe nada). El motor relee la fila y decide (volver a registrar con su versión y guardar de nuevo).
+
+#### `--characters-selftest` y `make engine-characters`
+
+```sh
+export PATH=$PATH:/c/msys64/usr/bin           # make de MSYS2 al final del PATH
+make -C infra engine-characters               # ~1 min; no arranca el motor
+bash infra/engine-characters.sh --sweep-only  # solo el barrido de obsoletas
+```
+
+- Necesita `build-client/src/cataclysm-server.exe` con `DB=ON`, la pila arriba y `cdda_test` migrada (versión 4). Se ejecuta desde la raíz del repo; pasa por `infra/engine-env.sh` (rol `cdda_engine`).
+- `infra/engine-characters.sh`, como propietario (psql dentro del contenedor), barre al empezar las cuentas `chartest\_%` (LIKE con `_` escapado), sus personajes y las filas de auditoría `chartest-%` de ejecuciones matadas, **solo en `cdda_test`**; crea 4 cuentas desechables y una baneada, anota el `current_turn` de `valle-muerto` y exporta **solo al hijo** `CHARTEST_ACCOUNT_IDS` (las 4 normales, separadas por comas), `CHARTEST_BANNED_ACCOUNT_ID`, `CHARTEST_WORLD_ID` y `CHARTEST_TOKEN`. Si el autotest da `RESULT: PASS`, **verifica** las filas de `audit_log` del actor `chartest-<token>` contra la línea `AUDIT-EXPECT` (mismos `event_type`, en orden de `id`, sin duplicados ni pérdidas: el rol del motor no puede leer `audit_log`). Al salir (también con Ctrl+C) borra personajes, auditoría y cuentas, restaura `world_clock` y comprueba que no queda nada (`limpieza OK: characters=0 accounts=0 audit_log=0 …`). No imprime secretos. El autotest no borra nada por sí mismo.
+- El autotest se niega a correr salvo con `current_database() = 'cdda_test'` y el rol `cdda_engine` sin superusuario; tiene un temporizador de seguridad por paso y termina con `RESULT: PASS|FAIL`. Pasos: (1) crear y releer igual; (2) carrera: 20 rondas de dos hilos (cada uno con su `server_db`) creando a la vez para la misma cuenta → una fila, el mismo `id`, exactamente un `created=true` (la cuenta se reutiliza marcando muerto el personaje de cada ronda); (3) guardado con versión correcta (+1, `saved_at`, datos), con versión vieja (`conflict`, fila intacta), de un id inexistente y de un muerto con su versión actual (`conflict`); (4) `mark_dead` (versión vieja → `conflict`; correcta → muerto con `died_at`/`death_cause` saneada; luego `not_found` y se crea otro con otro `id`); (5) `check_account` ok/banned/missing y `world_id_by_slug`; (6) `\u0000` → `22P05` permanente y fila intacta, NUL crudo rechazado antes de enviar, y por el escritor: ese trabajo se descarta con evento y los siguientes se escriben; (7) permisos reales (un INSERT que nombra `status` y un UPDATE de `name` dan `42501`; `audit_log` no legible), `update_clock` no retrocede y sin fila de reloj → permanente, `append_audit`; (8) base caída (puerto cerrado `127.0.0.1:1`): 2000 guardados de 3 personajes + 500 auditorías con `max_queue=100` → cola ≤ 100, solo el guardado más nuevo de cada uno, desbordamiento contado, ≤ 2 líneas de aviso en ~12 s, `check_account` → `unavailable`, `stop(false)` rápido y `stop(true, 2000)` ≈ 2 s con los perdidos; (9) recuperación: se termina el backend del escritor (encontrado por su `application_name` en `pg_stat_activity`) desde otra conexión del mismo rol y se encolan trabajos al instante → reconecta con espera, todo llega en orden y una sola vez (guardado y luego `mark_dead`); (10) `stop(true)` con la base arriba lo escribe todo; (11) tabla de `classify`; (12) 300 guardados seguidos y `stop(true)`: queda el último; (13) limpieza y verificación de auditoría por el envoltorio.
 
 ## Mundo por defecto
 

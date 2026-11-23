@@ -4,6 +4,9 @@
 #include "realtime_clock.h"
 #include "server_headless.h"
 #include "server_world_step.h"
+#if defined(CATA_SERVER_DB)
+#include "server_characters.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -173,6 +176,11 @@ static void print_usage( const char *prog ) {
             "                      SPIKE_ACCOUNT_ID/SPIKE_WORLD_ID from infra/engine-spike.sh),\n"
             "                      reads it back, reloads it and compares; prints sizes and\n"
             "                      timings, and exits. Use a new --user-dir\n" );
+    printf( "  --characters-selftest\n"
+            "                      Character repository and async DB writer gate (DB=ON build;\n"
+            "                      does not boot the engine): runs against cdda_test with the\n"
+            "                      engine role (DATABASE_URL) and the CHARTEST_* fixtures of\n"
+            "                      infra/engine-characters.sh, and exits\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
@@ -245,6 +253,7 @@ int main( int argc, char *argv[] ) {
     std::string vectors_path = "infra/gateway/testdata/ticket_vectors.json";
     bool jsonb_spike = false;
     std::string spike_sabotage;
+    bool characters_selftest = false;
 #endif
     int expect_turn = 0;
     std::string expect_marker;
@@ -304,6 +313,8 @@ int main( int argc, char *argv[] ) {
             jsonb_spike = true;
         } else if( std::strcmp( argv[i], "--spike-sabotage" ) == 0 && i + 1 < argc ) {
             spike_sabotage = argv[++i];
+        } else if( std::strcmp( argv[i], "--characters-selftest" ) == 0 ) {
+            characters_selftest = true;
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -355,6 +366,12 @@ int main( int argc, char *argv[] ) {
         // Boots the engine; the spike shuts it down. Skip static destructors
         // like the other engine selftests.
         const int rc = server_headless::run_character_jsonb_spike( user_dir, spike_sabotage );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+    if( characters_selftest ) {
+        // No engine boot: libpq, the repository and the writer threads only.
+        const int rc = server_characters::run_characters_selftest();
         std::fflush( nullptr );
         std::_Exit( rc );
     }

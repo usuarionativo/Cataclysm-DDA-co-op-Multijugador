@@ -50,7 +50,10 @@ set(NET_SOURCES ${NET_SERVER_SOURCES} ${NET_CLIENT_SOURCES})
 set(SERVER_DB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/server_db.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/server_ticket.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/server_character_spike.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_character_spike.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_characters.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_characters_selftest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_db_writer.cpp)
 
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP})
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${NET_SOURCES})

@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup engine-spike
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup engine-spike engine-characters
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -117,6 +117,13 @@ test-backup: migrate-test ## Prueba de backup/restore-test/rotacion contra cdda_
 SPIKE_SABOTAGE_ARG = $(if $(filter command line,$(origin SPIKE_SABOTAGE)),--sabotage "$(SPIKE_SABOTAGE)")
 engine-spike: env-passwords ## Prueba jsonb del personaje en cdda_test (motor sin pantalla, 3-7 min); SPIKE_SABOTAGE=truncate|drop-skills
 	bash engine-spike.sh $(SPIKE_SABOTAGE_ARG)
+
+# Repositorio de personajes y escritor asincrono (I3, Task 8b): engine-characters.sh crea cuentas
+# desechables en cdda_test (propietario), ejecuta el servidor --characters-selftest con el rol del
+# motor (no arranca el motor), verifica las filas de audit_log y lo borra todo al salir.
+# Necesita build-client/src/cataclysm-server.exe (DB=ON).
+engine-characters: env-passwords ## Autotest del repositorio de personajes y del escritor asincrono en cdda_test (sin arrancar el motor, ~1 min)
+	bash engine-characters.sh
 
 test: migrate-test ## Pruebas Go del gateway contra cdda_test (rol cdda_gateway + conexion de fixtures del propietario)
 	$(COMPOSE) --profile test run --rm --build gateway-test

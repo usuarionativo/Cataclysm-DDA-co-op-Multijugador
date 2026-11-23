@@ -34,6 +34,9 @@ struct db_result {
     bool ok = false;
     std::string sqlstate;
     std::string error;
+    // Constraint named by the server error (PG_DIAG_CONSTRAINT_NAME), e.g.
+    // the unique index of a 23505; empty when the error names none.
+    std::string constraint;
     std::vector<std::string> columns;
     std::vector<std::vector<std::optional<std::string>>> rows;
     // Row count reported by the command tag (PQcmdTuples): rows affected by
