@@ -32,6 +32,7 @@
 // matches zero rows is a `conflict`: nothing is overwritten and the caller
 // decides.
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -60,6 +61,7 @@ const char *error_class_name( error_class c );
 // permanent and means nothing). Table (by SQLSTATE class, first two chars):
 //   empty SQLSTATE (client-side failure: lost connection, no connection,
 //     "reconnect deferred", libpq out of memory)            -> transient
+//   25006 read-only transaction (connected to a replica after a failover),
 //   08 connection exception, 57 operator intervention (57014 statement
 //     timeout, 57P01 terminated backend), 53 insufficient resources,
 //     40 transaction rollback (40001, 40P01), 55 object not in
@@ -135,8 +137,8 @@ repo_result alive_character( server_db &db, const std::string &account_id,
 // INSERT of the 9 allowed columns RETURNING id, version. If another caller
 // won the race (23505 on characters_one_alive_uidx) the existing alive row
 // is re-read and returned with created=false (both callers get the same id).
-// Other 23505/23503 -> permanent_error. name: 1-128 bytes, no control
-// characters. savegame_version > 0.
+// Other 23505/23503 -> permanent_error. name: 1-128 bytes of valid
+// UTF-8, no control characters. savegame_version > 0.
 repo_result create_character( server_db &db, const std::string &account_id,
                               const std::string &world_id, const std::string &name,
                               const std::string &data, int x, int y, int z,
@@ -153,8 +155,7 @@ repo_result save_character( server_db &db, const std::string &id, int expected_v
 
 // Versioned death: status='dead', died_at=now(), death_cause, version+1,
 // saved_at=now(), only if the version matches and the row is alive; zero
-// rows -> conflict. `cause` is sanitised (control characters -> space,
-// at most 256 bytes cut at a UTF-8 boundary).
+// rows -> conflict. `cause` goes through sanitize_text (256 bytes).
 repo_result mark_dead( server_db &db, const std::string &id, int expected_version,
                        const std::string &cause, int &new_version );
 
@@ -172,6 +173,23 @@ repo_result append_audit( server_db &db, const std::string &world_id, const std:
 // (the engine role cannot insert one). turn >= 0.
 repo_result update_clock( server_db &db, const std::string &world_id, int64_t turn,
                           bool &applied );
+
+// Unknown-outcome resolution (used by db_writer after a conflict that follows
+// a transient failure of the SAME job; read-only, table-level SELECT):
+//   select version, (data = $1::jsonb) from characters
+//     where id = $2::uuid and status = 'alive'
+// applied = the row is at expected_version+1 with exactly this data, i.e.
+// the earlier attempt WAS applied. death_was_applied: version is
+// expected_version+1 and status is 'dead'.
+repo_result save_was_applied( server_db &db, const std::string &id, int expected_version,
+                              const std::string &data, bool &applied );
+repo_result death_was_applied( server_db &db, const std::string &id, int expected_version,
+                               bool &applied );
+
+// Player text for death_cause/actor (and any engine text sent as a plain
+// column): control characters (NUL included) -> space, invalid UTF-8 bytes
+// -> '?', at most max_bytes cut at a character boundary.
+std::string sanitize_text( const std::string &in, size_t max_bytes );
 
 // --characters-selftest (dispatched from server_main.cpp under
 // CATA_SERVER_DB). Does not boot the engine. Reads DATABASE_URL (engine

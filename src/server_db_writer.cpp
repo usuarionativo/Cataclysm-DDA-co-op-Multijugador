@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <exception>
 #include <iterator>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -13,6 +14,8 @@ namespace
 {
 
 using steady = std::chrono::steady_clock;
+
+constexpr size_t max_unknown_seen = 64;
 
 bool valid_application_name( const std::string &s )
 {
@@ -43,6 +46,12 @@ const char *db_event_kind_name( db_event_kind k )
             return "permanent_failure";
         case db_event_kind::recovered:
             return "recovered";
+        case db_event_kind::skipped:
+            return "skipped";
+        case db_event_kind::stalled:
+            return "stalled";
+        case db_event_kind::worker_error:
+            return "worker_error";
     }
     return "?";
 }
@@ -88,10 +97,11 @@ bool db_writer::start( const std::string &conninfo, const db_writer_options &opt
         err = "el escritor ya se arrancó";
         return false;
     }
-    if( options.max_queue < 1 || options.max_events < 1 ||
+    if( options.max_queue < 1 || options.max_events < 1 || options.stall_after < 1 ||
         options.retry_min < std::chrono::milliseconds( 1 ) || options.retry_max < options.retry_min ||
         options.warn_interval < std::chrono::milliseconds( 0 ) ) {
-        err = "opciones inválidas (max_queue >= 1, retry_min >= 1 ms, retry_max >= retry_min)";
+        err = "opciones inválidas (max_queue >= 1, max_events >= 1, stall_after >= 1, retry_min >= 1 ms, "
+              "retry_max >= retry_min)";
         return false;
     }
     if( !valid_application_name( options.application_name ) ) {
@@ -119,6 +129,17 @@ void db_writer::register_character( const std::string &id, int version )
     cs.blocked = false;
     cs.dead = false;
     cs.death_requested = false;
+}
+
+bool db_writer::forget_character( const std::string &id )
+{
+    std::lock_guard<std::mutex> lk( m_ );
+    if( chars_.find( id ) == chars_.end() || last_char_job_.find( id ) != last_char_job_.end() ||
+        pending_marks_.find( id ) != pending_marks_.end() || ( in_flight_ && in_flight_key_ == id ) ) {
+        return false;
+    }
+    chars_.erase( id );
+    return true;
 }
 
 std::optional<int> db_writer::expected_version( const std::string &id ) const
@@ -155,9 +176,37 @@ void db_writer::push_back_locked( job &&j )
     }
 }
 
-db_writer::job db_writer::take_front_locked()
+db_writer::job_iter db_writer::pick_locked( clock_t_::time_point now, clock_t_::time_point &wake )
 {
-    const job_iter it = queue_.begin();
+    wake = clock_t_::time_point::max();
+    if( queue_.empty() ) {
+        return queue_.end();
+    }
+    // Fast path: nothing has its own backoff at the head.
+    if( queue_.front().not_before <= now ) {
+        return queue_.begin();
+    }
+    // Characters whose earlier job is still waiting: their later jobs wait too.
+    std::set<std::string> held;
+    for( job_iter it = queue_.begin(); it != queue_.end(); ++it ) {
+        const bool char_job = is_char_job( it->kind );
+        if( char_job && held.count( it->key ) != 0 ) {
+            continue;
+        }
+        if( it->not_before > now ) {
+            wake = std::min( wake, it->not_before );
+            if( char_job ) {
+                held.insert( it->key );
+            }
+            continue;
+        }
+        return it;
+    }
+    return queue_.end();
+}
+
+db_writer::job db_writer::take_locked( job_iter it )
+{
     job j = std::move( *it );
     if( is_char_job( j.kind ) ) {
         const auto l = last_char_job_.find( j.key );
@@ -173,6 +222,11 @@ db_writer::job db_writer::take_front_locked()
     } else {
         if( !droppable_.empty() && droppable_.front() == it ) {
             droppable_.pop_front();
+        } else {
+            const auto d = std::find( droppable_.begin(), droppable_.end(), it );
+            if( d != droppable_.end() ) {
+                droppable_.erase( d );
+            }
         }
         if( j.kind == job_kind::clock ) {
             const auto c = clock_job_.find( j.key );
@@ -211,14 +265,17 @@ bool db_writer::make_room_locked( bool incoming_droppable )
     return true;
 }
 
-void db_writer::reinsert_failed_locked( job &&j )
+void db_writer::reinsert_failed_locked( job &&j, bool to_back )
 {
     if( j.kind == job_kind::save ) {
         const auto l = last_char_job_.find( j.key );
         if( l != last_char_job_.end() && l->second->kind == job_kind::save &&
             pending_marks_.find( j.key ) == pending_marks_.end() ) {
             // A newer snapshot of the same character is already queued and no
-            // death lies in between: the failed one is superseded.
+            // death lies in between: the failed one is superseded. Its data is
+            // kept in case that failed attempt was applied (unknown outcome).
+            l->second->has_prior = true;
+            l->second->prior_data = std::move( j.data );
             ++st_.coalesced;
             return;
         }
@@ -232,11 +289,29 @@ void db_writer::reinsert_failed_locked( job &&j )
     }
     if( queue_.size() >= opt_.max_queue ) {
         if( is_droppable( j.kind ) ) {
-            // It is the oldest audit/clock: it goes first.
+            // An audit/clock that already failed is the oldest one: it goes.
             ++st_.dropped_overflow;
             return;
         }
         make_room_locked( false );
+    }
+    if( to_back ) {
+        // Behind everything else; the later jobs of the same character move
+        // with it, in their order.
+        std::vector<job> later;
+        if( is_char_job( j.kind ) ) {
+            for( job_iter it = queue_.begin(); it != queue_.end(); ) {
+                const job_iter cur = it++;
+                if( is_char_job( cur->kind ) && cur->key == j.key ) {
+                    later.push_back( take_locked( cur ) );
+                }
+            }
+        }
+        push_back_locked( std::move( j ) );
+        for( job &l : later ) {
+            push_back_locked( std::move( l ) );
+        }
+        return;
     }
     const job_kind kind = j.kind;
     const std::string key = j.key;
@@ -273,6 +348,11 @@ bool db_writer::enqueue_save( const std::string &id, const std::string &data, in
         const auto l = last_char_job_.find( id );
         if( l != last_char_job_.end() && l->second->kind == job_kind::save ) {
             job &p = *l->second;
+            if( p.failed_transiently && !p.has_prior ) {
+                // That attempt may have been applied: remember its data.
+                p.has_prior = true;
+                p.prior_data = p.data;
+            }
             p.data = data;
             p.x = x;
             p.y = y;
@@ -429,14 +509,15 @@ void db_writer::add_event_locked( db_event &&e )
 {
     if( events_.size() >= opt_.max_events ) {
         events_.erase( events_.begin() );
+        ++st_.events_dropped;
     }
     events_.push_back( std::move( e ) );
 }
 
-std::chrono::milliseconds db_writer::backoff_locked() const
+std::chrono::milliseconds db_writer::backoff_for( int failures ) const
 {
     std::chrono::milliseconds d = opt_.retry_min;
-    for( int i = 1; i < consecutive_failures_ && d < opt_.retry_max; ++i ) {
+    for( int i = 1; i < failures && d < opt_.retry_max; ++i ) {
         d *= 2;
     }
     return std::min( d, opt_.retry_max );
@@ -451,9 +532,9 @@ void db_writer::warn_transient_locked( std::vector<std::string> &lines, const ou
     lines.push_back( "AVISO: base de datos no disponible: " + std::to_string( failures_since_warn_ ) +
                      " fallo(s) transitorio(s) desde el último aviso (total " + std::to_string( st_.retries ) +
                      "), cola=" + std::to_string( queue_.size() ) + ", descartados=" +
-                     std::to_string( st_.dropped_overflow ) + ", reintento en " +
-                     std::to_string( backoff_locked().count() ) + " ms; último: SQLSTATE " +
-                     state_text( o.sqlstate ) + " " + o.message );
+                     std::to_string( st_.dropped_overflow ) + ", atascados=" + std::to_string( st_.stalled ) +
+                     ", reintento en " + std::to_string( backoff_for( consecutive_failures_ ).count() ) +
+                     " ms; último: SQLSTATE " + state_text( o.sqlstate ) + " " + o.message );
     warned_once_ = true;
     last_warn_ = now;
     failures_since_warn_ = 0;
@@ -479,6 +560,18 @@ void db_writer::warn_permanent_locked( std::vector<std::string> &lines, const jo
     ++st_.warnings_logged;
 }
 
+void db_writer::note_unknown_locked( std::vector<std::string> &lines, const job &j, const outcome &o )
+{
+    if( !o.unknown_class || unknown_seen_.size() >= max_unknown_seen ||
+        !unknown_seen_.insert( o.sqlstate ).second ) {
+        return;
+    }
+    // Unthrottled, once per new SQLSTATE: it may need a classification rule.
+    lines.push_back( "ERROR: SQLSTATE DESCONOCIDO " + state_text( o.sqlstate ) + " en " + job_name( j.kind ) +
+                     ": tratado como permanente (trabajo descartado); revisar la tabla de classify. " + o.message );
+    ++st_.warnings_logged;
+}
+
 void db_writer::note_reachable_locked( std::vector<std::string> &lines )
 {
     if( consecutive_failures_ > 0 ) {
@@ -492,15 +585,47 @@ void db_writer::note_reachable_locked( std::vector<std::string> &lines )
     consecutive_failures_ = 0;
 }
 
-void db_writer::emit( const std::vector<std::string> &lines ) const
+std::string db_writer::emit( const std::vector<std::string> &lines, int &failures ) const
 {
+    failures = 0;
+    std::string last;
     for( const std::string &l : lines ) {
-        if( opt_.log ) {
-            opt_.log( l );
-        } else {
-            std::fprintf( stderr, "[db-writer] %s\n", l.c_str() );
-            std::fflush( stderr );
+        try {
+            if( opt_.log ) {
+                opt_.log( l );
+            } else {
+                std::fprintf( stderr, "[db-writer] %s\n", l.c_str() );
+                std::fflush( stderr );
+            }
+        } catch( const std::exception &e ) {
+            ++failures;
+            last = e.what();
+        } catch( ... ) {
+            ++failures;
+            last = "excepción desconocida";
         }
+    }
+    return last;
+}
+
+void db_writer::flush_lines( std::unique_lock<std::mutex> &lk, std::vector<std::string> &lines )
+{
+    if( lines.empty() ) {
+        return;
+    }
+    std::vector<std::string> out;
+    out.swap( lines );
+    lk.unlock();
+    int failures = 0;
+    const std::string what = emit( out, failures );
+    lk.lock();
+    if( failures > 0 ) {
+        st_.worker_errors += static_cast<uint64_t>( failures );
+        db_event e;
+        e.kind = db_event_kind::worker_error;
+        e.message = "el callback de log lanzó " + std::to_string( failures ) + " excepción(es): " + what +
+                    " (el escritor sigue)";
+        add_event_locked( std::move( e ) );
     }
 }
 
@@ -517,7 +642,8 @@ bool db_writer::prepare_session( std::unique_ptr<server_db> &db, std::string &co
             return false;
         }
         db->set_reconnect_interval( opt_.retry_min );
-        // Not needed any more (PQreset reuses libpq's own copy).
+        // Not needed any more (PQreset reuses libpq's own copy). Best effort:
+        // other copies (the caller's, libpq's) are out of reach.
         std::fill( conninfo.begin(), conninfo.end(), '\0' );
         conninfo.clear();
         conninfo.shrink_to_fit();
@@ -566,6 +692,48 @@ db_writer::outcome db_writer::execute( server_db &db, const job &j, int expected
             break;
     }
     outcome o;
+    // Unknown outcome: an earlier attempt failed transiently and now the
+    // version does not match. Was that attempt applied (row at expected+1
+    // with its data, or dead)?
+    if( r.status == repo_status::conflict && j.kind == job_kind::mark_dead && j.failed_transiently ) {
+        bool done = false;
+        const repo_result c = death_was_applied( db, j.key, expected_version, done );
+        if( !c.ok() ) {
+            r = c;                  // could not tell: retry or report as it says
+        } else if( done ) {
+            o.kind = outcome_kind::ok;
+            o.auto_resolved = true;
+            o.new_version = expected_version + 1;
+            return o;
+        }
+    } else if( r.status == repo_status::conflict && j.kind == job_kind::save &&
+               ( j.failed_transiently || j.has_prior ) ) {
+        bool done = false;
+        repo_result c;
+        c.status = repo_status::ok;
+        if( j.failed_transiently ) {
+            c = save_was_applied( db, j.key, expected_version, j.data, done );
+            if( c.ok() && done ) {
+                o.kind = outcome_kind::ok;
+                o.auto_resolved = true;
+                o.new_version = expected_version + 1;
+                return o;
+            }
+        }
+        if( c.ok() && j.has_prior ) {
+            c = save_was_applied( db, j.key, expected_version, j.prior_data, done );
+            if( c.ok() && done ) {
+                // The superseded attempt was applied: write this newer
+                // snapshot on top of it.
+                o.auto_resolved = true;
+                c = save_character( db, j.key, expected_version + 1, j.data, j.x, j.y, j.z,
+                                    j.savegame_version, nv );
+            }
+        }
+        if( !c.ok() || o.auto_resolved ) {
+            r = c;
+        }
+    }
     o.sqlstate = r.sqlstate;
     o.message = r.error;
     o.unknown_class = r.unknown_class;
@@ -585,6 +753,7 @@ db_writer::outcome db_writer::execute( server_db &db, const job &j, int expected
             o.kind = outcome_kind::permanent;
             break;
     }
+    o.auto_resolved = o.auto_resolved && o.kind == outcome_kind::ok;
     return o;
 }
 
@@ -601,7 +770,14 @@ void db_writer::run( std::string conninfo )
         {
             lk.unlock();
             outcome fail;
-            const bool up = prepare_session( db, conninfo, last_pid, fail );
+            bool up = false;
+            try {
+                up = prepare_session( db, conninfo, last_pid, fail );
+            } catch( const std::exception &e ) {
+                fail = outcome();
+                fail.kind = outcome_kind::transient;
+                fail.message = std::string( "excepción al conectar: " ) + e.what();
+            }
             lk.lock();
             st_.connected = up;
             st_.backend_pid = up ? db->backend_pid() : 0;
@@ -611,19 +787,16 @@ void db_writer::run( std::string conninfo )
                 ++failures_since_warn_;
                 st_.last_error_class = "transient";
                 st_.last_sqlstate = fail.sqlstate;
-                next_attempt = steady::now() + backoff_locked();
+                next_attempt = steady::now() + backoff_for( consecutive_failures_ );
                 warn_transient_locked( lines, fail );
             }
         }
         while( true ) {
-            if( !lines.empty() ) {
-                lk.unlock();
-                emit( lines );
-                lines.clear();
-                lk.lock();
-            }
-            // Wait for a job whose retry time has come, or for the stop.
+            flush_lines( lk, lines );
+            // Wait for a runnable job (global backoff while the database is
+            // unreachable, per-job backoff of stalled jobs) or for the stop.
             bool leave = false;
+            job_iter picked = queue_.end();
             while( true ) {
                 if( stop_now_ ) {
                     leave = true;
@@ -635,8 +808,14 @@ void db_writer::run( std::string conninfo )
                     leave = true;
                     break;
                 }
+                steady::time_point until = next_attempt;
                 if( have && now >= next_attempt ) {
-                    break;
+                    steady::time_point wake;
+                    picked = pick_locked( now, wake );
+                    if( picked != queue_.end() ) {
+                        break;
+                    }
+                    until = wake;
                 }
                 if( !have ) {
                     if( draining_ ) {
@@ -645,7 +824,6 @@ void db_writer::run( std::string conninfo )
                         cv_.wait( lk );
                     }
                 } else {
-                    steady::time_point until = next_attempt;
                     if( draining_ && drain_deadline_ < until ) {
                         until = drain_deadline_;
                     }
@@ -656,7 +834,7 @@ void db_writer::run( std::string conninfo )
                 break;
             }
 
-            job j = take_front_locked();
+            job j = take_locked( picked );
             int expected = 0;
             uint64_t generation = 0;
             if( is_char_job( j.kind ) ) {
@@ -673,24 +851,83 @@ void db_writer::run( std::string conninfo )
                 }
                 if( cs->second.blocked || cs->second.dead ) {
                     ++st_.skipped;
+                    db_event e;
+                    e.kind = db_event_kind::skipped;
+                    e.job = job_name( j.kind );
+                    e.character_id = j.key;
+                    e.message = cs->second.dead ? "personaje ya muerto: trabajo descartado" :
+                                "personaje bloqueado tras un conflicto: releer la fila, registrar y reencolar";
+                    if( j.kind == job_kind::mark_dead && cs->second.blocked ) {
+                        // The death was not written: let the tick enqueue it again.
+                        cs->second.death_requested = false;
+                    }
+                    add_event_locked( std::move( e ) );
                     continue;
                 }
                 expected = cs->second.version;
                 generation = cs->second.generation;
             }
             in_flight_ = true;
+            in_flight_key_ = is_char_job( j.kind ) ? j.key : std::string();
             lk.unlock();
+
+            // Everything with the lock released is guarded: an exception here
+            // drops this job (worker_error event) and the writer goes on.
             outcome o;
-            if( prepare_session( db, conninfo, last_pid, o ) ) {
-                o = execute( *db, j, expected );
+            bool threw = false;
+            std::string what;
+            try {
+                const db_writer_fault fault = opt_.fault_injector ?
+                                              opt_.fault_injector( job_name( j.kind ), j.key ) : db_writer_fault::none;
+                if( fault == db_writer_fault::throw_exception ) {
+                    throw std::runtime_error( "excepción inyectada (prueba)" );
+                }
+                if( prepare_session( db, conninfo, last_pid, o ) ) {
+                    if( fault == db_writer_fault::transient_before ) {
+                        o = outcome();
+                        o.kind = outcome_kind::transient;
+                        o.sqlstate = "57014";
+                        o.message = "fallo transitorio inyectado (prueba)";
+                    } else {
+                        o = execute( *db, j, expected );
+                        if( fault == db_writer_fault::transient_after && o.kind == outcome_kind::ok ) {
+                            o = outcome();
+                            o.kind = outcome_kind::transient;
+                            o.message = "conexión perdida inyectada tras aplicar (prueba)";
+                        }
+                    }
+                }
+            } catch( const std::exception &e ) {
+                threw = true;
+                what = e.what();
+            } catch( ... ) {
+                threw = true;
+                what = "excepción desconocida";
             }
             lk.lock();
             in_flight_ = false;
+            in_flight_key_.clear();
             st_.connected = db && db->connected();
             st_.backend_pid = st_.connected ? db->backend_pid() : 0;
 
             const auto cs = is_char_job( j.kind ) ? chars_.find( j.key ) : chars_.end();
             const bool same_registration = cs != chars_.end() && cs->second.generation == generation;
+            if( threw ) {
+                ++st_.worker_errors;
+                ++st_.lost_on_stop;
+                if( same_registration && j.kind == job_kind::mark_dead ) {
+                    cs->second.death_requested = false;
+                }
+                db_event e;
+                e.kind = db_event_kind::worker_error;
+                e.job = job_name( j.kind );
+                e.character_id = is_char_job( j.kind ) ? j.key : std::string();
+                e.message = "excepción en el hilo del escritor: " + what + " (trabajo descartado; el escritor sigue)";
+                lines.push_back( "ERROR: " + e.message + " [" + e.job + "]" );
+                add_event_locked( std::move( e ) );
+                next_attempt = steady::now();
+                continue;
+            }
             switch( o.kind ) {
                 case outcome_kind::ok:
                     if( same_registration ) {
@@ -700,6 +937,9 @@ void db_writer::run( std::string conninfo )
                         }
                     }
                     ++st_.completed;
+                    if( o.auto_resolved ) {
+                        ++st_.auto_resolved;
+                    }
                     note_reachable_locked( lines );
                     next_attempt = steady::now();
                     break;
@@ -725,6 +965,10 @@ void db_writer::run( std::string conninfo )
                     ++permanent_since_warn_;
                     st_.last_error_class = "permanent";
                     st_.last_sqlstate = o.sqlstate;
+                    if( same_registration && j.kind == job_kind::mark_dead ) {
+                        // Not dead in the database: the tick may enqueue it again.
+                        cs->second.death_requested = false;
+                    }
                     db_event e;
                     e.kind = db_event_kind::permanent_failure;
                     e.job = job_name( j.kind );
@@ -732,27 +976,84 @@ void db_writer::run( std::string conninfo )
                     e.sqlstate = o.sqlstate;
                     e.message = o.message;
                     add_event_locked( std::move( e ) );
+                    note_unknown_locked( lines, j, o );
                     warn_permanent_locked( lines, j, o );
                     note_reachable_locked( lines );
                     next_attempt = steady::now();
                     break;
                 }
-                case outcome_kind::transient:
+                case outcome_kind::transient: {
                     ++st_.retries;
-                    ++consecutive_failures_;
                     ++failures_since_warn_;
                     st_.last_error_class = "transient";
                     st_.last_sqlstate = o.sqlstate;
-                    reinsert_failed_locked( std::move( j ) );
-                    next_attempt = steady::now() + backoff_locked();
+                    j.failed_transiently = true;
+                    const steady::time_point now = steady::now();
+                    if( o.sqlstate.empty() ) {
+                        // No connection: nothing else can progress either.
+                        j.transient_streak = 0;
+                        ++consecutive_failures_;
+                        next_attempt = now + backoff_for( consecutive_failures_ );
+                        reinsert_failed_locked( std::move( j ), false );
+                    } else if( ++j.transient_streak >= opt_.stall_after ) {
+                        // The server answers but this job keeps failing: let
+                        // the others go on; it retries behind them.
+                        if( !j.stall_reported ) {
+                            j.stall_reported = true;
+                            ++st_.stalled;
+                            db_event e;
+                            e.kind = db_event_kind::stalled;
+                            e.job = job_name( j.kind );
+                            e.character_id = is_char_job( j.kind ) ? j.key : std::string();
+                            e.sqlstate = o.sqlstate;
+                            e.message = "trabajo atascado tras " + std::to_string( j.transient_streak ) +
+                                        " fallos transitorios seguidos; se reintenta detrás de los demás: " + o.message;
+                            lines.push_back( "AVISO: " + e.message + " [" + e.job + " " + j.key + "]" );
+                            add_event_locked( std::move( e ) );
+                        }
+                        j.not_before = now + backoff_for( j.transient_streak - opt_.stall_after + 1 );
+                        next_attempt = now;
+                        reinsert_failed_locked( std::move( j ), true );
+                    } else {
+                        ++consecutive_failures_;
+                        next_attempt = now + backoff_for( consecutive_failures_ );
+                        reinsert_failed_locked( std::move( j ), false );
+                    }
                     warn_transient_locked( lines, o );
                     break;
+                }
             }
         }
     } catch( const std::exception &e ) {
-        lines.push_back( std::string( "ERROR: el hilo del escritor terminó por una excepción: " ) + e.what() );
+        // Safety net (an exception with the lock held, e.g. out of memory in
+        // the queue): never leave the thread with an exception.
+        if( !lk.owns_lock() ) {
+            lk.lock();
+        }
+        if( in_flight_ ) {
+            in_flight_ = false;
+            ++st_.lost_on_stop;
+        }
+        ++st_.worker_errors;
+        db_event ev;
+        ev.kind = db_event_kind::worker_error;
+        ev.message = std::string( "el hilo del escritor se detiene por una excepción: " ) + e.what();
+        lines.push_back( "ERROR: " + ev.message );
+        add_event_locked( std::move( ev ) );
     } catch( ... ) {
-        lines.push_back( "ERROR: el hilo del escritor terminó por una excepción desconocida" );
+        if( !lk.owns_lock() ) {
+            lk.lock();
+        }
+        if( in_flight_ ) {
+            in_flight_ = false;
+            ++st_.lost_on_stop;
+        }
+        ++st_.worker_errors;
+        db_event ev;
+        ev.kind = db_event_kind::worker_error;
+        ev.message = "el hilo del escritor se detiene por una excepción desconocida";
+        lines.push_back( "ERROR: " + ev.message );
+        add_event_locked( std::move( ev ) );
     }
     // Whatever is still queued was never written.
     st_.lost_on_stop += queue_.size();
@@ -767,9 +1068,11 @@ void db_writer::run( std::string conninfo )
     clock_job_.clear();
     accepting_ = false;
     in_flight_ = false;
+    in_flight_key_.clear();
     st_.connected = false;
     st_.backend_pid = 0;
     lk.unlock();
-    emit( lines );
+    int failures = 0;
+    emit( lines, failures );        // never throws
     db.reset();
 }

@@ -29,30 +29,64 @@ bool has_nul( const std::string &s )
     return s.find( '\0' ) != std::string::npos;
 }
 
-// Control characters (< 0x20, 0x7f) -> space; at most `max_bytes`, cut at a
-// UTF-8 character boundary (continuation bytes 10xxxxxx are not split off
-// their lead byte). Invalid UTF-8 is left to the server (22021, permanent).
-std::string sanitize_text( const std::string &in, size_t max_bytes )
+// Length (1-4) of the valid UTF-8 sequence starting at s[i], or 0 if the
+// bytes there are not one (bad lead, bad/missing continuation, overlong,
+// surrogate, > U+10FFFF).
+size_t utf8_seq_len( const std::string &s, size_t i )
 {
-    std::string s;
-    s.reserve( in.size() < max_bytes ? in.size() : max_bytes );
-    for( const char ch : in ) {
-        const unsigned char u = static_cast<unsigned char>( ch );
-        s += ( u < 0x20 || u == 0x7f ) ? ' ' : ch;
+    const unsigned char c = static_cast<unsigned char>( s[i] );
+    if( c < 0x80 ) {
+        return 1;
     }
-    if( s.size() > max_bytes ) {
-        size_t cut = max_bytes;
-        while( cut > 0 && ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80 ) {
-            --cut;
+    size_t n = 0;
+    unsigned int cp = 0;
+    unsigned int min = 0;
+    if( ( c & 0xE0 ) == 0xC0 ) {
+        n = 2;
+        cp = c & 0x1F;
+        min = 0x80;
+    } else if( ( c & 0xF0 ) == 0xE0 ) {
+        n = 3;
+        cp = c & 0x0F;
+        min = 0x800;
+    } else if( ( c & 0xF8 ) == 0xF0 ) {
+        n = 4;
+        cp = c & 0x07;
+        min = 0x10000;
+    } else {
+        return 0;
+    }
+    if( i + n > s.size() ) {
+        return 0;
+    }
+    for( size_t k = 1; k < n; ++k ) {
+        const unsigned char cc = static_cast<unsigned char>( s[i + k] );
+        if( ( cc & 0xC0 ) != 0x80 ) {
+            return 0;
         }
-        s.erase( cut );
+        cp = ( cp << 6 ) | ( cc & 0x3F );
     }
-    return s;
+    if( cp < min || cp > 0x10FFFF || ( cp >= 0xD800 && cp <= 0xDFFF ) ) {
+        return 0;
+    }
+    return n;
+}
+
+bool valid_utf8( const std::string &s )
+{
+    for( size_t i = 0; i < s.size(); ) {
+        const size_t n = utf8_seq_len( s, i );
+        if( n == 0 ) {
+            return false;
+        }
+        i += n;
+    }
+    return true;
 }
 
 bool valid_name( const std::string &name )
 {
-    if( name.empty() || name.size() > max_name_bytes ) {
+    if( name.empty() || name.size() > max_name_bytes || !valid_utf8( name ) ) {
         return false;
     }
     for( const char ch : name ) {
@@ -168,6 +202,35 @@ bool is_valid_slug( const std::string &s )
     return true;
 }
 
+std::string sanitize_text( const std::string &in, size_t max_bytes )
+{
+    std::string s;
+    s.reserve( in.size() < max_bytes ? in.size() : max_bytes );
+    for( size_t i = 0; i < in.size(); ) {
+        const size_t n = utf8_seq_len( in, i );
+        if( n == 0 ) {
+            s += '?';           // invalid UTF-8 byte (the server would refuse it: 22021)
+            ++i;
+            continue;
+        }
+        const unsigned char u = static_cast<unsigned char>( in[i] );
+        if( n == 1 && ( u < 0x20 || u == 0x7f ) ) {
+            s += ' ';           // control characters, NUL included
+        } else {
+            s.append( in, i, n );
+        }
+        i += n;
+    }
+    if( s.size() > max_bytes ) {
+        size_t cut = max_bytes;
+        while( cut > 0 && ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80 ) {
+            --cut;
+        }
+        s.erase( cut );
+    }
+    return s;
+}
+
 const char *error_class_name( error_class c )
 {
     return c == error_class::transient ? "transient" : "permanent";
@@ -183,6 +246,11 @@ error_class classify( const db_result &r, bool *unknown )
     }
     if( r.sqlstate.empty() ) {
         // Client-side: lost/no connection, deferred reconnection.
+        return error_class::transient;
+    }
+    // 25006 read_only_sql_transaction: e.g. connected to a replica after a
+    // failover; it clears once the primary is back.
+    if( r.sqlstate == "25006" ) {
         return error_class::transient;
     }
     const std::string cls = r.sqlstate.substr( 0, 2 );
@@ -556,6 +624,52 @@ repo_result update_clock( server_db &db, const std::string &world_id, int64_t tu
         r.error = "el mundo no tiene fila en world_clock (el rol del motor no puede crearla)";
         return r;
     }
+    return ok_result();
+}
+
+repo_result save_was_applied( server_db &db, const std::string &id, int expected_version,
+                              const std::string &data, bool &applied )
+{
+    applied = false;
+    if( !is_canonical_uuid( id ) ) {
+        return invalid_input( "id de personaje no canónico" );
+    }
+    if( has_nul( data ) ) {
+        return invalid_input( "data con un byte NUL" );
+    }
+    repo_result r;
+    if( !ensure( db, r ) ) {
+        return r;
+    }
+    const db_result q = db.query( "select version, (data = $1::jsonb)::text from characters "
+                                  "where id = $2::uuid and status = 'alive'", { data, id } );
+    if( !q.ok ) {
+        return from_failure( q );
+    }
+    int v = 0;
+    applied = q.rows.size() == 1 && parse_int( q.value( 0, 0 ), v ) && v == expected_version + 1 &&
+              q.value( 0, 1 ) == "true";
+    return ok_result();
+}
+
+repo_result death_was_applied( server_db &db, const std::string &id, int expected_version,
+                               bool &applied )
+{
+    applied = false;
+    if( !is_canonical_uuid( id ) ) {
+        return invalid_input( "id de personaje no canónico" );
+    }
+    repo_result r;
+    if( !ensure( db, r ) ) {
+        return r;
+    }
+    const db_result q = db.query( "select version, status from characters where id = $1::uuid", { id } );
+    if( !q.ok ) {
+        return from_failure( q );
+    }
+    int v = 0;
+    applied = q.rows.size() == 1 && parse_int( q.value( 0, 0 ), v ) && v == expected_version + 1 &&
+              q.value( 0, 1 ) == "dead";
     return ok_result();
 }
 

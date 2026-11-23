@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -889,9 +890,14 @@ int run_impl( int &step )
         int saves[3] = { 0, 0, 0 };
         bool newest_ok = true;
         int audits = 0;
+        // The audits left must be EXACTLY the newest ones, in order: the
+        // oldest were dropped, never an incoming one.
+        bool audits_newest = true;
         for( const db_job_view &v : pend ) {
             if( v.job == "audit" ) {
                 ++audits;
+                const int want_k = 500 - static_cast<int>( o.max_queue ) + 3 + audits;
+                audits_newest = audits_newest && v.data == "{\"k\":" + std::to_string( want_k ) + "}";
             }
             for( int c = 0; c < 3; ++c ) {
                 if( v.job == "save" && v.key == ids[c] ) {
@@ -915,6 +921,16 @@ int run_impl( int &step )
             w.stop( false, 0 );
             return ct_fail( step, "el desbordamiento no se contó (se esperaban >= 400 auditorías descartadas): " +
                             snap );
+        }
+        if( audits != 97 || !audits_newest ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "las auditorías en cola debían ser EXACTAMENTE las 97 más recientes "
+                            "({\"k\":404}..{\"k\":500}, en orden: se descarta la más antigua, nunca la entrante): " +
+                            snap );
+        }
+        if( w.forget_character( ids[0] ) || !w.expected_version( ids[0] ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "forget_character debía negarse con un trabajo pendiente del personaje" );
         }
         if( start_ms > 500 || enqueue_ms > 2000 || slowest_us > 200000 ) {
             w.stop( false, 0 );
@@ -1218,6 +1234,8 @@ int run_impl( int &step )
             { "40P01", false, error_class::transient, false },
             { "55P03", false, error_class::transient, false },
             { "58030", false, error_class::transient, false },
+            { "25006", false, error_class::transient, false },  // read-only transaction (replica)
+            { "25P02", false, error_class::permanent, true },
             { "22P05", false, error_class::permanent, false },
             { "22P02", false, error_class::permanent, false },
             { "22021", false, error_class::permanent, false },
@@ -1244,9 +1262,9 @@ int run_impl( int &step )
             }
             ++n;
         }
-        ct_ok( step, "classify: " + std::to_string( n ) + " casos (vacío/08/57/53/40/55/58 -> transient; 22P05, "
+        ct_ok( step, "classify: " + std::to_string( n ) + " casos (vacío/08/57/53/40/55/58/25006 -> transient; 22P05, "
                "22P02, 22021, 23505 fuera de la carrera, 23503, 23514, 42501, 42P01 -> permanent; XX000, 0A000, "
-               "P0001 -> permanent y marcadas como desconocidas)" );
+               "P0001, 25P02 -> permanent y marcadas como desconocidas)" );
     }
 
     // ---------------------------------------------------------------- 12
@@ -1282,12 +1300,364 @@ int run_impl( int &step )
                " fusionados, 0 perdidos" );
     }
 
+    // ---------------------------------------------------------------- 13
+    // C1: an exception on the worker (injected in a job, and a log callback
+    // that always throws) never ends the process; the writer goes on.
+    step = 13;
+    watchdog.arm( step, 60 );
+    {
+        stored_character k0;
+        stored_character k2;
+        if( !alive_character( *db, accs[0], world, k0 ).ok() || !alive_character( *db, accs[2], world, k2 ).ok() ) {
+            return ct_fail( step, "no se pudieron leer los personajes vivos" );
+        }
+        std::atomic<int> log_calls{ 0 };
+        std::atomic<int> throws_left{ 1 };
+        const std::string boom_id = k2.id;
+        db_writer w;
+        db_writer_options o;
+        o.application_name = "chartest-w13-" + token;
+        o.log = [&log_calls]( const std::string & ) {
+            log_calls.fetch_add( 1 );
+            throw std::runtime_error( "callback de log de prueba que lanza" );
+        };
+        o.fault_injector = [&throws_left, boom_id]( const std::string & job, const std::string & key ) {
+            if( job == "save" && key == boom_id && throws_left.fetch_sub( 1 ) > 0 ) {
+                return db_writer_fault::throw_exception;
+            }
+            return db_writer_fault::none;
+        };
+        if( !w.start( url, o, err ) ) {
+            return ct_fail( step, "db_writer::start: " + err );
+        }
+        w.register_character( k0.id, k0.version );
+        w.register_character( k2.id, k2.version );
+        w.enqueue_save( k2.id, "{\"s13\":\"boom\"}", 0, 0, 0, ct_sgv );
+        w.enqueue_save( k0.id, "{\"s13\":0}", 13, 0, 0, ct_sgv );
+        w.enqueue_audit( world, actor, "chartest.s13.after", "{}" );
+        const bool idle = wait_idle( w, 15000 );
+        db_writer_stats st = w.stats();
+        std::vector<db_event> ev = w.poll_events();
+        int job_errors = 0;
+        int log_errors = 0;
+        for( const db_event &e : ev ) {
+            if( e.kind == db_event_kind::worker_error && e.job == "save" && e.character_id == k2.id ) {
+                ++job_errors;
+            } else if( e.kind == db_event_kind::worker_error && e.job.empty() ) {
+                ++log_errors;
+            }
+        }
+        if( !idle || job_errors != 1 || log_errors < 1 || log_calls.load() < 1 || st.completed != 2 ||
+            read_row( *db, k0.id ).version != k0.version + 1 || !data_is( *db, k0.id, "{\"s13\":0}" ) ||
+            read_row( *db, k2.id ).version != k2.version ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "tras la excepción el escritor debía seguir: idle=" + std::string( idle ? "t" : "f" ) +
+                            " " + stats_text( st ) + " worker_errors=" + std::to_string( st.worker_errors ) +
+                            " eventos: " + events_text( ev ) + " llamadas al log=" + std::to_string( log_calls.load() ) );
+        }
+        // The character of the dropped job can still be saved.
+        w.enqueue_save( k2.id, "{\"s13\":2}", 0, 0, 0, ct_sgv );
+        const db_writer_stop_result sr = w.stop( true, 10000 );
+        st = w.stats();
+        // lost counts every job never written: exactly the one dropped by the
+        // injected exception.
+        if( sr.lost != 1 || read_row( *db, k2.id ).version != k2.version + 1 || !data_is( *db, k2.id, "{\"s13\":2}" ) ) {
+            return ct_fail( step, "el personaje del trabajo descartado debía poder guardarse (perdidos = solo el "
+                            "trabajo de la excepción): lost=" +
+                            std::to_string( sr.lost ) + " " + row_text( read_row( *db, k2.id ) ) );
+        }
+        audit_expect.emplace_back( "chartest.s13.after" );
+        ct_ok( step, "excepción inyectada en el save de k2 -> evento worker_error (save k2), trabajo descartado; "
+               "callback de log que SIEMPRE lanza (" + std::to_string( log_calls.load() ) + " llamadas) -> evento(s) "
+               "worker_error del log; el proceso sigue y los trabajos siguientes (save k0, auditoría, otro save "
+               "de k2) se escriben; worker_errors=" + std::to_string( st.worker_errors ) );
+    }
+
+    // ---------------------------------------------------------------- 14
+    // I1: unknown outcome resolved by reading the row; a real conflict stays
+    // a conflict; a mark_dead skipped after the conflict produces an event
+    // and can be enqueued again after re-registering.
+    step = 14;
+    watchdog.arm( step, 90 );
+    {
+        stored_character k0;
+        stored_character k2;
+        if( !alive_character( *db, accs[0], world, k0 ).ok() || !alive_character( *db, accs[2], world, k2 ).ok() ) {
+            return ct_fail( step, "no se pudieron leer los personajes vivos" );
+        }
+        std::mutex fm;
+        std::string fault_key;
+        db_writer_fault fault_kind = db_writer_fault::none;
+        int fault_left = 0;
+        const auto arm_fault = [&]( const std::string & key, db_writer_fault f ) {
+            std::lock_guard<std::mutex> lk( fm );
+            fault_key = key;
+            fault_kind = f;
+            fault_left = 1;
+        };
+        db_writer w;
+        db_writer_options o;
+        o.application_name = "chartest-w14-" + token;
+        o.retry_min = std::chrono::milliseconds( 1000 );
+        o.retry_max = std::chrono::milliseconds( 2000 );
+        o.log = []( const std::string & line ) {
+            ct_line( "(log del escritor) " + line );
+        };
+        o.fault_injector = [&]( const std::string & job, const std::string & key ) {
+            std::lock_guard<std::mutex> lk( fm );
+            if( job == "save" && key == fault_key && fault_left > 0 ) {
+                --fault_left;
+                return fault_kind;
+            }
+            return db_writer_fault::none;
+        };
+        if( !w.start( url, o, err ) ) {
+            return ct_fail( step, "db_writer::start: " + err );
+        }
+        w.register_character( k0.id, k0.version );
+        w.register_character( k2.id, k2.version );
+        const auto wait_retries = [&]( uint64_t n ) {
+            const long long until = ct_now_ms() + 10000;
+            while( w.stats().retries < n && ct_now_ms() < until ) {
+                ct_sleep_ms( 10 );
+            }
+            return w.stats().retries >= n;
+        };
+        // (a) The UPDATE is applied but the reply is "lost" once.
+        arm_fault( k0.id, db_writer_fault::transient_after );
+        w.enqueue_save( k0.id, "{\"s14\":1}", 14, 0, 0, ct_sgv );
+        bool idle = wait_idle( w, 15000 );
+        db_writer_stats st = w.stats();
+        std::vector<db_event> ev = w.poll_events();
+        int conflicts = 0;
+        for( const db_event &e : ev ) {
+            conflicts += e.kind == db_event_kind::conflict ? 1 : 0;
+        }
+        if( !idle || st.retries != 1 || st.auto_resolved != 1 || conflicts != 0 || st.conflicts != 0 ||
+            read_row( *db, k0.id ).version != k0.version + 1 || !data_is( *db, k0.id, "{\"s14\":1}" ) ||
+            w.expected_version( k0.id ) != std::optional<int>( k0.version + 1 ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(a) resultado desconocido aplicado: debía resolverse sin conflicto y con +1 "
+                            "exacto: " + stats_text( st ) + " auto_resolved=" + std::to_string( st.auto_resolved ) +
+                            " eventos: " + events_text( ev ) + " fila: " + row_text( read_row( *db, k0.id ) ) );
+        }
+        // (b) Same, and a newer save of the character supersedes the failed
+        //     one while it waits: the newer lands on top, no conflict.
+        arm_fault( k2.id, db_writer_fault::transient_after );
+        w.enqueue_save( k2.id, "{\"s14\":\"a\"}", 0, 0, 0, ct_sgv );
+        if( !wait_retries( 2 ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(b) el fallo inyectado no ocurrió: " + stats_text( w.stats() ) );
+        }
+        w.enqueue_save( k2.id, "{\"s14\":\"b\"}", 0, 0, 0, ct_sgv );
+        idle = wait_idle( w, 15000 );
+        st = w.stats();
+        ev = w.poll_events();
+        if( !idle || st.auto_resolved != 2 || st.conflicts != 0 ||
+            read_row( *db, k2.id ).version != k2.version + 2 || !data_is( *db, k2.id, "{\"s14\":\"b\"}" ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(b) guardado superado tras un resultado desconocido: se esperaba version +2 con el "
+                            "más nuevo y sin conflicto: " + stats_text( st ) + " auto_resolved=" +
+                            std::to_string( st.auto_resolved ) + " eventos: " + events_text( ev ) + " fila: " +
+                            row_text( read_row( *db, k2.id ) ) );
+        }
+        // (c) A REAL conflict after a transient failure: another writer
+        //     changes the row (version +1, other data) while the job waits.
+        //     (d) A mark_dead queued behind it is skipped with an event.
+        const int v0 = read_row( *db, k0.id ).version;
+        arm_fault( k0.id, db_writer_fault::transient_before );
+        w.enqueue_save( k0.id, "{\"s14\":\"mine\"}", 0, 0, 0, ct_sgv );
+        w.enqueue_mark_dead( k0.id, "chartest s14" );
+        if( !wait_retries( 3 ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(c) el fallo inyectado no ocurrió: " + stats_text( w.stats() ) );
+        }
+        int nv = 0;
+        rr = save_character( *db, k0.id, v0, "{\"other\":true}", 0, 0, 0, ct_sgv, nv );
+        if( !rr.ok() ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(c) el guardado del 'otro escritor' falló: " + describe( rr ) );
+        }
+        idle = wait_idle( w, 15000 );
+        st = w.stats();
+        ev = w.poll_events();
+        bool conflict_k0 = false;
+        bool skipped_death = false;
+        for( const db_event &e : ev ) {
+            conflict_k0 = conflict_k0 || ( e.kind == db_event_kind::conflict && e.job == "save" && e.character_id == k0.id );
+            skipped_death = skipped_death || ( e.kind == db_event_kind::skipped && e.job == "mark_dead" &&
+                                               e.character_id == k0.id );
+        }
+        const ct_row rc = read_row( *db, k0.id );
+        if( !idle || !conflict_k0 || !skipped_death || st.auto_resolved != 2 || rc.version != v0 + 1 ||
+            rc.status != "alive" || !data_is( *db, k0.id, "{\"other\":true}" ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(c/d) conflicto real: se esperaba conflict(save k0) sin autorresolver, la fila del "
+                            "otro escritor intacta y un evento skipped(mark_dead k0): " + stats_text( st ) +
+                            " eventos: " + events_text( ev ) + " fila: " + row_text( rc ) );
+        }
+        // The tick re-reads, re-registers and enqueues the death again.
+        w.register_character( k0.id, rc.version );
+        if( !w.enqueue_mark_dead( k0.id, "chartest s14 reencolada" ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "(d) tras registrar de nuevo, la muerte debía poder reencolarse" );
+        }
+        const db_writer_stop_result sr = w.stop( true, 10000 );
+        const ct_row rd = read_row( *db, k0.id );
+        if( sr.lost != 0 || rd.status != "dead" || rd.death_cause != "chartest s14 reencolada" ) {
+            return ct_fail( step, "(d) la muerte reencolada no se escribió: lost=" + std::to_string( sr.lost ) + " " +
+                            row_text( rd ) );
+        }
+        ct_ok( step, "(a) UPDATE aplicado con respuesta 'perdida' -> sin conflicto, version +1 exacta, auto_resolved=1; "
+               "(b) además superado por un save más nuevo mientras esperaba -> version +2 con el más nuevo, sin "
+               "conflicto; (c) otro escritor cambia la fila tras un fallo transitorio -> conflict (datos distintos: no "
+               "se autorresuelve) y la fila del otro intacta; (d) el mark_dead en cola tras el conflicto -> evento "
+               "skipped, y tras registrar de nuevo se reencola y se escribe (dead)" );
+    }
+
+    // ---------------------------------------------------------------- 15
+    // I2: a job that keeps failing transiently WITH a SQLSTATE is reported
+    // stalled once and moved behind the rest, which goes on.
+    step = 15;
+    watchdog.arm( step, 60 );
+    {
+        stored_character k2;
+        stored_character kb;
+        if( !alive_character( *db, accs[2], world, k2 ).ok() ) {
+            return ct_fail( step, "no se pudo leer k2" );
+        }
+        rr = create_character( *db, accs[3], world, "Chartest Cinco", "{\"kb\":0}", 0, 0, 0, ct_sgv, kb, created );
+        if( !rr.ok() || !created ) {
+            return ct_fail( step, "crear kb: " + describe( rr ) );
+        }
+        std::atomic<bool> stuck{ true };
+        const std::string stuck_id = k2.id;
+        db_writer w;
+        db_writer_options o;
+        o.application_name = "chartest-w15-" + token;
+        o.retry_min = std::chrono::milliseconds( 50 );
+        o.retry_max = std::chrono::milliseconds( 200 );
+        o.log = []( const std::string & line ) {
+            ct_line( "(log del escritor) " + line );
+        };
+        o.fault_injector = [&stuck, stuck_id]( const std::string & job, const std::string & key ) {
+            return ( job == "save" && key == stuck_id && stuck.load() ) ? db_writer_fault::transient_before :
+                   db_writer_fault::none;
+        };
+        if( !w.start( url, o, err ) ) {
+            return ct_fail( step, "db_writer::start: " + err );
+        }
+        w.register_character( k2.id, k2.version );
+        w.register_character( kb.id, kb.version );
+        w.enqueue_save( k2.id, "{\"s15\":\"stuck\"}", 0, 0, 0, ct_sgv );
+        w.enqueue_save( kb.id, "{\"s15\":\"b\"}", 0, 0, 0, ct_sgv );
+        w.enqueue_audit( world, actor, "chartest.s15.1", "{}" );
+        w.enqueue_audit( world, actor, "chartest.s15.2", "{}" );
+        const long long until = ct_now_ms() + 15000;
+        while( w.stats().completed < 3 && ct_now_ms() < until ) {
+            ct_sleep_ms( 20 );
+        }
+        db_writer_stats st = w.stats();
+        if( st.completed < 3 || read_row( *db, kb.id ).version != kb.version + 1 ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "TIMEOUT (15 s): un trabajo con un fallo transitorio persistente (57014) bloqueó la "
+                            "cola: " + stats_text( st ) + " fila kb: " + row_text( read_row( *db, kb.id ) ) );
+        }
+        ct_sleep_ms( 1500 );
+        st = w.stats();
+        std::vector<db_event> ev = w.poll_events();
+        int stalled = 0;
+        for( const db_event &e : ev ) {
+            stalled += ( e.kind == db_event_kind::stalled && e.job == "save" && e.character_id == k2.id &&
+                         e.sqlstate == "57014" ) ? 1 : 0;
+        }
+        const int k2_before = read_row( *db, k2.id ).version;
+        if( stalled != 1 || st.stalled != 1 || k2_before != k2.version || st.retries < 6 ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "se esperaba UN evento stalled (save k2, 57014) y la fila de k2 intacta: " +
+                            stats_text( st ) + " stalled=" + std::to_string( st.stalled ) + " eventos: " +
+                            events_text( ev ) );
+        }
+        stuck.store( false );
+        const bool idle = wait_idle( w, 10000 );
+        const db_writer_stop_result sr = w.stop( true, 5000 );
+        if( !idle || sr.lost != 0 || read_row( *db, k2.id ).version != k2.version + 1 ||
+            !data_is( *db, k2.id, "{\"s15\":\"stuck\"}" ) ) {
+            return ct_fail( step, "al retirar el fallo el trabajo atascado debía aplicarse: " + stats_text( w.stats() ) +
+                            " fila k2: " + row_text( read_row( *db, k2.id ) ) );
+        }
+        audit_expect.emplace_back( "chartest.s15.1" );
+        audit_expect.emplace_back( "chartest.s15.2" );
+        ct_ok( step, "save de k2 con 57014 persistente: tras " + std::to_string( o.stall_after ) + " fallos -> UN evento "
+               "stalled y pasa detrás; el save de kb y las 2 auditorías se escriben mientras tanto (" +
+               std::to_string( st.retries ) + " reintentos); al retirar el fallo el save de k2 se aplica (+1)" );
+    }
+
+    // ---------------------------------------------------------------- 16
+    // Minors: events_dropped, forget_character, sanitize_text and a death
+    // cause with invalid UTF-8.
+    step = 16;
+    watchdog.arm( step, 60 );
+    {
+        db_writer w;
+        db_writer_options o;
+        o.application_name = "chartest-w16-" + token;
+        o.max_events = 2;
+        o.log = []( const std::string & ) {};
+        if( !w.start( url, o, err ) ) {
+            return ct_fail( step, "db_writer::start: " + err );
+        }
+        for( int k = 0; k < 5; ++k ) {
+            w.enqueue_audit( world, actor, "Bad Event", "{}" );
+        }
+        const bool idle = wait_idle( w, 10000 );
+        const db_writer_stats st = w.stats();
+        const std::vector<db_event> ev = w.poll_events();
+        if( !idle || st.permanent_failures != 5 || st.events_dropped != 3 || ev.size() != 2 ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "events_dropped: " + stats_text( st ) + " events_dropped=" +
+                            std::to_string( st.events_dropped ) + " sondeados=" + std::to_string( ev.size() ) );
+        }
+        stored_character kb;
+        if( !alive_character( *db, accs[3], world, kb ).ok() ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "no se pudo leer kb" );
+        }
+        w.register_character( kb.id, kb.version );
+        const bool forgot = w.forget_character( kb.id );
+        if( !forgot || w.expected_version( kb.id ) || w.enqueue_save( kb.id, "{}", 0, 0, 0, ct_sgv ) ||
+            w.forget_character( kb.id ) ) {
+            w.stop( false, 0 );
+            return ct_fail( step, "forget_character de un personaje ocioso debía liberarlo (y rechazar después saves "
+                            "y un segundo olvido)" );
+        }
+        w.stop( false, 0 );
+        std::string raw = "a\xff b\x01";
+        raw += '\0';
+        raw += "c\xc3\xb1";
+        const std::string clean = sanitize_text( raw, 256 );
+        if( clean != "a? b  c\xc3\xb1" ) {
+            return ct_fail( step, "sanitize_text: '" + clean + "'" );
+        }
+        int nv = 0;
+        rr = mark_dead( *db, kb.id, kb.version, "mordisco \xff\xfe", nv );
+        const ct_row rd = read_row( *db, kb.id );
+        if( !rr.ok() || rd.status != "dead" || rd.death_cause != "mordisco ?" "?" ) {
+            return ct_fail( step, "mark_dead con UTF-8 inválido en la causa debía escribirse saneado: " + describe( rr ) +
+                            " causa='" + rd.death_cause + "'" );
+        }
+    }
+    ct_ok( step, "max_events=2 y 5 fallos permanentes sin sondear -> events_dropped=3 y 2 sondeados; forget_character "
+           "de un personaje ocioso -> lo libera (expected_version vacío, saves rechazados); con trabajo pendiente se "
+           "niega (paso 8); sanitize_text repara UTF-8 inválido y controles; mark_dead con causa con UTF-8 inválido "
+           "-> se escribe 'mordisco ?" "?' (no 22021)" );
+
     watchdog.disarm();
     std::string expect;
     for( const std::string &e : audit_expect ) {
         expect += ( expect.empty() ? "" : "," ) + e;
     }
-    ct_line( "step 13: la limpieza (personajes, cuentas, auditoría, reloj) y la verificación de las filas de "
+    ct_line( "step 17: la limpieza (personajes, cuentas, auditoría, reloj) y la verificación de las filas de "
              "audit_log las hace infra/engine-characters.sh" );
     ct_line( "AUDIT-EXPECT actor=" + actor + " events=" + expect );
     std::printf( "RESULT: PASS\n" );
