@@ -210,7 +210,11 @@ done
 src_chars="$(oval "$DB" "select count(*) from characters" | tr -d '\n')"
 got_chars="$(printf '%s\n' "$OUT" | sed -n 's/^OK tabla characters filas=\([0-9]*\) .*/\1/p' | head -1)"
 if [ -n "$got_chars" ] && [ "$got_chars" = "$src_chars" ] && [ "$got_chars" -ge 1 ]; then ok "restore_characters_rows_include_fixture ($got_chars)"; else fail "restore_characters_rows_include_fixture (origen $src_chars, restaurada '$got_chars')"; fi
-case "$OUT" in *"OK migraciones "*"3/false"*) ok "restore_schema_migrations_version" ;; *) fail "restore_schema_migrations_version" ;; esac
+# la version de la base de origen (4 desde 000004), no un numero fijo: la siguiente migracion no
+# rompe esta comprobacion; se exige ademas que no este dirty
+src_ver="$(oval "$DB" "select version||'/'||dirty from schema_migrations" | tr -d '\n')"
+case "$src_ver" in *"/false") ;; *) src_ver="(origen no valido: '$src_ver')" ;; esac
+case "$OUT" in *"OK migraciones "*"$src_ver"*) ok "restore_schema_migrations_version ($src_ver)" ;; *) fail "restore_schema_migrations_version (origen $src_ver)" ;; esac
 case "$OUT" in *"OK restricciones e indices"*) ok "restore_constraints_indexes" ;; *) fail "restore_constraints_indexes" ;; esac
 case "$OUT" in *"OK permisos de los roles"*) ok "restore_role_grants" ;; *) fail "restore_role_grants" ;; esac
 r1="$(printf '%s\n' "$OUT" | grep -o 'cdda_restore_check_[0-9a-f]*' | head -1)"

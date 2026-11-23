@@ -105,13 +105,25 @@ expect_oval() {
   local got; got="$(oval "$2" "$3" | tr -d '\n')"
   if [ "$got" = "$4" ]; then ok "$1"; else fail "$1 (en $2: esperado '$4', obtenido '$got')"; fi
 }
-# expect_connect_denied <nombre> <rol> <base>: conexion rechazada por falta de CONNECT (42501)
-expect_connect_denied() {
-  if rsql "$2" "$3" "select 1"; then fail "$1 ($2 pudo conectar a $3)"; return; fi
+# connect_denied_as <rol> <base> <base del mensaje>: 0 solo si la conexion se rechaza por falta de
+# CONNECT (42501) con el mensaje exacto que nombra <base del mensaje>
+connect_denied_as() {
+  if rsql "$1" "$2" "select 1"; then ERR="$1 pudo conectar a $2"; return 1; fi
   case "$ERR" in
-    *"FATAL:  permission denied for database \"$3\""*"User does not have CONNECT privilege"*) ok "$1" ;;
-    *) fail "$1 (se esperaba 'permission denied for database \"$3\"' / CONNECT): $(short_err)" ;;
+    *"FATAL:  permission denied for database \"$3\""*"User does not have CONNECT privilege"*) return 0 ;;
   esac
+  return 1
+}
+# expect_connect_denied <nombre> <rol> <base>
+# --selfcheck: el comprobador debe rechazar un mensaje con otra base y una base a la que el rol SI
+# conecta (no da por buena cualquier salida).
+expect_connect_denied() {
+  if connect_denied_as "$2" "$3" "$3"; then ok "$1"
+  else fail "$1 (se esperaba 'permission denied for database \"$3\"' / CONNECT): $(short_err)"; fi
+  if [ -n "$SELFCHECK" ]; then
+    if connect_denied_as "$2" "$3" "zz_base_falsa"; then fail "selfcheck_${1}_mensaje_falso"; else ok "selfcheck_${1}_mensaje_falso"; fi
+    if connect_denied_as "$2" "$DB" "$DB"; then fail "selfcheck_${1}_base_permitida"; else ok "selfcheck_${1}_base_permitida"; fi
+  fi
 }
 
 # --- preflight ----------------------------------------------------------------------------------
@@ -222,10 +234,20 @@ if [ -n "$DEVDB" ]; then
 else fail "dev_db_name (no se pudo leer POSTGRES_DB del contenedor)"; fi
 expect_connect_denied gw_connect_postgres_db_denied "$GW" postgres
 expect_connect_denied en_connect_postgres_db_denied "$EN" postgres
-# PUBLIC sin CONNECT ni TEMP en cdda, cdda_test y postgres (datacl nulo = por defecto PUBLIC=Tc)
-expect_oval public_no_connect_no_temp "$DB" "select count(*) from pg_database d cross join lateral aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a where d.datname in ('$DB','${DEVDB:-cdda}','postgres') and a.grantee = 0" 0
-expect_oval roles_connect_privilege "$DB" "select string_agg(r||':'||d||'='||has_database_privilege(r, d, 'CONNECT')||'/'||has_database_privilege(r, d, 'TEMP')||'/'||has_database_privilege(r, d, 'CREATE'), ' ' order by r collate \"C\", d collate \"C\") from (values ('$GW'),('$EN')) a(r), (values ('$DB'),('${DEVDB:-cdda}'),('postgres')) b(d)" \
-  "$EN:${DEVDB:-cdda}=true/false/false $EN:$DB=true/false/false $EN:postgres=false/false/false $GW:${DEVDB:-cdda}=true/false/false $GW:$DB=true/false/false $GW:postgres=false/false/false"
+# template1 (Task 8a): PUBLIC ya no tiene CONNECT; los roles no conectan (createdb y el superusuario
+# no lo necesitan)
+expect_connect_denied gw_connect_template1_denied "$GW" template1
+expect_connect_denied en_connect_template1_denied "$EN" template1
+# PUBLIC sin CONNECT ni TEMP en cdda, cdda_test, postgres y template1 (datacl nulo = por defecto PUBLIC=Tc)
+expect_oval public_no_connect_no_temp "$DB" "select count(*) from pg_database d cross join lateral aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a where d.datname in ('$DB','${DEVDB:-cdda}','postgres','template1') and a.grantee = 0" 0
+expect_oval roles_connect_privilege "$DB" "select string_agg(r||':'||d||'='||has_database_privilege(r, d, 'CONNECT')||'/'||has_database_privilege(r, d, 'TEMP')||'/'||has_database_privilege(r, d, 'CREATE'), ' ' order by r collate \"C\", d collate \"C\") from (values ('$GW'),('$EN')) a(r), (values ('$DB'),('${DEVDB:-cdda}'),('postgres'),('template1')) b(d)" \
+  "$EN:${DEVDB:-cdda}=true/false/false $EN:$DB=true/false/false $EN:postgres=false/false/false $EN:template1=false/false/false $GW:${DEVDB:-cdda}=true/false/false $GW:$DB=true/false/false $GW:postgres=false/false/false $GW:template1=false/false/false"
+# las unicas bases (salvo template0, que no admite conexiones) a las que conectan los roles: cdda y
+# cdda_test. Se excluyen las efimeras de las pruebas (cdda_scratch_* de schema_test.sh y
+# cdda_restore_check_* de backup.sh: PUBLIC=Tc por defecto de PostgreSQL, sin permisos de tabla;
+# limitacion documentada) para que una ejecucion concurrente o matada no haga fallar esta.
+expect_oval roles_connectable_dbs "$DB" "select string_agg(r||':'||datname, ' ' order by r collate \"C\", datname collate \"C\") from (values ('$GW'),('$EN')) a(r), pg_database where datallowconn and has_database_privilege(r, datname, 'CONNECT') and not starts_with(datname, 'cdda_scratch_') and not starts_with(datname, 'cdda_restore_check_')" \
+  "$EN:${DEVDB:-cdda} $EN:$DB $GW:${DEVDB:-cdda} $GW:$DB"
 expect_oval public_schema_acl "$DB" "select string_agg(case when a.grantee = 0 then 'PUBLIC' else a.grantee::regrole::text end||':'||a.privilege_type, ' ' order by a.grantee::regrole::text collate \"C\") from pg_namespace n cross join lateral aclexplode(n.nspacl) a where n.nspname='public' and a.grantee <> n.nspowner" \
   "$EN:USAGE $GW:USAGE"
 
@@ -234,12 +256,24 @@ MATRIX_SQL="select string_agg(x, ' ' order by x) from (
   select r||':'||c.relname||':'||a.privilege_type x from pg_class c join pg_namespace n on n.oid=c.relnamespace cross join lateral aclexplode(c.relacl) a cross join lateral (select a.grantee::regrole::text r) g where n.nspname='public' and r in ('$GW','$EN')
   union all select r||':'||c.relname||'('||t.attname||'):'||a.privilege_type from pg_attribute t join pg_class c on c.oid=t.attrelid join pg_namespace n on n.oid=c.relnamespace cross join lateral aclexplode(t.attacl) a cross join lateral (select a.grantee::regrole::text r) g where n.nspname='public' and r in ('$GW','$EN')
 ) s"
-WANT_MATRIX="$(printf '%s\n' \
+# Task 8a: INSERT/UPDATE del motor en characters y UPDATE en world_clock POR COLUMNAS (sin id,
+# account_id, world_id, name ni created_at en el UPDATE); INSERT del gateway en accounts solo en
+# (username, password_hash).
+EN_CH_INS="account_id world_id name data pos_x pos_y pos_z saved_at savegame_version"
+EN_CH_UPD="data pos_x pos_y pos_z status died_at death_cause version saved_at savegame_version"
+EN_WC_UPD="current_turn updated_at"
+GW_AC_INS="username password_hash"
+WANT_MATRIX="$( {
+  printf '%s\n' \
   "$EN:accounts(banned):SELECT" "$EN:accounts(id):SELECT" "$EN:audit_log:INSERT" "$EN:audit_log_id_seq:SELECT" "$EN:audit_log_id_seq:USAGE" \
-  "$EN:characters:INSERT" "$EN:characters:SELECT" "$EN:characters:UPDATE" "$EN:world_clock:SELECT" "$EN:world_clock:UPDATE" "$EN:worlds:SELECT" \
-  "$GW:accounts(last_login):UPDATE" "$GW:accounts:INSERT" "$GW:accounts:SELECT" "$GW:audit_log:INSERT" "$GW:audit_log_id_seq:SELECT" "$GW:audit_log_id_seq:USAGE" \
-  "$GW:characters:SELECT" "$GW:sessions(revoked):UPDATE" "$GW:sessions:DELETE" "$GW:sessions:INSERT" "$GW:sessions:SELECT" "$GW:world_clock:SELECT" "$GW:worlds:SELECT" \
-  | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+  "$EN:characters:SELECT" "$EN:world_clock:SELECT" "$EN:worlds:SELECT" \
+  "$GW:accounts(last_login):UPDATE" "$GW:accounts:SELECT" "$GW:audit_log:INSERT" "$GW:audit_log_id_seq:SELECT" "$GW:audit_log_id_seq:USAGE" \
+  "$GW:characters:SELECT" "$GW:sessions(revoked):UPDATE" "$GW:sessions:DELETE" "$GW:sessions:INSERT" "$GW:sessions:SELECT" "$GW:world_clock:SELECT" "$GW:worlds:SELECT"
+  for c in $EN_CH_INS; do printf '%s\n' "$EN:characters($c):INSERT"; done
+  for c in $EN_CH_UPD; do printf '%s\n' "$EN:characters($c):UPDATE"; done
+  for c in $EN_WC_UPD; do printf '%s\n' "$EN:world_clock($c):UPDATE"; done
+  for c in $GW_AC_INS; do printf '%s\n' "$GW:accounts($c):INSERT"; done
+} | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
 # el orden de string_agg es el de la intercalacion de la base: se reordena en bytes aqui
 matrix_of() { oval "$1" "$MATRIX_SQL" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
 got="$(matrix_of "$DB")"
@@ -248,9 +282,27 @@ if [ -n "$DEVDB" ]; then
   got="$(matrix_of "$DEVDB")"
   if [ "$got" = "$WANT_MATRIX" ]; then ok "privilege_matrix_exact_dev_db"; else fail "privilege_matrix_exact_dev_db: sobran [$(comm -13 <(printf '%s\n' $WANT_MATRIX) <(printf '%s\n' $got) | tr '\n' ' ')] faltan [$(comm -23 <(printf '%s\n' $WANT_MATRIX) <(printf '%s\n' $got) | tr '\n' ' ')]"; fi
 fi
+# privilegio EFECTIVO por columna (has_column_privilege: suma tabla + columna; detecta tambien un
+# privilegio de tabla que cubra todas las columnas): exactamente las columnas listadas
+sorted_words() { printf '%s\n' $1 | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }
+COLS_SQL() {  # <rol> <tabla> <privilegio>: columnas con ese privilegio efectivo, ordenadas en bytes
+  printf "select coalesce(string_agg(attname, ' ' order by attname collate \"C\"), '-') from pg_attribute where attrelid = 'public.%s'::regclass and attnum > 0 and not attisdropped and has_column_privilege('%s', attrelid, attnum, '%s')" "$2" "$1" "$3"
+}
+for d in "$DB" ${DEVDB:+"$DEVDB"}; do
+  sfx="test_db"; [ "$d" = "$DB" ] || sfx="dev_db"
+  expect_oval "en_characters_update_columns_$sfx"  "$d" "$(COLS_SQL "$EN" characters UPDATE)"  "$(sorted_words "$EN_CH_UPD")"
+  expect_oval "en_characters_insert_columns_$sfx"  "$d" "$(COLS_SQL "$EN" characters INSERT)"  "$(sorted_words "$EN_CH_INS")"
+  expect_oval "en_world_clock_update_columns_$sfx" "$d" "$(COLS_SQL "$EN" world_clock UPDATE)" "$(sorted_words "$EN_WC_UPD")"
+  expect_oval "gw_accounts_insert_columns_$sfx"    "$d" "$(COLS_SQL "$GW" accounts INSERT)"    "$(sorted_words "$GW_AC_INS")"
+  expect_oval "gw_characters_update_columns_$sfx"  "$d" "$(COLS_SQL "$GW" characters UPDATE)"  "-"
+  # y a nivel de tabla ya no hay INSERT/UPDATE (solo de columna)
+  expect_oval "table_level_insert_update_gone_$sfx" "$d" "select has_table_privilege('$EN','public.characters','UPDATE')||','||has_table_privilege('$EN','public.characters','INSERT')||','||has_table_privilege('$EN','public.world_clock','UPDATE')||','||has_table_privilege('$GW','public.accounts','INSERT')" "false,false,false,false"
+done
 
 # --- 5. cdda_gateway: lo que SI puede (positivos reales, con begin/rollback) ----------------------
 expect_rval gw_insert_accounts "$GW" "$DB" "begin; with i as (insert into accounts(username,password_hash) values ('${P}g','x') returning id) select count(*) from i; rollback;" 1
+# con solo (username, password_hash) el resto toma los valores por defecto (sin admin ni baneo)
+expect_rval gw_insert_accounts_defaults "$GW" "$DB" "begin; with i as (insert into accounts(username,password_hash) values ('${P}gd','x') returning role, banned, email is null as e) select role||','||banned||','||e from i; rollback;" "player,false,true"
 expect_rval gw_insert_sessions "$GW" "$DB" "begin; with a as (insert into accounts(username,password_hash) values ('${P}gs','x') returning id), s as (insert into sessions(account_id,token_hash,expires_at,ip,user_agent) select id, sha256(convert_to('${SFX}01','UTF8')), now()+interval '1 day', '10.0.0.1', 'rt' from a returning id) select count(*) from s; rollback;" 1
 # INSERT real en audit_log: el default nextval(audit_log_id_seq) exige USAGE en la secuencia (Ruling 8)
 expect_rval gw_insert_audit_log_uses_sequence "$GW" "$DB" "begin; with i as (insert into audit_log(actor,event_type,payload) values ('${P}gw','rt','{}') returning 1) select count(*) from i; rollback;" 1
@@ -287,14 +339,28 @@ expect_denied gw_create_temp_table_denied  "$GW" $D "permission denied to create
 expect_denied gw_create_schema_denied      "$GW" $D "permission denied for database $DB" "create schema ${P}s"
 expect_denied gw_drop_table_denied         "$GW" $D "must be owner of table audit_log" "drop table audit_log"
 expect_denied gw_alter_table_denied        "$GW" $D "must be owner of table accounts" "alter table accounts add column ${P}z int"
+# Task 8a: INSERT en accounts solo en (username, password_hash): fijar role, banned, id, email o
+# created_at al registrar se niega (control: el propietario si puede)
+expect_denied gw_insert_accounts_role_denied       "$GW" $D "permission denied for table accounts" "insert into accounts(username,password_hash,role) values ('${P}r','x','admin')"
+expect_denied gw_insert_accounts_banned_denied     "$GW" $D "permission denied for table accounts" "insert into accounts(username,password_hash,banned) values ('${P}bn','x',false)"
+expect_denied gw_insert_accounts_id_denied         "$GW" $D "permission denied for table accounts" "insert into accounts(id,username,password_hash) values (gen_random_uuid(),'${P}id','x')"
+expect_denied gw_insert_accounts_email_denied      "$GW" $D "permission denied for table accounts" "insert into accounts(username,password_hash,email) values ('${P}em','x','a@b.c')"
+expect_denied gw_insert_accounts_created_at_denied "$GW" $D "permission denied for table accounts" "insert into accounts(username,password_hash,created_at) values ('${P}ca','x',now())"
 
 # --- 7. cdda_engine: lo que SI puede --------------------------------------------------------------
 expect_rval en_select_accounts_id_banned "$EN" "$DB" "select id||','||banned from accounts where id = '$ACC'" "$ACC,false"
 expect_rval en_select_worlds "$EN" "$DB" "select count(*) from worlds where id = '$W'" 1
-expect_rval en_insert_characters "$EN" "$DB" "begin; with i as (insert into characters(account_id,world_id,name,status,data) values ('$ACC','$W','${P}n','dead','{\"k\":1}') returning id) select count(*) from i; rollback;" 1
-expect_rval en_update_characters "$EN" "$DB" "begin; with u as (update characters set version = version + 1, saved_at = now(), data = '{\"k\":2}', pos_x = 1 where id = '$CH' and version = 0 returning 1) select count(*) from u; rollback;" 1
+# INSERT por columnas: TODAS las que puede fijar el motor al crear (Task 8b create_character); el
+# resto (id, status, version, created_at, died_at, death_cause) toma su valor por defecto
+expect_rval en_insert_characters "$EN" "$DB" "begin; with i as (insert into characters(account_id,world_id,name,data,pos_x,pos_y,pos_z,saved_at,savegame_version) values ('$ACC2','$W','${P}n','{\"k\":1}',1,2,0,now(),39) returning status, version, savegame_version) select status||','||version||','||savegame_version from i; rollback;" "alive,0,39"
+# UPDATE por columnas: TODAS las del guardado/muerte en una sola sentencia sobre el fixture del
+# propietario (version = 0 como en save_character)
+expect_rval en_update_characters "$EN" "$DB" "begin; with u as (update characters set data = '{\"k\":2}', version = version + 1, saved_at = now(), savegame_version = 1, pos_x = 1, pos_y = 2, pos_z = -1, status = 'dead', died_at = now(), death_cause = 'rt' where id = '$CH' and version = 0 returning version, savegame_version) select version||','||savegame_version from u; rollback;" "1,1"
 expect_rval en_select_characters "$EN" "$DB" "select count(*) from characters where id = '$CH' and account_id = '$ACC'" 1
 expect_rval en_update_world_clock "$EN" "$DB" "begin; with u as (update world_clock set current_turn = current_turn + 1, updated_at = now() where world_id = '$W' returning 1) select count(*) from u; rollback;" 1
+# FOR UPDATE exige UPDATE en al menos una columna: sigue funcionando con los permisos por columna
+expect_rval en_select_for_update_characters  "$EN" "$DB" "begin; select count(*) from (select id from characters where id = '$CH' for update) s; rollback;" 1
+expect_rval en_select_for_update_world_clock "$EN" "$DB" "begin; select count(*) from (select world_id from world_clock where world_id = '$W' for update) s; rollback;" 1
 expect_rval en_insert_audit_log_uses_sequence "$EN" "$DB" "begin; with i as (insert into audit_log(world_id,actor,event_type,payload) values ('$W','${P}en','rt','{}') returning 1) select count(*) from i; rollback;" 1
 
 # --- 8. cdda_engine: lo que NO puede --------------------------------------------------------------
@@ -323,6 +389,23 @@ expect_denied en_create_table_denied         "$EN" $D "permission denied for sch
 expect_denied en_create_temp_table_denied    "$EN" $D "permission denied to create temporary tables in database \"$DB\"" "create temp table ${P}tt (i int)"
 expect_denied en_drop_table_denied           "$EN" $D "must be owner of table characters" "drop table characters"
 expect_denied en_alter_table_denied          "$EN" $D "must be owner of table characters" "alter table characters add column ${P}z int"
+# Task 8a: UPDATE por columnas. Un motor con fallos no puede mover un personaje de cuenta ni de
+# mundo, renombrarlo ni cambiar su id o su fecha de creacion (control: el propietario si puede, y
+# en_update_characters demuestra que las columnas del guardado SI se pueden actualizar)
+expect_denied en_update_characters_name_denied       "$EN" $D "permission denied for table characters" "update characters set name = 'x' where id = '$CH'"
+expect_denied en_update_characters_account_id_denied "$EN" $D "permission denied for table characters" "update characters set account_id = '$ACC2' where id = '$CH'"
+expect_denied en_update_characters_world_id_denied   "$EN" $D "permission denied for table characters" "update characters set world_id = '$W2' where id = '$CH'"
+expect_denied en_update_characters_id_denied         "$EN" $D "permission denied for table characters" "update characters set id = gen_random_uuid() where id = '$CH'"
+expect_denied en_update_characters_created_at_denied "$EN" $D "permission denied for table characters" "update characters set created_at = now() where id = '$CH'"
+# mezclar una columna permitida con una prohibida tambien se niega (no hay actualizacion parcial)
+expect_denied en_update_characters_mixed_denied      "$EN" $D "permission denied for table characters" "update characters set data = '{}', account_id = '$ACC2' where id = '$CH'"
+# INSERT por columnas: no puede elegir el id, el estado, la version ni la fecha de creacion
+expect_denied en_insert_characters_id_denied         "$EN" $D "permission denied for table characters" "insert into characters(id,account_id,world_id,name) values (gen_random_uuid(),'$ACC2','$W','${P}ci')"
+expect_denied en_insert_characters_status_denied     "$EN" $D "permission denied for table characters" "insert into characters(account_id,world_id,name,status) values ('$ACC2','$W','${P}cs','dead')"
+expect_denied en_insert_characters_version_denied    "$EN" $D "permission denied for table characters" "insert into characters(account_id,world_id,name,version) values ('$ACC2','$W','${P}cv',5)"
+expect_denied en_insert_characters_created_at_denied "$EN" $D "permission denied for table characters" "insert into characters(account_id,world_id,name,created_at) values ('$ACC2','$W','${P}cc',now())"
+# world_clock: solo (current_turn, updated_at); el reloj no se puede mover de mundo
+expect_denied en_update_world_clock_world_id_denied  "$EN" $D "permission denied for table world_clock" "update world_clock set world_id = '$W2' where world_id = '$W'"
 
 # --- limpieza --------------------------------------------------------------------------------------
 cleanup || true

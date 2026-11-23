@@ -39,11 +39,16 @@ alter role cdda_engine password :'engine_password';
 
 -- 3. Base: PUBLIC no puede conectar ni crear objetos temporales (por defecto PUBLIC tiene CONNECT y
 -- TEMP en toda base nueva); los dos roles solo CONNECT (sin TEMP: ninguno usa tablas temporales).
--- La base de mantenimiento "postgres" queda también cerrada a PUBLIC: así los roles solo pueden
--- conectar a cdda y cdda_test (el superusuario no necesita el privilegio).
+-- La base de mantenimiento "postgres" y la plantilla "template1" quedan también cerradas a PUBLIC
+-- (template0 ya no admite conexiones): así los roles solo pueden conectar a cdda y cdda_test. El
+-- superusuario salta los permisos y CREATE DATABASE copia la plantilla sin conectarse a ella (la
+-- base nueva no hereda su ACL). Excepción: una base creada después a mano (las de usar y tirar de
+-- las pruebas) vuelve a dar CONNECT a PUBLIC por defecto de PostgreSQL; allí los roles no tienen
+-- permisos sobre ninguna tabla.
 select format('revoke all on database %I from public', current_database()) \gexec
 select format('grant connect on database %I to cdda_gateway, cdda_engine', current_database()) \gexec
 revoke all on database postgres from public;
+revoke all on database template1 from public;
 
 -- 4. Esquema public: PUBLIC sin CREATE ni USAGE (en PostgreSQL 16 ya no tiene CREATE; se deja
 -- explícito); los dos roles solo USAGE (ver objetos, no crearlos).
@@ -65,10 +70,13 @@ begin
   revoke all on all functions in schema public from cdda_gateway, cdda_engine;
 
   -- cdda_gateway: solo lo que usa infra/gateway/internal/store/store.go
-  --   accounts: insert ... returning id (CreateAccount), select por username/id (login, join),
-  --             update last_login (TouchLastLogin). Sin DELETE (no borra cuentas) y sin UPDATE de
-  --             banned/password_hash/role: el baneo es cosa del operador.
-  grant select, insert on accounts to cdda_gateway;
+  --   accounts: insert (username, password_hash) ... returning id (CreateAccount: no inserta nada
+  --             más; role, banned, id, email y created_at toman su valor por defecto y el gateway no
+  --             puede fijarlos, p. ej. registrar una cuenta 'admin'), select por username/id (login,
+  --             join), update last_login (TouchLastLogin). Sin DELETE (no borra cuentas) y sin UPDATE
+  --             de banned/password_hash/role: el baneo es cosa del operador.
+  grant select on accounts to cdda_gateway;
+  grant insert (username, password_hash) on accounts to cdda_gateway;
   grant update (last_login) on accounts to cdda_gateway;
   --   sessions: insert ... returning id (CreateSession, RotateSession), select (SessionByHash),
   --             update revoked (RotateSession, RevokeSession, RevokeAllSessions), delete (purga de
@@ -88,8 +96,30 @@ begin
   --             password_hash, username ni el resto.
   grant select (id, banned) on accounts to cdda_engine;
   grant select on worlds to cdda_engine;
-  grant select, insert, update on characters to cdda_engine;
-  grant select, update on world_clock to cdda_engine;
+  --   characters (Task 8a): INSERT y UPDATE POR COLUMNAS. Al crear (create_character) fija solo
+  --             cuenta, mundo, nombre, datos, posición, saved_at y el sello savegame_version (000004);
+  --             id, status ('alive'), version (0), created_at, died_at y death_cause toman su valor
+  --             por defecto. Al guardar/morir (save_character, mark_dead) actualiza solo el estado del
+  --             personaje: un motor con fallos NO puede moverlo de cuenta (account_id) ni de mundo
+  --             (world_id), renombrarlo (name) ni cambiar su id o created_at. SELECT de tabla
+  --             (cargar el personaje; returning id). FOR UPDATE funciona: exige UPDATE en una columna.
+  --             Una base aún sin 000004 (p. ej. "make up" antes de "make migrate") recibe la misma lista
+  --             sin savegame_version; "make migrate" vuelve a aplicar este archivo al terminar.
+  grant select on characters to cdda_engine;
+  if exists (select 1 from pg_attribute where attrelid = 'public.characters'::regclass
+             and attname = 'savegame_version' and not attisdropped) then
+    grant insert (account_id, world_id, name, data, pos_x, pos_y, pos_z, saved_at, savegame_version)
+      on characters to cdda_engine;
+    grant update (data, pos_x, pos_y, pos_z, status, died_at, death_cause, version, saved_at, savegame_version)
+      on characters to cdda_engine;
+  else
+    raise notice 'roles: la base % aún no tiene characters.savegame_version (make migrate): permisos sin esa columna', current_database();
+    grant insert (account_id, world_id, name, data, pos_x, pos_y, pos_z, saved_at) on characters to cdda_engine;
+    grant update (data, pos_x, pos_y, pos_z, status, died_at, death_cause, version, saved_at) on characters to cdda_engine;
+  end if;
+  --   world_clock: avanzar el reloj (current_turn, updated_at); no puede moverlo de mundo.
+  grant select on world_clock to cdda_engine;
+  grant update (current_turn, updated_at) on world_clock to cdda_engine;
   grant insert on audit_log to cdda_engine;
   grant usage, select on sequence audit_log_id_seq to cdda_engine;
   -- sessions: nada. DELETE: en ninguna tabla.

@@ -112,7 +112,8 @@ restore_addr() {
 # Bases de datos de usar y tirar para la guarda de migrate-down (seccion 12): nunca se ejecuta un
 # migrate-down real sobre la base de desarrollo; todo "down" de esta prueba va a $SCR.
 SCR="cdda_scratch_${SFX}"
-REF="cdda_scratch_${SFX}_ref"
+REF="cdda_scratch_${SFX}_ref"     # referencia 000001..000003 (para el down de 000004)
+REF2="cdda_scratch_${SFX}_ref2"   # referencia 000001..000002 (para el down de 000003)
 # Volcados falsos: SOLO en un directorio propio bajo infra/ (ignorado por git, .test-backups-*),
 # que la guarda recibe por BACKUP_DIR (relativo a infra/). La prueba NUNCA escribe en el
 # infra/backups/ real: un SIGKILL no se puede atrapar y un volcado falso alli abriria la guarda.
@@ -134,10 +135,10 @@ cleanup() {
   left="$(val "select (select count(*) from characters where starts_with(name, '$p')) + (select count(*) from sessions where user_agent = '$pa') + (select count(*) from accounts where starts_with(lower(username), '$p')) + (select count(*) from worlds where starts_with(slug, '$pw'))")"
   if [ "$left" != "0" ]; then echo "FAIL cleanup_rows_left (quedan '$left' filas de esta ejecucion)"; ok=0; fi
   # bases de usar y tirar y el directorio propio de volcados falsos
-  for d in "$SCR" "$REF"; do
+  for d in "$SCR" "$REF" "$REF2"; do
     if ! psql_in postgres "drop database if exists $d with (force)"; then echo "FAIL cleanup_drop_$d: $(short_err)"; ok=0; fi
   done
-  left="$(val_in postgres "select count(*) from pg_database where datname in ('$SCR','$REF')")"
+  left="$(val_in postgres "select count(*) from pg_database where datname in ('$SCR','$REF','$REF2')")"
   if [ "$left" != "0" ]; then echo "FAIL cleanup_scratch_dbs_left ('$left')"; ok=0; fi
   if [ -n "$TMPB" ]; then
     rm -rf "$TMPB"
@@ -342,9 +343,29 @@ expect_val  saved_at_is_null       "select count(*) from characters where name='
 expect_ok   saved_at_accepts_value "update characters set saved_at = now() where name='st_${SFX}_s1'"
 expect_val  saved_at_is_set        "select count(*) from characters where name='st_${SFX}_s1' and saved_at is not null" 1
 
-# 12. migrate-down: guarda (db/guard_migrate_down.sh) y down/up de 000003, SIEMPRE sobre una base
-# de usar y tirar ($SCR, migrada con "make migrate MIGRATE_DB=..."). La base de desarrollo nunca
-# recibe un migrate-down: se comprueba al final que sigue en la version 3 y sin cambios.
+# 11i. migracion 000004_character_engine_version: characters.savegame_version integer, admite NULL
+# (filas escritas por el motor antes de la columna / personaje aun no creado), sin valor por
+# defecto, CHECK con nombre explicito characters_savegame_version_chk: NULL o > 0.
+expect_val  savegame_version_column "select data_type||'|'||is_nullable||'|'||coalesce(column_default,'-') from information_schema.columns where table_schema='public' and table_name='characters' and column_name='savegame_version'" 'integer|YES|-'
+expect_val  check_def_savegame_version "select pg_get_constraintdef(oid) from pg_constraint where conname='characters_savegame_version_chk' and conrelid='public.characters'::regclass" "CHECK (((savegame_version IS NULL) OR (savegame_version > 0)))"
+expect_val  savegame_version_check_validated "select count(*) from pg_constraint where contype='c' and convalidated and conname='characters_savegame_version_chk' and conrelid='public.characters'::regclass" 1
+# positivos (controles): NULL (por defecto y explicito), 1 y un valor grande; filas st_ (las borra cleanup)
+expect_ok   savegame_version_default_null  "insert into characters(account_id,world_id,name,status) values ($B,$W,'st_${SFX}_v0','dead')"
+expect_val  savegame_version_is_null       "select count(*) from characters where name='st_${SFX}_v0' and savegame_version is null" 1
+expect_ok   savegame_version_explicit_null "insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_vn','dead',null)"
+expect_ok   savegame_version_1_accepted    "insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_v1','dead',1)"
+expect_ok   savegame_version_max_accepted  "insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_vm','dead',2147483647)"
+expect_ok   savegame_version_update_to_39  "update characters set savegame_version = 39 where name='st_${SFX}_v0'"
+expect_val  savegame_version_is_39         "select savegame_version from characters where name='st_${SFX}_v0'" 39
+# negativos: 0 y negativos (insert y update), SQLSTATE 23514 + nombre de la restriccion
+expect_fail savegame_version_zero_rejected       23514 characters_savegame_version_chk "begin; insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_vz','dead',0); rollback;"
+expect_fail savegame_version_negative_rejected   23514 characters_savegame_version_chk "begin; insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_vneg','dead',-1); rollback;"
+expect_fail savegame_version_min_int_rejected    23514 characters_savegame_version_chk "begin; insert into characters(account_id,world_id,name,status,savegame_version) values ($B,$W,'st_${SFX}_vmin','dead',-2147483648); rollback;"
+expect_fail savegame_version_update_zero_rejected 23514 characters_savegame_version_chk "begin; update characters set savegame_version = 0 where name='st_${SFX}_v1'; rollback;"
+
+# 12. migrate-down: guarda (db/guard_migrate_down.sh) y down/up de 000004 y 000003, SIEMPRE sobre
+# una base de usar y tirar ($SCR, migrada con "make migrate MIGRATE_DB=..."). La base de la prueba
+# nunca recibe un migrate-down: se comprueba al final que sigue en la version 4 y sin cambios.
 GUARD="$HERE/../guard_migrate_down.sh"
 MK="$HERE/../.."
 DEV_VER_BEFORE="$(val "select version||'/'||dirty from schema_migrations")"
@@ -391,7 +412,7 @@ if ! command -v make >/dev/null 2>&1; then
   echo "FAIL migrate_down_guard (make no esta en el PATH)"; FAILS=$((FAILS+1))
 elif [ "$shape" != "ok" ] || [ "$shape_i" != "ok" ]; then
   echo "FAIL migrate_down_recipe_guard_and_down_one_line ($shape / -i: $shape_i): se saltan las pruebas de migrate-down"; FAILS=$((FAILS+1))
-elif ! psql_in postgres "create database $SCR" || ! psql_in postgres "create database $REF"; then
+elif ! psql_in postgres "create database $SCR" || ! psql_in postgres "create database $REF" || ! psql_in postgres "create database $REF2"; then
   echo "FAIL scratch_create: $(short_err)"; FAILS=$((FAILS+1))
 elif ! mkdir "$HERE/../../$TB"; then
   echo "FAIL test_backups_dir_create ($TB)"; FAILS=$((FAILS+1))
@@ -408,7 +429,7 @@ else
   guard_case guard_no_characters_table_proceeds 0 "$REF" "" "$TB"
   make_case  scratch_migrate_up 0 migrate MIGRATE_DB="$SCR"
   expect_val_in() { local got; got="$(val_in "$2" "$3")"; if [ "$got" = "$4" ]; then echo "OK $1"; else echo "FAIL $1 (esperado '$4', obtenido '$got')"; FAILS=$((FAILS+1)); fi; }
-  expect_val_in scratch_at_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in scratch_at_version_4 "$SCR" "select version||'/'||dirty from schema_migrations" '4/false'
   guard_case guard_empty_characters_proceeds 0 "$SCR" "" "$TB"
   # personaje desechable (cuenta y mundo desechables) en la base de usar y tirar
   if psql_in "$SCR" "insert into accounts(username,password_hash) values ('st_${SFX}_g','x');
@@ -453,48 +474,71 @@ else
   guard_case guard_refuses_db_name_digit_first   1 "1cdda" ""   "$TB"
   # a traves de make (sobre $SCR): CONFIRM=yes no basta con un personaje presente
   make_case  make_migrate_down_refused_with_character 1 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
-  expect_val_in make_refused_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in make_refused_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '4/false'
   expect_val_in make_refused_character_kept    "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
   make_case  make_migrate_down_no_confirm_refused 1 migrate-down MIGRATE_DB="$SCR"
   # con un volcado valido en $TB (BACKUP_DIR en la linea de comandos): FORCE_WITH_BACKUP exportado
   # en el entorno NO vale (solo en la linea de comandos de make, como CONFIRM)
   out="$(FORCE_WITH_BACKUP=yes make -C "$MK" migrate-down CONFIRM=yes MIGRATE_DB="$SCR" BACKUP_DIR="$TB" 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then echo "OK make_env_force_ignored"; else echo "FAIL make_env_force_ignored (rc=0)"; FAILS=$((FAILS+1)); fi
-  expect_val_in make_env_force_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in make_env_force_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '4/false'
+  # con personaje + FORCE_WITH_BACKUP=yes + volcado PGDMP reciente: baja UNA (000004 -> 3)
   make_case  make_force_with_fresh_backup_proceeds 0 migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes MIGRATE_DB="$SCR" BACKUP_DIR="$TB"
-  expect_val_in make_force_down_to_version_2   "$SCR" "select version||'/'||dirty from schema_migrations" '2/false'
+  expect_val_in make_force_down_to_version_3   "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
   expect_val_in make_force_down_character_kept "$SCR" "select count(*) from characters where name='st_${SFX}_gc'" 1
   rm -f "$TMPB"/*
+  # sin volcado y de nuevo en 3 con el personaje: la guarda sigue negando (tambien a 000003)
+  make_case  make_migrate_down_v3_refused_with_character 1 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
+  expect_val_in make_refused_v3_version_unchanged "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
   make_case  scratch_migrate_up_again_1 0 migrate MIGRATE_DB="$SCR"
-  expect_val_in scratch_back_to_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
-  # sin personajes: la guarda deja seguir y el down de 000003 deja EXACTAMENTE el esquema de 000002
+  expect_val_in scratch_back_to_version_4 "$SCR" "select version||'/'||dirty from schema_migrations" '4/false'
+  # referencias aplicadas directamente con psql en bases vacias: REF = 000001..000003, REF2 = 000001..000002
+  for f in 000001_init 000002_default_world 000003_hardening; do
+    "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$1"' _ "$REF" < "$HERE/../migrations/$f.up.sql" >/dev/null 2>&1 \
+      || { echo "FAIL reference_apply_$f"; FAILS=$((FAILS+1)); }
+  done
+  for f in 000001_init 000002_default_world; do
+    "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$1"' _ "$REF2" < "$HERE/../migrations/$f.up.sql" >/dev/null 2>&1 \
+      || { echo "FAIL reference2_apply_$f"; FAILS=$((FAILS+1)); }
+  done
+  # compare_schema <nombre> <base> <referencia>: pg_dump -s identico (y la referencia no vacia)
+  compare_schema() {
+    local s_db s_ref; s_db="$(schema_of "$2")"; s_ref="$(schema_of "$3")"
+    case "$s_ref" in
+      *"CREATE TABLE public.characters"*)
+        if [ "$s_db" = "$s_ref" ]; then echo "OK $1 ($(printf '%s\n' "$s_ref" | wc -l | tr -d ' ') lineas de pg_dump -s)"
+        else echo "FAIL $1: $(diff <(printf '%s\n' "$s_ref") <(printf '%s\n' "$s_db") | head -6 | tr '\r\n' '  ')"; FAILS=$((FAILS+1)); fi;;
+      *) echo "FAIL $1 (volcado de referencia vacio o sin characters)"; FAILS=$((FAILS+1));;
+    esac
+  }
+  # control: el esquema en 4 NO es igual a la referencia de 3 (la comparacion distingue la columna)
+  s4="$(schema_of "$SCR")"; s3="$(schema_of "$REF")"
+  if [ -n "$s4" ] && [ -n "$s3" ] && [ "$s4" != "$s3" ]; then echo "OK schema_v4_differs_from_v3_reference"
+  else echo "FAIL schema_v4_differs_from_v3_reference (iguales o vacios)"; FAILS=$((FAILS+1)); fi
+  # sin personajes: la guarda deja seguir; el down de 000004 deja EXACTAMENTE el esquema de 000003
   psql_in "$SCR" "delete from characters" || { echo "FAIL scratch_delete_characters: $(short_err)"; FAILS=$((FAILS+1)); }
   make_case  make_migrate_down_allowed_without_characters 0 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
+  expect_val_in down_000004_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
+  expect_val_in down_000004_no_column "$SCR" "select count(*) from information_schema.columns where table_name='characters' and column_name='savegame_version'" 0
+  expect_val_in down_000004_no_check  "$SCR" "select count(*) from pg_constraint where conname='characters_savegame_version_chk'" 0
+  compare_schema down_000004_schema_equals_000003 "$SCR" "$REF"
+  # y el down de 000003 deja EXACTAMENTE el esquema de 000002
+  make_case  make_migrate_down_000003_without_characters 0 migrate-down CONFIRM=yes MIGRATE_DB="$SCR"
   expect_val_in down_000003_version_2 "$SCR" "select version||'/'||dirty from schema_migrations" '2/false'
   expect_val_in down_000003_no_checks  "$SCR" "select count(*) from pg_constraint where conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 0
   expect_val_in down_000003_no_indexes "$SCR" "select count(*) from pg_indexes where indexname in ('sessions_expires_at_idx','audit_log_created_at_idx','characters_world_id_idx','characters_account_id_idx')" 0
   expect_val_in down_000003_no_saved_at "$SCR" "select count(*) from information_schema.columns where table_name='characters' and column_name='saved_at'" 0
-  # referencia: 000001 + 000002 aplicados directamente con psql en otra base vacia
-  for f in 000001_init 000002_default_world; do
-    "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$1"' _ "$REF" < "$HERE/../migrations/$f.up.sql" >/dev/null 2>&1 \
-      || { echo "FAIL reference_apply_$f"; FAILS=$((FAILS+1)); }
-  done
-  S_SCR="$(schema_of "$SCR")"; S_REF="$(schema_of "$REF")"
-  case "$S_REF" in
-    *"CREATE TABLE public.characters"*)
-      if [ "$S_SCR" = "$S_REF" ]; then echo "OK down_000003_schema_equals_000002 ($(printf '%s\n' "$S_REF" | wc -l | tr -d ' ') lineas de pg_dump -s)"
-      else echo "FAIL down_000003_schema_equals_000002: $(diff <(printf '%s\n' "$S_REF") <(printf '%s\n' "$S_SCR") | head -6 | tr '\r\n' '  ')"; FAILS=$((FAILS+1)); fi;;
-    *) echo "FAIL down_000003_schema_equals_000002 (volcado de referencia vacio o sin characters)"; FAILS=$((FAILS+1));;
-  esac
-  # y el up vuelve a funcionar
+  compare_schema down_000003_schema_equals_000002 "$SCR" "$REF2"
+  # y el up vuelve a funcionar (2 -> 4)
   make_case  scratch_migrate_up_again_2 0 migrate MIGRATE_DB="$SCR"
-  expect_val_in up_again_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
-  expect_val_in up_again_checks    "$SCR" "select count(*) from pg_constraint where contype='c' and convalidated and conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 4
+  expect_val_in up_again_version_4 "$SCR" "select version||'/'||dirty from schema_migrations" '4/false'
+  expect_val_in up_again_checks    "$SCR" "select count(*) from pg_constraint where contype='c' and convalidated and conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk','characters_savegame_version_chk')" 5
+  expect_val_in up_again_savegame_version_column "$SCR" "select data_type||'|'||is_nullable from information_schema.columns where table_schema='public' and table_name='characters' and column_name='savegame_version'" 'integer|YES'
 fi
 # la base de la prueba ($DB; "dev_db" por historia: hasta I3 era la de desarrollo) no recibio
 # ningun migrate-down
 expect_val  dev_db_version_untouched "select version||'/'||dirty from schema_migrations" "$DEV_VER_BEFORE"
-expect_val  dev_db_version_is_3      "select version||'/'||dirty from schema_migrations" '3/false'
+expect_val  dev_db_version_is_4      "select version||'/'||dirty from schema_migrations" '4/false'
 
 # limpieza explicita (cuenta como comprobacion: borra las filas st_ y restaura la direccion guardada)
 cleanup || FAILS=$((FAILS+1))

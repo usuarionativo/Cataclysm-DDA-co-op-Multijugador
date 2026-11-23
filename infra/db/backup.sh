@@ -236,11 +236,12 @@ do_restore_test() {  # <base> <dir> <archivo|"">
           select 'rel '||c.relname||' '||(select string_agg(e::text, ',' order by e::text collate \"C\") from unnest(coalesce(c.relacl, acldefault(case when c.relkind = 'S' then 's' else 'r' end::\"char\", c.relowner))) e) x from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind in ('r','S','v')
           union all select 'col '||c.relname||'.'||a.attname||' '||(select string_agg(e::text, ',' order by e::text collate \"C\") from unnest(a.attacl) e) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and a.attacl is not null
           union all select 'nsp '||(select string_agg(e::text, ',' order by e::text collate \"C\") from unnest(coalesce(nspacl, acldefault('n', nspowner))) e) from pg_namespace where nspname = 'public') s"
-    pq="select has_table_privilege('cdda_gateway','public.characters','SELECT')||','||has_table_privilege('cdda_gateway','public.characters','INSERT')||','||has_table_privilege('cdda_engine','public.characters','UPDATE')||','||has_column_privilege('cdda_engine','public.accounts','password_hash','SELECT')"
+    # el UPDATE del motor en characters es POR COLUMNAS (Task 8a): has_column_privilege, no de tabla
+    pq="select has_table_privilege('cdda_gateway','public.characters','SELECT')||','||has_table_privilege('cdda_gateway','public.characters','INSERT')||','||has_column_privilege('cdda_engine','public.characters','data','UPDATE')||','||has_column_privilege('cdda_engine','public.characters','account_id','UPDATE')||','||has_column_privilege('cdda_engine','public.accounts','password_hash','SELECT')"
     qv "$db" "$aq" && as="$QV" && qv "$RDB" "$aq" && ad="$QV" && qv "$db" "$pq" && ps="$QV" && qv "$RDB" "$pq" && pd="$QV" \
       || die "no se pudo comparar los permisos"
     if [ "$as" = "$ad" ] && [ "$ps" = "$pd" ]; then
-      echo "OK permisos de los roles restaurados (ACL de tablas, columnas y esquema iguales; cdda_gateway SELECT/INSERT characters, cdda_engine UPDATE characters / SELECT password_hash = $pd)"
+      echo "OK permisos de los roles restaurados (ACL de tablas, columnas y esquema iguales; cdda_gateway SELECT/INSERT characters, cdda_engine UPDATE characters.data/.account_id / SELECT password_hash = $pd)"
     else
       echo "DIFERENCIA permisos: ACL o has_table_privilege distintos (origen $ps / restaurada $pd)"; diffs=$((diffs + 1))
     fi
