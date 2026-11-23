@@ -162,8 +162,10 @@ static void print_usage( const char *prog ) {
             "                      Join-ticket gate (DB=ON build; no engine boot, no database,\n"
             "                      no network): runs every case of the gateway's vectors file\n"
             "                      (default: infra/gateway/testdata/ticket_vectors.json, relative\n"
-            "                      to the repo root; an absolute PATH is accepted) and extra\n"
-            "                      engine-side cases, and exits\n" );
+            "                      to the CURRENT directory; an absolute PATH is accepted) and\n"
+            "                      extra engine-side cases (one reads src/server_ticket.cpp, also\n"
+            "                      relative to the current directory: run it from the repo root),\n"
+            "                      and exits\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }

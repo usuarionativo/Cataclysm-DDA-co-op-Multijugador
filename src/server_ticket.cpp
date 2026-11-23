@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <thread>
@@ -63,9 +64,28 @@ bool hmac_sha256( const std::string &secret, const std::string &data, unsigned c
     return r != nullptr && md_len == sig_len;
 }
 
+// Selftest instrumentation, not part of the API and without effect on any
+// result: passes over the ticket's bytes made by verify_ticket() on this
+// thread (find_single_dot and is_b64url each count one). The selftest uses
+// it to prove deterministically that an oversized ticket is rejected before
+// any scan. thread_local: no shared state between threads.
+thread_local unsigned long ticket_input_scans = 0;
+
+// Position of the only '.' of `t`, or npos if there is none or more than one.
+size_t find_single_dot( const std::string &t )
+{
+    ++ticket_input_scans;
+    const size_t dot = t.find( '.' );
+    if( dot == std::string::npos || t.find( '.', dot + 1 ) != std::string::npos ) {
+        return std::string::npos;
+    }
+    return dot;
+}
+
 // Non-empty and only [A-Za-z0-9_-].
 bool is_b64url( const std::string &s )
 {
+    ++ticket_input_scans;
     if( s.empty() ) {
         return false;
     }
@@ -236,8 +256,8 @@ ticket_error verify_ticket( const std::string &secret, const std::string &ticket
     if( ticket.empty() || ticket.size() > ticket_max_len ) {
         return ticket_error::malformed;
     }
-    const size_t dot = ticket.find( '.' );
-    if( dot == std::string::npos || ticket.find( '.', dot + 1 ) != std::string::npos ) {
+    const size_t dot = find_single_dot( ticket );
+    if( dot == std::string::npos ) {
         return ticket_error::malformed;
     }
     const std::string p64 = ticket.substr( 0, dot );
@@ -388,15 +408,85 @@ std::string b64url_encode( const std::string &in )
     return out;
 }
 
-// Test-only signer, like Go's ticket.Sign but over arbitrary payload bytes.
-std::string sign_for_test( const std::string &secret, const std::string &payload )
+// Test-only: a ticket with a valid signature over an arbitrary payload_b64
+// TEXT (canonical or not), signed as it travels.
+std::string sign_p64_for_test( const std::string &secret, const std::string &p64 )
 {
-    const std::string p64 = b64url_encode( payload );
     unsigned char md[sig_len];
     if( !hmac_sha256( secret, p64, md ) ) {
         return std::string();
     }
     return p64 + "." + b64url_encode( std::string( reinterpret_cast<const char *>( md ), sig_len ) );
+}
+
+// Test-only signer, like Go's ticket.Sign but over arbitrary payload bytes.
+std::string sign_for_test( const std::string &secret, const std::string &payload )
+{
+    return sign_p64_for_test( secret, b64url_encode( payload ) );
+}
+
+// Test-only: the base64url character of a 6-bit value.
+char b64url_char( int v )
+{
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[v & 63];
+}
+
+// Test-only: decimal string `a` (digits only) plus `b`, without overflow.
+std::string decimal_add( std::string a, uint64_t b )
+{
+    for( size_t i = a.size(); i-- > 0 && b != 0; ) {
+        uint64_t s = static_cast<uint64_t>( a[i] - '0' ) + b % 10;
+        b /= 10;
+        if( s >= 10 ) {
+            s -= 10;
+            ++b;
+        }
+        a[i] = static_cast<char>( '0' + s );
+    }
+    return b == 0 ? a : std::to_string( b ) + a;
+}
+
+// Source-level guard (it cannot be observed black-box): the MAC comparison
+// must be CRYPTO_memcmp. Reads src/server_ticket.cpp from the current
+// directory (the repo root, like the default vectors path). Limitation: it
+// checks the source on disk, not the compiled binary, and is a textual search
+// (the needles are built from pieces so this function does not match itself).
+bool source_uses_constant_time_compare( std::string &why )
+{
+    const std::string path = "src/server_ticket.cpp";
+    std::ifstream f( path, std::ios::binary );
+    if( !f.is_open() ) {
+        why = "no se puede leer " + path + " (ejecutar desde la raíz del repo)";
+        return false;
+    }
+    const std::string src( ( std::istreambuf_iterator<char>( f ) ), std::istreambuf_iterator<char>() );
+    const std::string prefix = "CRYPTO_";
+    const std::string mem = std::string( "mem" ) + "cmp(";
+    // Every occurrence of `mem` must be preceded by `prefix` (comments too).
+    for( size_t at = src.find( mem ); at != std::string::npos; at = src.find( mem, at + 1 ) ) {
+        if( at < prefix.size() || src.compare( at - prefix.size(), prefix.size(), prefix ) != 0 ) {
+            why = "comparación no constante (" + mem + " sin " + prefix + ") en " + path;
+            return false;
+        }
+    }
+    const std::vector<std::string> banned = {
+        std::string( "str" ) + "cmp(", std::string( "std::" ) + "equal(", std::string( "sig " ) + "==",
+        std::string( "== " ) + "sig ", std::string( "== " ) + "sig.", std::string( "mac " ) + "==",
+        std::string( "== " ) + "mac"
+    };
+    for( const std::string &b : banned ) {
+        if( src.find( b ) != std::string::npos ) {
+            why = "comparación sospechosa '" + b + "' en " + path;
+            return false;
+        }
+    }
+    const std::string call = prefix + mem + " sig.data(), mac, sig_len )";
+    const size_t first = src.find( call );
+    if( first == std::string::npos || src.find( call, first + 1 ) != std::string::npos ) {
+        why = "la llamada exacta " + call + " no aparece exactamente una vez en " + path;
+        return false;
+    }
+    return true;
 }
 
 struct selftest_counts {
@@ -580,23 +670,44 @@ void run_extra_cases( const std::string &secret, int64_t now, selftest_counts &c
         t.append( ticket_max_len + 1 - t.size(), 'A' );
         run( "1025_bytes_valid_plus_padding", secret, t, now, "malformed" );
     }
-    // A 1 MB part without a dot: refused by the length check first (O(1),
-    // before the '.' count, the alphabet scan or any decoding). Timed over
-    // 1000 calls as a smoke check.
+    // Oversized input: the length check comes before ANY pass over the bytes.
+    // Deterministic proof: the scan counter (ticket_input_scans) must stay at
+    // 0 for a 1 MiB part without a dot and for 1025 bytes, and must move for
+    // a normal ticket (control). The timing of 1000 calls is only an
+    // informative smoke line (it does not affect RESULT: a memchr over 1 MiB
+    // is fast enough to hide a reordered check).
     {
         const std::string huge( 1u << 20, 'A' );
+        const auto scans_for = [&]( const std::string & t ) {
+            ticket_input_scans = 0;
+            ticket_payload out;
+            const ticket_error e = verify_ticket( secret, t, now, wld, out );
+            return std::make_pair( e, ticket_input_scans );
+        };
+        const std::pair<ticket_error, unsigned long> h = scans_for( huge );
+        report_case( counts, "extra_1mib_without_dot_no_scan", "malformed", ticket_error_name( h.first ),
+                     h.second == 0 ? "" : "se recorrió la entrada " + std::to_string( h.second ) +
+                     " veces antes de rechazarla por longitud" );
+        std::string padded = valid;
+        padded.append( ticket_max_len + 1 - padded.size(), 'A' );
+        const std::pair<ticket_error, unsigned long> p = scans_for( padded );
+        report_case( counts, "extra_1025_bytes_no_scan", "malformed", ticket_error_name( p.first ),
+                     p.second == 0 ? "" : "se recorrió la entrada " + std::to_string( p.second ) +
+                     " veces antes de rechazarla por longitud" );
+        const std::pair<ticket_error, unsigned long> v = scans_for( valid );
+        report_case( counts, "extra_scan_counter_control_valid_ticket", "ok", ticket_error_name( v.first ),
+                     v.second >= 3 ? "" : "el contador de recorridos no se movió (" +
+                     std::to_string( v.second ) + "): la prueba de arriba sería vacía" );
+
         const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ticket_error last = ticket_error::ok;
         for( int i = 0; i < 1000; ++i ) {
             ticket_payload out;
-            last = verify_ticket( secret, huge, now, wld, out );
+            verify_ticket( secret, huge, now, wld, out );
         }
         const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::steady_clock::now() - t0 ).count();
-        ticket_line( std::string( ticket_tag ) + " 1000 tickets de 1 MiB sin punto: " +
-                     std::to_string( us ) + " us en total" );
-        report_case( counts, "extra_1mib_without_dot", "malformed", ticket_error_name( last ),
-                     us > 200000 ? "demasiado lento: ¿se escanea antes de comprobar la longitud?" : "" );
+        ticket_line( std::string( ticket_tag ) + " INFO (no afecta al resultado): 1000 tickets de "
+                     "1 MiB sin punto en " + std::to_string( us ) + " us" );
     }
     // Embedded NUL: inside the payload part, and right after a complete valid
     // ticket (a C-string view would stop at the NUL and see the valid ticket).
@@ -667,6 +778,113 @@ void run_extra_cases( const std::string &secret, int64_t now, selftest_counts &c
             "1,\"exp\":" + std::to_string( now + 60 ) ) ), now, "malformed" );
     run( "trailing_byte_after_brace", secret, sign_for_test( secret, payload( "null",
             std::to_string( now + 60 ) ) + " " ), now, "malformed" );
+
+    // ---- One-line mutations that the 55 vectors do not catch ----
+    const std::string valid_p64 = valid.substr( 0, valid.find( '.' ) );
+    const std::string valid_s64 = valid.substr( valid.find( '.' ) + 1 );
+    const auto with_char = []( std::string s, size_t i, char c ) {
+        s[i] = c;
+        return s;
+    };
+    const std::string exp_ok = std::to_string( now + 60 );
+    const auto signed_with = [&]( const std::string & a, const std::string & w,
+    const std::string & chr_json ) {
+        return sign_for_test( secret, "{\"acc\":\"" + a + "\",\"wld\":\"" + w + "\",\"chr\":" +
+                              chr_json + ",\"exp\":" + exp_ok + "}" );
+    };
+
+    // (a) '+' and '/' (standard base64) are not base64url, in either part.
+    run( "plus_in_payload_part", secret, with_char( valid_p64, 5, '+' ) + "." + valid_s64, now,
+         "malformed" );
+    run( "slash_in_payload_part", secret, with_char( valid_p64, 5, '/' ) + "." + valid_s64, now,
+         "malformed" );
+    run( "plus_in_signature_part", secret, valid_p64 + "." + with_char( valid_s64, 5, '+' ), now,
+         "malformed" );
+    run( "slash_in_signature_part", secret, valid_p64 + "." + with_char( valid_s64, 5, '/' ), now,
+         "malformed" );
+
+    // (b) Trailing bits when len % 4 == 2 (4 unused bits; the vectors only
+    //     cover len % 4 == 3, 2 unused bits).
+    {
+        std::string p;
+        for( int64_t e = now + 60; ; e *= 10 ) {
+            p = payload( "null", std::to_string( e ) );
+            if( p.size() % 3 == 1 ) {
+                break;
+            }
+        }
+        const std::string canon = b64url_encode( p );
+        run( "len_mod4_eq2_payload_canonical_validly_signed", secret,
+             sign_p64_for_test( secret, canon ), now, "ok" );
+        if( canon.size() % 4 != 2 ) {
+            ++counts.fail;
+            ticket_line( "FAIL extra_len_mod4_eq2_setup: el payload_b64 mide " +
+                         std::to_string( canon.size() ) + " (no es % 4 == 2)" );
+        }
+        std::string lax = canon;
+        lax.back() = b64url_char( b64url_value( static_cast<unsigned char>( lax.back() ) ) | 0x0C );
+        run( "len_mod4_eq2_payload_nonzero_4_trailing_bits_validly_signed", secret,
+             sign_p64_for_test( secret, lax ), now, "malformed" );
+        // A 31-byte signature (42 characters, % 4 == 2) with non-zero
+        // trailing bits: bad_signature (any decoder; it is not 32 bytes).
+        std::string sig31 = b64url_encode( std::string( 31, 'x' ) );
+        sig31.back() = b64url_char( b64url_value( static_cast<unsigned char>( sig31.back() ) ) | 0x0C );
+        run( "signature_42_chars_nonzero_trailing_bits", secret, valid_p64 + "." + sig31, now,
+             "bad_signature" );
+    }
+
+    // (c) UUIDs: a non-hex letter, and '0' at each dash position, in acc and
+    //     in wld (a mutated wld would give wrong_world, not malformed).
+    run( "acc_non_hex_g", secret, signed_with( with_char( acc, 0, 'g' ), wld, "null" ), now,
+         "malformed" );
+    run( "wld_non_hex_g", secret, signed_with( acc, with_char( wld, 0, 'g' ), "null" ), now,
+         "malformed" );
+    const size_t dash_at[] = { 8, 13, 18, 23 };
+    for( const size_t i : dash_at ) {
+        run( "acc_dash_" + std::to_string( i ) + "_is_0", secret,
+             signed_with( with_char( acc, i, '0' ), wld, "null" ), now, "malformed" );
+        run( "wld_dash_" + std::to_string( i ) + "_is_0", secret,
+             signed_with( acc, with_char( wld, i, '0' ), "null" ), now, "malformed" );
+    }
+
+    // (d) chr: lowercase with letters (control, ok), UPPERCASE and empty.
+    run( "chr_lowercase_hex_letters", secret,
+         signed_with( acc, wld, "\"abcdef01-2345-4678-89ab-cdef01234567\"" ), now, "ok" );
+    run( "chr_uppercase", secret, signed_with( acc, wld, "\"ABCDEF01-2345-4678-89AB-CDEF01234567\"" ),
+         now, "malformed" );
+    run( "chr_empty_string", secret, signed_with( acc, wld, "\"\"" ), now, "malformed" );
+
+    // (e) One flipped bit in the first, a middle and the last MAC byte (the
+    //     signature is re-encoded canonically, the unused bits stay zero).
+    {
+        std::string mac;
+        if( !b64url_decode_strict( valid_s64, mac ) || mac.size() != sig_len ) {
+            ++counts.fail;
+            ticket_line( "FAIL extra_signature_flip_setup: la firma válida no decodifica a 32 bytes" );
+        } else {
+            const size_t flip_at[] = { 0, 16, 31 };
+            for( const size_t i : flip_at ) {
+                std::string b = mac;
+                b[i] = static_cast<char>( b[i] ^ 0x01 );
+                run( "signature_byte_" + std::to_string( i ) + "_flipped", secret,
+                     valid_p64 + "." + b64url_encode( b ), now, "bad_signature" );
+            }
+        }
+    }
+
+    // (f) exp = 2^64 + (now + 60): 20 digits; a wrapping uint64 parser would
+    //     read a valid future exp.
+    run( "exp_2_pow_64_plus_valid_validly_signed", secret,
+         sign_for_test( secret, payload( "null", decimal_add( "18446744073709551616",
+                                         static_cast<uint64_t>( now + 60 ) ) ) ), now, "malformed" );
+
+    // (g) The MAC comparison is constant-time (source-level guard).
+    {
+        std::string why;
+        const bool ok = source_uses_constant_time_compare( why );
+        report_case( counts, "extra_source_mac_compare_is_crypto_memcmp", "ok", ok ? "ok" : "error",
+                     why );
+    }
 }
 
 int ticket_selftest_impl( const std::string &vectors_path )

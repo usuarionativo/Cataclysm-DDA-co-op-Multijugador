@@ -64,8 +64,9 @@ constexpr size_t ticket_min_secret_len = 32;
 // There is NO maximum exp: a far exp with a valid signature is accepted by
 // design (the 60 s lifetime is the gateway's issuing policy). On ok `out`
 // holds the payload; on any error `out` is reset to an empty payload.
-// Never throws for bad input (std::bad_alloc aside); no global state; safe
-// to call from several threads at once.
+// Never throws for bad input (std::bad_alloc aside); no shared global state
+// (only a thread_local scan counter used by the selftest); safe to call from
+// several threads at once.
 ticket_error verify_ticket( const std::string &secret, const std::string &ticket,
                             int64_t now_unix, const std::string &want_world, ticket_payload &out );
 
