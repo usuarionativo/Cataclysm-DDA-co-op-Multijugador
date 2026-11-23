@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -93,6 +93,22 @@ endif
 TEST_DB_ARG = $(if $(filter command line,$(origin TEST_DB)),$(TEST_DB))
 test-schema: migrate-test ## Prueba del esquema contra cdda_test (TEST_DB=base para otra); make test-schema SCHEMA_TEST_SELFCHECK=1 para la autoverificacion
 	bash db/tests/schema_test.sh $(if $(SCHEMA_TEST_SELFCHECK),--selfcheck) $(if $(TEST_DB_ARG),--db "$(TEST_DB_ARG)")
+
+# Copias de seguridad (I3, Task 4): db/backup.sh. pg_dump/pg_restore corren dentro del contenedor
+# como el propietario (socket local: ninguna contrasena en la linea de comandos). BACKUP_DIR,
+# BACKUP_KEEP y BACKUP_FILE solo en la LINEA DE COMANDOS de make (exportados se ignoran); el script
+# los valida (ruta relativa a infra/ sin '..'; entero 1-365; *.dump).
+BACKUP_KEEP_ARG = $(if $(filter command line,$(origin BACKUP_KEEP)),$(BACKUP_KEEP))
+BACKUP_FILE_ARG = $(if $(filter command line,$(origin BACKUP_FILE)),$(BACKUP_FILE))
+backup: env-passwords ## Volcado pg_dump -Fc de cdda a infra/backups/cdda-<UTC>.dump (600) y rotacion (BACKUP_KEEP=7, BACKUP_DIR=backups)
+	bash db/backup.sh backup "" "$(BACKUP_DIR_ARG)" "$(BACKUP_KEEP_ARG)"
+
+restore-test: env-passwords ## Restaura el volcado mas reciente (o BACKUP_FILE=) en una base temporal, la compara con cdda y la borra: RESTORE OK
+	bash db/backup.sh restore-test "" "$(BACKUP_DIR_ARG)" "$(BACKUP_FILE_ARG)"
+
+# BACKUP_TEST_SELFCHECK=1 en la linea de comandos (bajo el make de MSYS2 la variable de entorno no llega).
+test-backup: migrate-test ## Prueba de backup/restore-test/rotacion contra cdda_test (dir propio .test-backups-*); make test-backup BACKUP_TEST_SELFCHECK=1
+	bash db/tests/backup_test.sh $(if $(BACKUP_TEST_SELFCHECK),--selfcheck)
 
 test: migrate-test ## Pruebas Go del gateway contra cdda_test (rol cdda_gateway + conexion de fixtures del propietario)
 	$(COMPOSE) --profile test run --rm --build gateway-test
