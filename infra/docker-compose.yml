@@ -82,7 +82,8 @@ services:
       redis:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      # Rol con permisos minimos cdda_gateway (db/roles.sql), NO el superusuario.
+      DATABASE_URL: "postgres://cdda_gateway:${GATEWAY_DB_PASSWORD:?falta GATEWAY_DB_PASSWORD en infra/.env (make roles la genera)}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
       REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
       JWT_SECRET: ${JWT_SECRET:?falta JWT_SECRET en infra/.env}
       TICKET_SECRET: ${TICKET_SECRET:?falta TICKET_SECRET en infra/.env}
@@ -98,6 +99,11 @@ services:
 
   # Pruebas del gateway: "make test" (perfil test; "make up" no lo arranca).
   # Usan el Postgres/Redis de compose por la red interna; go test -p 1 (Ruling 4).
+  # Base de PRUEBAS cdda_test (nunca la de desarrollo) con DOS conexiones (I3, Ruling 3):
+  #   DATABASE_URL               el sistema bajo prueba (store/API) como cdda_gateway, el rol real;
+  #   TEST_FIXTURE_DATABASE_URL  el propietario (superusuario) SOLO para fixtures: crear/borrar
+  #                              mundos, personajes y cuentas de usar y tirar, marcar baneos y
+  #                              comprobar filas. Solo existe en este servicio.
   gateway-test:
     build:
       context: ./gateway
@@ -112,7 +118,8 @@ services:
       redis:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      DATABASE_URL: "postgres://cdda_gateway:${GATEWAY_DB_PASSWORD:?falta GATEWAY_DB_PASSWORD en infra/.env (make roles la genera)}@postgres:5432/cdda_test?sslmode=disable"
+      TEST_FIXTURE_DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/cdda_test?sslmode=disable"
       REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
     volumes:
       - gotestcache:/root/.cache/go-build

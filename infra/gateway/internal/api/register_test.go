@@ -87,7 +87,15 @@ func accountID(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return m["account_id"]
 }
 
-// realDB abre el store real y un pool para comprobaciones directas en SQL.
+// realDB abre DOS conexiones a la base de PRUEBAS (I3, Ruling 3):
+//   - el store real (sistema bajo prueba) con DATABASE_URL = rol cdda_gateway,
+//     el mismo con el que corre el gateway: el servidor y el store solo pueden
+//     hacer lo que el rol permite;
+//   - un pool de FIXTURES con TEST_FIXTURE_DATABASE_URL = propietario de la base,
+//     solo para preparar y comprobar (crear/borrar mundos, personajes y cuentas de
+//     usar y tirar, marcar baneos, leer audit_log y sessions). Debe apuntar a una
+//     base *_test: si no, la prueba falla (nunca el propietario sobre desarrollo).
+//
 // Las pruebas que lo usan se ejecutan en serie (go test -p 1, sin t.Parallel)
 // y borran en t.Cleanup lo que crean (Ruling 4).
 func realDB(t *testing.T) (*store.Store, *pgxpool.Pool) {
@@ -96,6 +104,10 @@ func realDB(t *testing.T) (*store.Store, *pgxpool.Pool) {
 	if url == "" {
 		t.Skip("DATABASE_URL no definida: se omite la prueba contra PostgreSQL")
 	}
+	fxURL := os.Getenv("TEST_FIXTURE_DATABASE_URL")
+	if fxURL == "" {
+		t.Fatal("TEST_FIXTURE_DATABASE_URL no definida (la define el servicio gateway-test de compose): sin ella no hay conexión de fixtures")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	st, err := store.New(ctx, url)
@@ -103,11 +115,22 @@ func realDB(t *testing.T) (*store.Store, *pgxpool.Pool) {
 		t.Fatalf("store.New: %v", err)
 	}
 	t.Cleanup(st.Close)
-	db, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(fxURL)
 	if err != nil {
-		t.Fatalf("pgxpool.New: %v", err)
+		t.Fatal("TEST_FIXTURE_DATABASE_URL no es una URL de PostgreSQL válida")
+	}
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal("no se pudo crear el pool de fixtures")
 	}
 	t.Cleanup(db.Close)
+	var name string
+	if err := db.QueryRow(ctx, `select current_database()`).Scan(&name); err != nil {
+		t.Fatalf("conexión de fixtures: %v", err)
+	}
+	if !strings.HasSuffix(name, "_test") {
+		t.Fatalf("TEST_FIXTURE_DATABASE_URL apunta a la base %q: solo se admite una base *_test", name)
+	}
 	return st, db
 }
 

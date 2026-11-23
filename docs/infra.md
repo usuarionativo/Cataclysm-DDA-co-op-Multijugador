@@ -1,4 +1,4 @@
-# Infraestructura (fases I0-I2)
+# Infraestructura (fases I0-I3)
 
 Entorno de contenedores del servidor co-op de Cataclysm-DDA. Todo vive en `infra/`.
 Las fases I0-I2 levantan PostgreSQL 16 (I0), el esquema y el mundo por defecto (I1) y un gateway HTTP en Go con cuentas, sesiones, límite de peticiones, lista de mundos y tickets de entrada firmados (I2). El motor C++ no se toca. Resumen operativo al final: «Cómo levantar, probar y limpiar».
@@ -17,7 +17,7 @@ cp infra/.env.example infra/.env
 #   openssl rand -hex 24
 ```
 
-`infra/.env` está en `.gitignore`: nunca se sube al repositorio. `infra/.env.example` no lleva secretos reales.
+`infra/.env` está en `.gitignore`: nunca se sube al repositorio. `infra/.env.example` no lleva secretos reales. Las contraseñas de los roles de PostgreSQL (`GATEWAY_DB_PASSWORD`, `ENGINE_DB_PASSWORD`) no hace falta escribirlas: `make up` / `make roles` las generan (ver «Base de pruebas y roles con permisos mínimos»).
 
 ## Comandos
 
@@ -59,8 +59,9 @@ Las migraciones están en `infra/db/migrations` (formato `golang-migrate`: `NNNN
 ```sh
 make -C infra migrate        # aplica las migraciones pendientes (up); "no change" si no hay nada
 make -C infra migrate-down CONFIRM=yes   # revierte UNA migración (down 1): BORRA tablas y datos (guarda abajo)
-make -C infra test-schema    # prueba del esquema (pila arriba y migrada): imprime OK/FAIL por comprobación
+make -C infra test-schema    # prueba del esquema sobre cdda_test (hace antes migrate-test): imprime OK/FAIL por comprobación
 make -C infra migrate MIGRATE_DB=otra_base   # lo mismo sobre otra base del mismo PostgreSQL (vale también en migrate-down)
+make -C infra migrate-test   # crea la base de pruebas cdda_test si falta y la migra (ver «Base de pruebas y roles»)
 ```
 
 `make migrate-down` sin `CONFIRM=yes` (exacto, en la línea de comandos de make; un `CONFIRM` exportado en el entorno, `CONFIRM=YES` o `CONFIRM=yesno` no valen) no hace nada: explica qué borraría y sale con código 1, igual que `make clean`. `down 1` deshace solo la última migración: con `000003` aplicada quita las restricciones, los índices y la columna `saved_at`; la siguiente vez (`000002`) borra el mundo por defecto; y la siguiente (`000001`) elimina todo el esquema y sus datos.
@@ -100,11 +101,11 @@ make -C infra migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes  # solo con infra/b
 
 Una violación da SQLSTATE `23514` con el nombre de la restricción. Los `CHECK` se validan contra las filas existentes al aplicar la migración (no son `NOT VALID`): la semilla de `000002` los cumple y, si alguna fila no los cumpliera, la migración fallaría entera sin cambiar nada (golang-migrate envía cada archivo en una sola petición). El `down` usa `drop` sin `if exists` y deja el esquema **exactamente** como tras `000002` (`schema_test.sh` compara `pg_dump -s` con una base de referencia).
 
-**Regla de slugs**: todo mundo, también los de usar y tirar de las pruebas, necesita un slug `^[a-z0-9-]{1,64}$`; las pruebas usan `st-<hex>-…` (`schema_test.sh`, pruebas del store) y `tw-<hex>-…` (pruebas de la API). Los nombres de cuenta y de personaje no tienen esa restricción. `GET /v1/worlds` ordena por `slug collate "C"` (orden de bytes, igual que Go: `a-c` antes que `ab`); la imagen `postgres:16-alpine` usa musl, cuyo `en_US.utf8` ya compara por bytes, pero con glibc (imagen Debian) `en_US.utf8` ignora el `-` y el orden cambiaría: `TestListWorldsByteOrderIgnoresColumnCollation` lo fija con una tabla temporal cuya columna usa una intercalación ICU que ignora la puntuación.
+**Regla de slugs**: todo mundo, también los de usar y tirar de las pruebas, necesita un slug `^[a-z0-9-]{1,64}$`; las pruebas usan `st-<hex>-…` (`schema_test.sh`, pruebas del store) y `tw-<hex>-…` (pruebas de la API). Los nombres de cuenta y de personaje no tienen esa restricción. `GET /v1/worlds` ordena por `slug collate "C"` (orden de bytes, igual que Go: `a-c` antes que `ab`); la imagen `postgres:16-alpine` usa musl, cuyo `en_US.utf8` ya compara por bytes, pero con glibc (imagen Debian) `en_US.utf8` ignora el `-` y el orden cambiaría: `TestListWorldsByteOrderIgnoresColumnCollation` lo fija con una tabla (en un esquema de usar y tirar creado por la conexión de fixtures) cuya columna usa una intercalación ICU que ignora la puntuación.
 
-`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash`. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir (prefijo literal con `starts_with`, también si termina a mitad o con Ctrl+C; si la limpieza falla, da `FAIL`), así que se puede repetir. No depende de la `engine_address` configurada de `valle-muerto` (`make seed`): exige que el mundo exista (si no, `FAIL` sin tocar nada), guarda su dirección al empezar, la cambia temporalmente para probar `make seed` y la **restaura exactamente** al salir (comprobación `engine_address_restored_after_run`). Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` (o `make -C infra test-schema SCHEMA_TEST_SELFCHECK=1`, con la variable en la línea de comandos de make, que se la pasa al script como `--selfcheck`: bajo el `make` de MSYS2 las variables de entorno no llegan al `bash` de las recetas, así que `SCHEMA_TEST_SELFCHECK=1 make test-schema` NO la activa) añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen. Las comprobaciones negativas de `000003` van dentro de `begin; …; rollback;`: aunque una restricción faltara, no dejan filas.
+`infra/db/tests/schema_test.sh` también se puede ejecutar directamente con `bash` (`bash infra/db/tests/schema_test.sh [--selfcheck] [--db base]`). Corre sobre la base de **pruebas** `cdda_test` (o la de `--db` / `make test-schema TEST_DB=base`, validada con `^[a-z][a-z0-9_]{0,62}$`) como propietario. Usa `psql` dentro del contenedor, nombres únicos por ejecución y borra sus filas al salir (prefijo literal con `starts_with`, también si termina a mitad o con Ctrl+C; si la limpieza falla, da `FAIL`), así que se puede repetir. No depende de la `engine_address` configurada de `valle-muerto` (`make seed`): exige que el mundo exista (si no, `FAIL` sin tocar nada), guarda su dirección al empezar, la cambia temporalmente para probar `make seed` y la **restaura exactamente** al salir (comprobación `engine_address_restored_after_run`). Las comprobaciones negativas exigen el SQLSTATE y el nombre de restricción concretos (por ejemplo `23505` `characters_one_alive_uidx`): cualquier otro error (typo, conexión caída) da `FAIL` con el error real. `SCHEMA_TEST_SELFCHECK=1 bash infra/db/tests/schema_test.sh` (o `make -C infra test-schema SCHEMA_TEST_SELFCHECK=1`, con la variable en la línea de comandos de make, que se la pasa al script como `--selfcheck`: bajo el `make` de MSYS2 las variables de entorno no llegan al `bash` de las recetas, así que `SCHEMA_TEST_SELFCHECK=1 make test-schema` NO la activa) añade una autoverificación que prueba, para cada comprobación negativa, tres variantes erróneas (SQLSTATE falso, restricción falsa, SQL con typo) y exige que se rechacen. Las comprobaciones negativas de `000003` van dentro de `begin; …; rollback;`: aunque una restricción faltara, no dejan filas.
 
-La sección de `migrate-down` del script **nunca revierte la base de desarrollo**: crea dos bases de usar y tirar (`cdda_scratch_<hex>` y `cdda_scratch_<hex>_ref`), migra la primera con `make migrate MIGRATE_DB=…`, prueba la guarda directamente y a través de `make migrate-down CONFIRM=yes MIGRATE_DB=… BACKUP_DIR=…` (negado con un personaje; `FORCE_WITH_BACKUP` y `BACKUP_DIR` exportados en el entorno ignorados; `FORCE_WITH_BACKUP=yes` con un volcado `PGDMP` reciente sí baja; sin personajes baja), compara el esquema tras el `down` de `000003` con la referencia (`000001` + `000002` aplicados con `psql`), vuelve a subir y borra ambas bases al salir (también si termina a mitad). Los volcados falsos van **solo** a un directorio propio `infra/.test-backups-<hex>/` (ignorado por git, borrado en el `trap`): archivo de 1 byte, texto cualquiera, cabecera cortada, vacío, `PGDMP` de hace 2 h, `PGDMP` con fecha futura, otros nombres, y por último un `PGDMP` reciente (el único permitido); además, rutas de `BACKUP_DIR` absolutas, con `..` o con espacios se niegan. **Nunca escribe en `infra/backups/`**: un `SIGKILL` (p. ej. por falta de memoria) no se puede atrapar, y un volcado falso olvidado allí abriría la guarda durante una hora. Al empezar borra los `infra/backups/cdda-st-*.dump` que dejara una versión anterior de la prueba e informa (`INFO`, sin borrar) de las bases `cdda_scratch_%` y de los directorios `infra/.test-backups-*` de otras ejecuciones, para que una ejecución matada no pase desapercibida (se borran a mano: `drop database … with (force)` y `rm -r`). Antes de lanzar ningún `make migrate-down` comprueba con `make -n` y con `make -n -i` que la guarda y el `down 1` están en la misma línea unidos por `&&` y reciben `MIGRATE_DB`; si no, se salta la sección con `FAIL`. Al final exige que la base de desarrollo siga en la versión 3 sin cambios.
+La sección de `migrate-down` del script **nunca revierte la base de desarrollo**: crea dos bases de usar y tirar (`cdda_scratch_<hex>` y `cdda_scratch_<hex>_ref`), migra la primera con `make migrate MIGRATE_DB=…`, prueba la guarda directamente y a través de `make migrate-down CONFIRM=yes MIGRATE_DB=… BACKUP_DIR=…` (negado con un personaje; `FORCE_WITH_BACKUP` y `BACKUP_DIR` exportados en el entorno ignorados; `FORCE_WITH_BACKUP=yes` con un volcado `PGDMP` reciente sí baja; sin personajes baja), compara el esquema tras el `down` de `000003` con la referencia (`000001` + `000002` aplicados con `psql`), vuelve a subir y borra ambas bases al salir (también si termina a mitad). Los volcados falsos van **solo** a un directorio propio `infra/.test-backups-<hex>/` (ignorado por git, borrado en el `trap`): archivo de 1 byte, texto cualquiera, cabecera cortada, vacío, `PGDMP` de hace 2 h, `PGDMP` con fecha futura, otros nombres, y por último un `PGDMP` reciente (el único permitido); además, rutas de `BACKUP_DIR` absolutas, con `..` o con espacios se niegan. **Nunca escribe en `infra/backups/`**: un `SIGKILL` (p. ej. por falta de memoria) no se puede atrapar, y un volcado falso olvidado allí abriría la guarda durante una hora. Al empezar borra los `infra/backups/cdda-st-*.dump` que dejara una versión anterior de la prueba e informa (`INFO`, sin borrar) de las bases `cdda_scratch_%` y de los directorios `infra/.test-backups-*` de otras ejecuciones, para que una ejecución matada no pase desapercibida (se borran a mano: `drop database … with (force)` y `rm -r`). Antes de lanzar ningún `make migrate-down` comprueba con `make -n` y con `make -n -i` que la guarda y el `down 1` están en la misma línea unidos por `&&` y reciben `MIGRATE_DB`; si no, se salta la sección con `FAIL`. Al final exige que la base de la prueba siga en la versión 3 sin cambios (las comprobaciones se llaman `dev_db_version_*` por historia: hasta I3 la prueba corría sobre la base de desarrollo) y que la `engine_address` de `valle-muerto` en la base de desarrollo no haya cambiado (`dev_db_engine_address_untouched`).
 
 La URL de conexión del `migrator` lleva la contraseña y es visible con `docker inspect` (limitación aceptada en local). Si la contraseña contiene `@`, `/` o `:` la URL se rompe: la contraseña generada en `infra/.env` debe ser alfanumérica (p. ej. `openssl rand -hex 24`).
 
@@ -115,6 +116,90 @@ Reglas de borrado:
 - Un solo personaje vivo por cuenta y mundo (índice único parcial `where status='alive'`); puede haber varios muertos. `username` es único sin distinguir mayúsculas (`lower(username)`).
 - `gen_random_uuid()` es nativo de PostgreSQL 13+: no hace falta `pgcrypto`.
 
+## Base de pruebas y roles con permisos mínimos (I3)
+
+### Base de pruebas `cdda_test`
+
+Las pruebas ya no tocan la base de desarrollo `cdda`: usan `cdda_test`, en el mismo PostgreSQL, con **la misma estructura** porque recibe las mismas migraciones. Su propietario es el superusuario `POSTGRES_USER` de `infra/.env` (no hay otro rol propietario).
+
+```sh
+make -C infra test-db        # crea cdda_test si no existe (idempotente)
+make -C infra migrate-test   # test-db + las migraciones (mismo mecanismo que MIGRATE_DB) + make roles en cdda_test
+```
+
+`make test`, `make test-schema` y `make test-roles` dependen de `migrate-test`: funcionan desde un estado limpio (crean y migran `cdda_test` si hace falta).
+
+### Roles
+
+Dos roles de PostgreSQL (`infra/db/roles.sql`, aplicado por `infra/db/roles.sh`), ambos `LOGIN` **sin** superusuario, `CREATEDB`, `CREATEROLE`, `REPLICATION` ni `BYPASSRLS`, sin pertenecer a ningún otro rol y sin parámetros propios:
+
+- `cdda_gateway`: el gateway HTTP (`DATABASE_URL` del servicio `gateway`) y el sistema bajo prueba de `make test`.
+- `cdda_engine`: el motor C++ (llega en la Task 5; en esta tarea solo lo usan las pruebas).
+
+**El superusuario se usa solo para migrar, sembrar (`make seed`), crear la base de pruebas, aplicar los roles y limpiar** (las pruebas y el e2e borran sus filas con él). Nada de lo que atiende peticiones entra con él.
+
+Permisos exactos (los comprueba `roles_test.sh`, también en la base de desarrollo; justificados por las consultas reales de `infra/gateway/internal/store/store.go`):
+
+| Tabla | `cdda_gateway` | Por qué | `cdda_engine` | Por qué |
+|---|---|---|---|---|
+| `accounts` | `SELECT`, `INSERT`, `UPDATE (last_login)` | registro (`insert … returning id`), login y join leen la cuenta (con `password_hash`), el login anota `last_login`. **Sin** `DELETE` (el gateway no borra cuentas) y **sin** `UPDATE` de `banned`, `password_hash` o `role` | `SELECT (id, banned)` | re-comprobar el baneo en cada admisión; **nunca** `password_hash`, `username` ni el resto (un `select *` da `42501`) |
+| `sessions` | `SELECT`, `INSERT`, `UPDATE (revoked)`, `DELETE` | crear, buscar, rotar y revocar sesiones; `DELETE` para la purga de sesiones caducadas (Task 3) | — | nada |
+| `audit_log` | `INSERT` + `USAGE, SELECT` en `audit_log_id_seq` | solo añade eventos; no la lee ni la corrige (auditoría de solo añadir). El `bigserial` necesita la secuencia (Ruling 8) | `INSERT` + secuencia | eventos del motor |
+| `worlds` | `SELECT` | lista de mundos y join | `SELECT` | configuración del mundo |
+| `world_clock` | `SELECT` | solo lectura | `SELECT`, `UPDATE` | avanzar el reloj del mundo |
+| `characters` | `SELECT` | join busca el personaje vivo; **el gateway solo lee personajes** | `SELECT`, `INSERT`, `UPDATE` | crear, cargar y guardar personajes |
+
+Ningún rol tiene `DELETE` salvo el gateway en `sessions`; ninguno puede `TRUNCATE`, crear tablas, esquemas o tablas temporales, ni alterar o borrar tablas (no son propietarios). Además:
+
+- **Conexión**: se revoca a `PUBLIC` todo privilegio sobre `cdda`, `cdda_test` y la base de mantenimiento `postgres` (por defecto toda base nueva da `CONNECT` y `TEMP` a `PUBLIC`); los dos roles reciben solo `CONNECT` en `cdda` y `cdda_test` (sin `TEMP`). Conectarse a `postgres` da `FATAL: permission denied for database "postgres"` (42501). Limitación: una base creada después a mano (p. ej. las de usar y tirar `cdda_scratch_*` de `schema_test.sh`) vuelve a dar `CONNECT` a `PUBLIC` por defecto de PostgreSQL; allí los roles no tienen permisos sobre ninguna tabla.
+- **Esquema `public`**: `PUBLIC` pierde `CREATE` (PostgreSQL 16 ya no lo daba) y también `USAGE`; los dos roles solo tienen `USAGE`.
+- **Convergente**: `roles.sql` revoca todo lo de los dos roles sobre tablas, secuencias y funciones y concede exactamente la tabla de arriba, en una sola transacción. Un `GRANT` puesto a mano desaparece en el siguiente `make roles`.
+- **Tablas futuras**: si una migración añade una tabla, hay que añadir sus permisos a `roles.sql`; `make migrate` y `make migrate-test` vuelven a aplicar `roles.sql` al terminar (solo en `cdda` y `cdda_test`; nunca en otras bases como las de usar y tirar).
+
+### `make roles` y las contraseñas
+
+```sh
+make -C infra roles        # contraseñas en infra/.env si faltan + roles.sql en cdda y cdda_test (si existe)
+make -C infra test-roles   # prueba de permisos contra cdda_test; ROLES_TEST_SELFCHECK=1 para la autoverificación
+```
+
+- `GATEWAY_DB_PASSWORD` y `ENGINE_DB_PASSWORD` viven **solo** en `infra/.env` (git-ignorado; `.env.example` lleva `CAMBIAME`). Si faltan, están vacías o valen `CAMBIAME`, `roles.sh` las genera: 32 caracteres `[A-Za-z0-9]` de `/dev/urandom` (sirven tal cual en una URL), escritas con un temporal `infra/.env.tmp-*` y `mv`. Un valor existente que no sea alfanumérico de 32 o más se rechaza sin tocar nada. Nunca se imprimen.
+- `roles.sql` **no contiene** contraseñas: llegan a `psql` como variables (`\set`) por la **entrada estándar**, nunca en la línea de comandos de `docker` ni de `psql`. Se guardan como verificador SCRAM-SHA-256.
+- **Idempotente**: antes de cambiar una contraseña, `roles.sh` prueba un login por TCP (scram) con la de `infra/.env`; si funciona, no toca el verificador. Una segunda ejecución no cambia nada del catálogo (atributos, verificador, ACL de bases, esquema, tablas y columnas: lo comprueba `roles_test.sh`) ni de `infra/.env`. Si cambia el valor de `infra/.env`, el siguiente `make roles` actualiza el rol.
+- `make up` aplica `make roles` antes de levantar el gateway (que ya entra como `cdda_gateway`); en una pila recién creada solo crea los roles y la conexión (sin tablas aún) y `make migrate` concede luego los permisos de tablas. Todos los objetivos que usan compose necesitan `GATEWAY_DB_PASSWORD` en `infra/.env` (compose la exige al leer el archivo): `make up`, `migrate`, `test-db`, `roles` y los que dependen de ellos la generan antes si falta.
+- Variables nuevas: `GATEWAY_DB_PASSWORD`, `ENGINE_DB_PASSWORD` (en `infra/.env`) y `TEST_FIXTURE_DATABASE_URL` (solo en el servicio `gateway-test`, ver abajo).
+
+### `roles_test.sh`
+
+`infra/db/tests/roles_test.sh` (o `make test-roles`) corre contra `cdda_test`: como **propietario** (socket local) para fixtures, controles y catálogo, y como **cada rol** por TCP al host `postgres` (regla `scram-sha-256` de `pg_hba`, no `trust`; la contraseña llega a `psql` por stdin). Comprueba:
+
+- `make roles` dos veces: las dos terminan bien, ninguna salida contiene una contraseña, la instantánea del catálogo (lo que muestran `\du` y `\dp`, más el verificador de contraseña comparado por hash, sin imprimirlo) y `infra/.env` quedan idénticos;
+- atributos (`rolsuper=f`, `rolcreatedb=f`, `rolcreaterole=f`, …), sin pertenencias, la sesión es de verdad el rol, una contraseña errónea no entra;
+- conexión: a `cdda` y `cdda_test` sí, a `postgres` no; `PUBLIC` sin `CONNECT` ni `TEMP`; esquema `public` solo con `USAGE` de los dos roles;
+- la **matriz exacta** de privilegios de tabla y columna de cada rol, en `cdda_test` y en `cdda` (cualquier privilegio de más o de menos da `FAIL` con la lista);
+- positivos reales de cada rol (insertar cuenta, sesión y auditoría —la secuencia—, actualizar `last_login` y `revoked`, borrar sesiones; el motor inserta y actualiza personajes y el reloj sobre filas creadas por el propietario);
+- negativos con **SQLSTATE exacto `42501` y el mensaje** (`permission denied for table …`, `… for schema public`, `must be owner of table …`, `… temporary tables …`): para cada uno, la misma sentencia **como propietario debe funcionar** (control: la sentencia es válida y solo cambia el privilegio). Todo va en `begin … rollback`. Las conexiones rechazadas no traen SQLSTATE en `psql` (el `FATAL` llega antes de la sesión): se comprueba el mensaje exacto de PostgreSQL para 42501. `--selfcheck` exige además que el comprobador rechace un SQLSTATE y un mensaje falsos.
+
+Sabotajes comprobados: conceder `INSERT` sobre `characters` al gateway en `roles.sql` → fallan `gw_insert_characters_denied` y la matriz; quitar el `UPDATE` del motor sobre `characters` → falla `en_update_characters`; quitar la secuencia al gateway → falla `gw_insert_audit_log_uses_sequence`; imprimir una contraseña en `roles.sh` → fallan `make_roles_output_has_no_password_*`.
+
+### Pruebas Go: dos conexiones
+
+El servicio `gateway-test` apunta **solo** a `cdda_test` con dos URL:
+
+| Variable | Rol | Para qué |
+|---|---|---|
+| `DATABASE_URL` | `cdda_gateway` | el **sistema bajo prueba**: el store y la API corren con el mismo rol que el gateway real; si el código necesitara un privilegio que el rol no tiene, la prueba falla |
+| `TEST_FIXTURE_DATABASE_URL` | propietario (`POSTGRES_USER`) | **solo fixtures**: crear y borrar mundos, personajes y cuentas de usar y tirar, marcar baneos, leer `audit_log` y comprobar filas. Solo existe en este servicio |
+
+Los ayudantes (`realDB` en `internal/api/register_test.go`, `testStore`/`fixtures` en `internal/store/store_test.go`) abren las dos; la de fixtures falla (no se omite) si falta o si no apunta a una base `*_test`. `TestStoreTestsRunAsRestrictedRole` comprueba que `DATABASE_URL` es un rol sin superusuario en la misma base `*_test` y que recibe `42501` al leer `audit_log` o crear una tabla. `TestListWorldsByteOrderIgnoresColumnCollation` ya no usa tablas temporales (el rol no tiene `TEMP`): la conexión de fixtures crea un esquema de usar y tirar `icu_<hex>` con una tabla `worlds` de intercalación ICU, da al rol solo `USAGE`/`SELECT` sobre él, y `ListWorlds` corre por el rol restringido con ese esquema primero en el `search_path`; sigue fallando si se quita `collate "C"`.
+
+### Quién usa qué
+
+- `make test-schema` (`schema_test.sh`) corre como propietario sobre `cdda_test` (necesita DML libre y crear bases de usar y tirar). `TEST_DB=base` en la línea de comandos de make (o `--db base` al script) elige otra base; el nombre se valida con `^[a-z][a-z0-9_]{0,62}$`. Las comprobaciones de `make seed` siembran la base de la prueba (`make seed SEED_DB=…`) y al final se comprueba que la `engine_address` de la base de desarrollo no cambió.
+- `make test-roles` (`roles_test.sh`): propietario y los dos roles sobre `cdda_test`.
+- `make test`: `cdda_gateway` (sistema bajo prueba) + propietario (fixtures) sobre `cdda_test`.
+- `make e2e`: el gateway real (rol `cdda_gateway`) por HTTP sobre la base de desarrollo `cdda`; `psql` como propietario solo para leer ids, el volcado de comprobación y la limpieza.
+
 ## Mundo por defecto
 
 La migración `000002_default_world` crea el mundo `valle-muerto` (nombre "Valle Muerto", `engine_address` `127.0.0.1:7777`, `pvp` false, `max_players` 8, `status` `active`) y su fila en `world_clock` con `current_turn` 0. El `up` usa `on conflict ... do nothing`: ejecutarlo varias veces (incluso directamente con `psql`, sin `migrate`) no duplica filas ni falla.
@@ -122,7 +207,10 @@ La migración `000002_default_world` crea el mundo `valle-muerto` (nombre "Valle
 ```sh
 make -C infra seed ENGINE_ADDRESS=host:puerto   # actualiza worlds.engine_address de 'valle-muerto'
 make -C infra seed ENGINE_ADDRESS=127.0.0.1:7777   # restaura el valor por defecto
+make -C infra seed ENGINE_ADDRESS=host:puerto SEED_DB=cdda_test   # en otra base (por defecto POSTGRES_DB)
 ```
+
+`SEED_DB` (solo en la línea de comandos de make; segundo argumento de `infra/db/seed.sh`) elige la base; se valida con `^[a-z][a-z0-9_]{0,62}$` antes de tocar nada. `schema_test.sh` lo usa para sembrar la base de pruebas sin tocar la de desarrollo.
 
 `make seed` valida la dirección ANTES de ejecutar nada: debe cumplir `^[A-Za-z0-9._-]+:[0-9]{1,5}$` (host no vacío con letras, dígitos, `.`, `_`, `-`) y el puerto debe estar entre 1 y 65535. Si no, imprime un error en español, sale con código distinto de cero y no toca la base. El valor se pasa a `psql` como variable (`-v addr=...`, usada como `:'addr'`), nunca concatenado en el SQL, y el `Makefile` lo entrega al script `infra/db/seed.sh` como argumento entrecomillado del shell; una cadena como `x'; drop table worlds; --:1` se rechaza en la validación y, aunque llegara a `psql`, se guardaría como texto literal (ambas cosas están en `schema_test.sh`). Si el mundo `valle-muerto` no existe (migraciones no aplicadas) el script falla con un mensaje claro.
 
@@ -141,7 +229,7 @@ curl -i http://127.0.0.1:8080/healthz
 ```
 
 - `make up` arranca el gateway solo cuando `postgres` y `redis` están `healthy` (`depends_on: service_healthy`) y espera a que el propio gateway esté `healthy` (healthcheck `wget -qO- http://127.0.0.1:8080/healthz` cada 5 s).
-- `make test` reconstruye la imagen de pruebas (`--build`) y ejecuta `go test -p 1 -count=1 ./...` contra el PostgreSQL y el Redis de compose por la red interna (necesita la pila arriba; el contenedor se borra al acabar). `-p 1` ejecuta los paquetes en serie, porque las pruebas que usan la base real la comparten. La caché de compilación de Go vive en el volumen `cdda-infra_gotestcache` (se puede borrar sin perder nada; `make clean CONFIRM=yes` también lo borra).
+- `make test` hace antes `migrate-test` (crea y migra `cdda_test` si hace falta), reconstruye la imagen de pruebas (`--build`) y ejecuta `go test -p 1 -count=1 ./...` contra la base de **pruebas** `cdda_test` (rol `cdda_gateway` como sistema bajo prueba y el propietario solo para fixtures: ver «Pruebas Go: dos conexiones») y el Redis de compose por la red interna (necesita la pila arriba; el contenedor se borra al acabar). `-p 1` ejecuta los paquetes en serie, porque las pruebas que usan la base real la comparten. La caché de compilación de Go vive en el volumen `cdda-infra_gotestcache` (se puede borrar sin perder nada; `make clean CONFIRM=yes` también lo borra).
 - Equivalente sin `make` (PowerShell, desde `infra`): `docker compose up -d --wait --build` y `docker compose --profile test run --rm --build gateway-test`.
 
 ### `/healthz`
@@ -275,7 +363,7 @@ El gateway lee cinco variables, todas obligatorias. Si falta una (o está vacía
 
 | Variable | Origen |
 |---|---|
-| `DATABASE_URL` | la construye `docker-compose.yml`: `postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable` |
+| `DATABASE_URL` | la construye `docker-compose.yml` con el rol de permisos mínimos (I3): `postgres://cdda_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable` (en `gateway-test`, la misma con la base `cdda_test`) |
 | `REDIS_URL` | la construye `docker-compose.yml`: `redis://:${REDIS_PASSWORD}@redis:6379/0` |
 | `JWT_SECRET` | `infra/.env`; mínimo 32 caracteres |
 | `TICKET_SECRET` | `infra/.env`; mínimo 32 caracteres; **distinto** de `JWT_SECRET` |
@@ -283,7 +371,7 @@ El gateway lee cinco variables, todas obligatorias. Si falta una (o está vacía
 
 `JWT_SECRET` y `TICKET_SECRET` deben ser **distintos**: si son iguales, el gateway no arranca (`config: JWT_SECRET y TICKET_SECRET deben ser distintos`; el error nombra ambas variables y nunca su valor; `TestLoadEqualSecretsRejected`). Motivo: en I3 `TICKET_SECRET` se copiará al entorno del motor C++, y si coincidiera con `JWT_SECRET` una fuga del motor permitiría falsificar access tokens de cualquier cuenta.
 
-Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben ser alfanuméricas (`openssl rand -hex 24`). Generar los secretos del gateway con `openssl rand -hex 32` (64 caracteres) y añadirlos a `infra/.env`; con los `CAMBIAME` de `.env.example` el gateway se niega a arrancar por ser demasiado cortos. `GATEWAY_PORT` (opcional, por defecto `8080`) cambia el puerto del host, siempre en `127.0.0.1`. Como con el `migrator`, las URL con contraseña son visibles con `docker inspect` (aceptado en local). El gateway no escribe en sus registros ni secretos ni cuerpos de petición.
+Las URL llevan las contraseñas sin escapar: por eso las de `infra/.env` deben ser alfanuméricas (`openssl rand -hex 24`; `GATEWAY_DB_PASSWORD` y `ENGINE_DB_PASSWORD` las genera `make roles`). Generar los secretos del gateway con `openssl rand -hex 32` (64 caracteres) y añadirlos a `infra/.env`; con los `CAMBIAME` de `.env.example` el gateway se niega a arrancar por ser demasiado cortos. `GATEWAY_PORT` (opcional, por defecto `8080`) cambia el puerto del host, siempre en `127.0.0.1`. Como con el `migrator`, las URL con contraseña son visibles con `docker inspect` (aceptado en local). El gateway no escribe en sus registros ni secretos ni cuerpos de petición.
 
 ### Imágenes y apagado
 
@@ -485,6 +573,7 @@ Sin contraseña Redis responde `NOAUTH Authentication required.`
 ## Seguridad (alcance actual)
 
 - Puertos solo en `127.0.0.1`. Redis exige contraseña (`--requirepass`).
+- Desde I3 el gateway entra en PostgreSQL con el rol `cdda_gateway` (permisos mínimos; ver «Base de pruebas y roles con permisos mínimos»), no con el superusuario, que queda solo para migrar, sembrar, crear la base de pruebas, aplicar los roles y limpiar.
 - La contraseña de Redis es visible en la línea de comandos del contenedor (`docker inspect`): limitación aceptada en desarrollo local.
 - Límite de peticiones en Redis (60/min por IP en todas las rutas; 5 intentos de login/min por IP y usuario); si Redis falla, el gateway responde 503 (falla cerrado). Ver «Límite de peticiones».
 - Sin TLS: las contraseñas viajarán en claro solo por la red local en las fases siguientes (documentado, pospuesto).
@@ -520,10 +609,12 @@ cp infra/.env.example infra/.env
 # Sustituir cada CAMBIAME de infra/.env por un valor aleatorio ALFANUMÉRICO:
 #   POSTGRES_PASSWORD y REDIS_PASSWORD:   openssl rand -hex 24
 #   JWT_SECRET y TICKET_SECRET (distintos: si son iguales el gateway no arranca): openssl rand -hex 32
-make -C infra up            # construye el gateway y levanta postgres, redis y gateway (espera a healthy)
-make -C infra migrate       # crea el esquema y el mundo valle-muerto
-make -C infra test-schema   # prueba del esquema: OK/FAIL por comprobación
-make -C infra test          # pruebas Go del gateway (143 de nivel superior, 233 con subtests)
+#   GATEWAY_DB_PASSWORD y ENGINE_DB_PASSWORD: no hace falta tocarlas (make las genera)
+make -C infra up            # genera las contraseñas de los roles si faltan, crea los roles y levanta todo (espera a healthy)
+make -C infra migrate       # crea el esquema y el mundo valle-muerto, y concede los permisos de los roles
+make -C infra test-schema   # crea y migra cdda_test; prueba del esquema: OK/FAIL por comprobación
+make -C infra test-roles    # permisos de cdda_gateway y cdda_engine (SQLSTATE exacto)
+make -C infra test          # pruebas Go del gateway contra cdda_test (146 de nivel superior, 236 con subtests)
 make -C infra e2e           # recorrido completo con curl: termina en "E2E OK"
 ```
 
@@ -537,7 +628,7 @@ make -C infra e2e           # recorrido completo con curl: termina en "E2E OK"
 
 ### PowerShell
 
-No hay `make` en PowerShell: usar los comandos de compose desde `infra` (`docker compose up -d --wait --build`, `docker compose run --rm migrator`, `docker compose --profile test run --rm --build gateway-test`) y lanzar los scripts con el bash de Git: `& "C:\Program Files\Git\bin\bash.exe" infra/e2e/e2e.sh` (igual para `infra/db/tests/schema_test.sh`). Ojo: un `bash` a secas en PowerShell puede ser `C:\WINDOWS\system32\bash.exe` (WSL, otro sistema sin el `docker` de Windows): usar la ruta completa. En Git Bash no hay `jq` ni un `python` útil (el de Windows es un acceso directo a la tienda): los scripts no los necesitan.
+No hay `make` en PowerShell: usar los comandos de compose desde `infra` (`docker compose up -d --wait --build`, `docker compose run --rm migrator`, `docker compose --profile test run --rm --build gateway-test`) y lanzar los scripts con el bash de Git: `& "C:\Program Files\Git\bin\bash.exe" infra/e2e/e2e.sh` (igual para `infra/db/tests/schema_test.sh`, `infra/db/tests/roles_test.sh` e `infra/db/roles.sh`, que hace falta antes del primer `docker compose up`: genera las contraseñas y crea los roles; tras migrar, `roles.sh --after-migrate`). Ojo: un `bash` a secas en PowerShell puede ser `C:\WINDOWS\system32\bash.exe` (WSL, otro sistema sin el `docker` de Windows): usar la ruta completa. En Git Bash no hay `jq` ni un `python` útil (el de Windows es un acceso directo a la tienda): los scripts no los necesitan.
 
 ### Presupuesto de `make e2e`
 

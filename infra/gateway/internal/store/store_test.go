@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -60,6 +62,64 @@ func TestNewInvalidURLHidesPassword(t *testing.T) {
 
 // --- Cuentas y auditoría (Task 5). Usan el PostgreSQL real; nombres únicos y
 // limpieza en t.Cleanup (Ruling 4).
+//
+// DOS conexiones (I3, Ruling 3), ambas a la base de PRUEBAS cdda_test:
+//   - testStore: el sistema bajo prueba, con DATABASE_URL = rol cdda_gateway (el
+//     mismo con el que corre el gateway): si el código necesitara un privilegio
+//     que el rol no tiene, la prueba falla;
+//   - fixtures: TEST_FIXTURE_DATABASE_URL = propietario de cdda_test, SOLO para
+//     preparar y comprobar (crear/borrar mundos y cuentas, marcar baneos, leer
+//     audit_log, que el gateway puede escribir pero no leer).
+
+var (
+	fixtureOnce sync.Once
+	fixturePool *pgxpool.Pool
+	fixtureErr  error
+)
+
+// fixtures devuelve la conexión de fixtures (compartida por todo el paquete; se
+// cierra al terminar el proceso). Se omite la prueba si no hay base (como
+// testStore); si hay DATABASE_URL pero falta TEST_FIXTURE_DATABASE_URL, o esta
+// no apunta a una base *_test, falla (nunca se usa el propietario sobre la base
+// de desarrollo).
+func fixtures(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL no definida: se omite la prueba contra PostgreSQL")
+	}
+	fixtureOnce.Do(func() { fixturePool, fixtureErr = openFixtures() })
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
+	return fixturePool
+}
+
+func openFixtures() (*pgxpool.Pool, error) {
+	url := os.Getenv("TEST_FIXTURE_DATABASE_URL")
+	if url == "" {
+		return nil, errors.New("TEST_FIXTURE_DATABASE_URL no definida (la define el servicio gateway-test de compose): sin ella no hay conexión de fixtures")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, errors.New("TEST_FIXTURE_DATABASE_URL no es una URL de PostgreSQL válida")
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, errors.New("no se pudo crear el pool de fixtures")
+	}
+	var db string
+	if err := pool.QueryRow(ctx, `select current_database()`).Scan(&db); err != nil {
+		pool.Close()
+		return nil, errors.New("la conexión de fixtures no responde")
+	}
+	if !strings.HasSuffix(db, "_test") {
+		pool.Close()
+		return nil, errors.New("TEST_FIXTURE_DATABASE_URL apunta a la base " + db + ": solo se admite una base *_test")
+	}
+	return pool, nil
+}
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
@@ -89,15 +149,17 @@ func uniqueName(t *testing.T, prefix string) string {
 
 // cleanupAccount borra la cuenta (sin distinguir mayúsculas) y sus filas de
 // auditoría. Se registra ANTES de crear nada, así que corre aunque la prueba falle.
-func cleanupAccount(t *testing.T, st *Store, username string) {
+// La borra la conexión de fixtures (el gateway no puede borrar cuentas ni auditoría).
+func cleanupAccount(t *testing.T, _ *Store, username string) {
 	t.Helper()
+	fx := fixtures(t)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := st.pool.Exec(ctx, `delete from audit_log where lower(actor) = lower($1)`, username); err != nil {
+		if _, err := fx.Exec(ctx, `delete from audit_log where lower(actor) = lower($1)`, username); err != nil {
 			t.Errorf("limpieza audit_log: %v", err)
 		}
-		if _, err := st.pool.Exec(ctx, `delete from accounts where lower(username) = lower($1)`, username); err != nil {
+		if _, err := fx.Exec(ctx, `delete from accounts where lower(username) = lower($1)`, username); err != nil {
 			t.Errorf("limpieza accounts: %v", err)
 		}
 	})
@@ -207,7 +269,7 @@ func TestAudit(t *testing.T) {
 	if err := st.Audit(ctx, actor, "otro", nil); err != nil {
 		t.Fatalf("Audit con payload nil: %v", err)
 	}
-	rows, err := st.pool.Query(ctx, `select event_type, payload::text, world_id is null from audit_log where actor = $1 order by id`, actor)
+	rows, err := fixtures(t).Query(ctx, `select event_type, payload::text, world_id is null from audit_log where actor = $1 order by id`, actor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +340,7 @@ func TestCreateSessionAndLookup(t *testing.T) {
 	}
 	var raw []byte
 	var ip, ua string
-	if err := st.pool.QueryRow(ctx, `select token_hash, ip, user_agent from sessions where id = $1`, id).Scan(&raw, &ip, &ua); err != nil {
+	if err := fixtures(t).QueryRow(ctx, `select token_hash, ip, user_agent from sessions where id = $1`, id).Scan(&raw, &ip, &ua); err != nil {
 		t.Fatal(err)
 	}
 	if len(raw) != 32 || string(raw) != string(h[:]) || ip != "10.1.2.3" || ua != "curl/8" {
@@ -309,7 +371,7 @@ func TestSessionExpiryIsReturned(t *testing.T) {
 	}
 	// ip/ua vacíos se guardan como NULL.
 	var ipNull, uaNull bool
-	if err := st.pool.QueryRow(ctx, `select ip is null, user_agent is null from sessions where id = $1`, s.ID).Scan(&ipNull, &uaNull); err != nil {
+	if err := fixtures(t).QueryRow(ctx, `select ip is null, user_agent is null from sessions where id = $1`, s.ID).Scan(&ipNull, &uaNull); err != nil {
 		t.Fatal(err)
 	}
 	if !ipNull || !uaNull {
@@ -460,7 +522,7 @@ func TestRotateSessionConcurrent(t *testing.T) {
 		}
 	}
 	var live int
-	if err := st.pool.QueryRow(ctx, `select count(*) from sessions where account_id = $1 and not revoked`, acc).Scan(&live); err != nil {
+	if err := fixtures(t).QueryRow(ctx, `select count(*) from sessions where account_id = $1 and not revoked`, acc).Scan(&live); err != nil {
 		t.Fatal(err)
 	}
 	if won != 1 || lost != n-1 || live != 1 {
@@ -499,7 +561,7 @@ func TestSessionByHashReportsBanned(t *testing.T) {
 	if _, err := st.CreateSession(ctx, acc, h, sessNow, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.pool.Exec(ctx, `update accounts set banned = true where id = $1`, acc); err != nil {
+	if _, err := fixtures(t).Exec(ctx, `update accounts set banned = true where id = $1`, acc); err != nil {
 		t.Fatal(err)
 	}
 	s, err := st.SessionByHash(ctx, h)
@@ -525,13 +587,13 @@ func TestListWorldsByteOrder(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		// prefijo literal (starts_with, sin comodines de LIKE)
-		if _, err := st.pool.Exec(ctx, `delete from worlds where starts_with(slug, $1)`, prefix); err != nil {
+		if _, err := fixtures(t).Exec(ctx, `delete from worlds where starts_with(slug, $1)`, prefix); err != nil {
 			t.Errorf("limpieza worlds: %v", err)
 		}
 	})
 	// se insertan en el orden contrario al esperado
 	for _, s := range []string{prefix + "ab", prefix + "a-c"} {
-		if _, err := st.pool.Exec(ctx,
+		if _, err := fixtures(t).Exec(ctx,
 			`insert into worlds (slug, name, engine_address) values ($1, $1, '10.0.0.9:7009')`, s); err != nil {
 			t.Fatalf("crear mundo %s: %v", s, err)
 		}
@@ -561,48 +623,73 @@ func TestListWorldsByteOrder(t *testing.T) {
 // La imagen postgres:16-alpine usa musl, cuyo en_US.utf8 ya compara por bytes: contra
 // la tabla real la prueba anterior pasaría también SIN collate "C". Esta prueba fija que
 // es la CONSULTA la que impone el orden de bytes, sea cual sea la intercalación de la
-// columna: con un pool de UNA conexión crea una tabla TEMPORAL `worlds` (pg_temp va
-// primero en el search_path, así que tapa a public.worlds solo en esa conexión) cuyo
-// slug usa una intercalación ICU que ignora la puntuación, como hace en_US.utf8 de
-// glibc (imagen Debian). Sin collate "C" ListWorlds devolvería "x-ab" antes que "x-a-c".
-// No toca public.worlds; la tabla y la intercalación temporales mueren con la conexión.
+// columna. La conexión de FIXTURES (propietario) crea un esquema de usar y tirar con una
+// tabla `worlds` cuyo slug usa una intercalación ICU que ignora la puntuación (como
+// en_US.utf8 de glibc, imagen Debian) y da al rol del gateway solo USAGE en el esquema y
+// SELECT en esa tabla. ListWorlds corre por el ROL RESTRINGIDO (DATABASE_URL) con ese
+// esquema primero en el search_path, así que `worlds` es la tabla de prueba (el rol no
+// tiene TEMP: no puede crear tablas temporales). Sin collate "C" ListWorlds devolvería
+// "x-ab" antes que "x-a-c". No toca public.worlds; el esquema se borra al terminar.
 func TestListWorldsByteOrderIgnoresColumnCollation(t *testing.T) {
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		t.Skip("DATABASE_URL no definida: se omite la prueba contra PostgreSQL")
 	}
+	fx := fixtures(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := "icu_" + hex.EncodeToString(b[:])
+	sch := pgx.Identifier{schema}.Sanitize()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := fx.Exec(ctx, `drop schema if exists `+sch+` cascade`); err != nil {
+			t.Errorf("limpieza del esquema %s: %v", schema, err)
+		}
+	})
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		t.Fatal("DATABASE_URL inválida")
 	}
-	cfg.MaxConns = 1 // todas las sentencias van por la misma conexión (objetos temporales)
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		t.Fatalf("pool: %v", err)
+		t.Fatal("pool del rol restringido: no se pudo crear")
 	}
 	t.Cleanup(pool.Close)
 	st := &Store{pool: pool}
+	var role string
+	if err := pool.QueryRow(ctx, `select current_user`).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	r := pgx.Identifier{role}.Sanitize()
 	for _, q := range []string{
-		`create collation pg_temp.ignora_puntuacion (provider = icu, locale = 'und-u-ka-shifted')`,
-		`create temp table worlds (
-			id uuid primary key default gen_random_uuid(), slug text collate pg_temp.ignora_puntuacion not null,
+		`create schema ` + sch,
+		`create collation ` + sch + `.ignora_puntuacion (provider = icu, locale = 'und-u-ka-shifted')`,
+		`create table ` + sch + `.worlds (
+			id uuid primary key default gen_random_uuid(), slug text collate ` + sch + `.ignora_puntuacion not null,
 			name text not null, engine_address text not null, pvp boolean not null default false,
 			max_players int not null default 8, status text not null default 'active')`,
-		`insert into worlds (slug, name, engine_address) values ('x-ab', 'x', 'h:1'), ('x-a-c', 'x', 'h:1')`,
+		`insert into ` + sch + `.worlds (slug, name, engine_address) values ('x-ab', 'x', 'h:1'), ('x-a-c', 'x', 'h:1')`,
+		`grant usage on schema ` + sch + ` to ` + r,
+		`grant select on ` + sch + `.worlds to ` + r,
 	} {
-		if _, err := pool.Exec(ctx, q); err != nil {
-			t.Fatalf("preparar la tabla temporal: %v", err)
+		if _, err := fx.Exec(ctx, q); err != nil {
+			t.Fatalf("preparar el esquema de prueba: %v", err)
 		}
 	}
-	// control: la intercalación de la columna de verdad ordena "x-ab" primero
+	// control (por el rol restringido): `worlds` es la tabla de prueba y su intercalación
+	// ordena "x-ab" primero
 	var natural string
 	if err := pool.QueryRow(ctx, `select string_agg(slug, ',' order by slug) from worlds`).Scan(&natural); err != nil {
 		t.Fatal(err)
 	}
 	if natural != "x-ab,x-a-c" {
-		t.Fatalf("control: la intercalación temporal ordena %q; se esperaba x-ab,x-a-c (la prueba no discriminaría)", natural)
+		t.Fatalf("control: la intercalación de prueba ordena %q; se esperaba x-ab,x-a-c (la prueba no discriminaría)", natural)
 	}
 	ws, err := st.ListWorlds(ctx)
 	if err != nil {
@@ -614,5 +701,34 @@ func TestListWorldsByteOrderIgnoresColumnCollation(t *testing.T) {
 			got = append(got, w.Slug)
 		}
 		t.Fatalf("ListWorlds = %v; se esperaba [x-a-c x-ab] (orden de bytes, collate \"C\")", got)
+	}
+}
+
+// Las pruebas del store corren con el rol RESTRINGIDO (no por accidente como
+// propietario): DATABASE_URL es un rol sin superusuario, en la misma base *_test que
+// la conexión de fixtures, y no puede leer audit_log (42501) ni crear tablas.
+func TestStoreTestsRunAsRestrictedRole(t *testing.T) {
+	st := testStore(t)
+	fx := fixtures(t)
+	ctx := context.Background()
+	var user, db string
+	var super bool
+	if err := st.pool.QueryRow(ctx,
+		`select current_user, current_database(), rolsuper from pg_roles where rolname = current_user`).Scan(&user, &db, &super); err != nil {
+		t.Fatal(err)
+	}
+	var fxDB string
+	if err := fx.QueryRow(ctx, `select current_database()`).Scan(&fxDB); err != nil {
+		t.Fatal(err)
+	}
+	if super || db != fxDB || !strings.HasSuffix(db, "_test") {
+		t.Fatalf("DATABASE_URL: usuario %q superusuario=%v base %q (fixtures en %q); se esperaba un rol sin superusuario en la misma base *_test", user, super, db, fxDB)
+	}
+	for _, q := range []string{`select count(*) from audit_log`, `create table public.zz_no_deberia (i int)`} {
+		_, err := st.pool.Exec(ctx, q)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("%q como %s: err = %v; se esperaba 42501 (permiso denegado)", q, user, err)
+		}
 	}
 }

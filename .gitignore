@@ -271,6 +271,8 @@ VERSION.txt
 
 # infra secrets (docker compose)
 infra/.env
+# temporal de db/roles.sh al escribir las contraseñas de los roles en infra/.env
+infra/.env.tmp-*
 # estado de buildx creado por "make" de MSYS2 (sin HOME) al construir el gateway
 infra/.docker/
 # volcados de la base (llevan hashes de contraseñas): nunca al repositorio

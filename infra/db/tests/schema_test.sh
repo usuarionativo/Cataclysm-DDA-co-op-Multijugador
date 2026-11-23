@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Prueba del esquema inicial (I1). Requiere la pila arriba (make -C infra up) y migrada
-# (make -C infra migrate). Ejecuta psql DENTRO del contenedor postgres.
-# Uso:  bash infra/db/tests/schema_test.sh      (o: make -C infra test-schema)
+# Prueba del esquema inicial (I1). Requiere la pila arriba (make -C infra up) y la base migrada
+# (make -C infra test-schema hace antes migrate-test). Ejecuta psql DENTRO del contenedor postgres
+# como el PROPIETARIO (POSTGRES_USER): necesita DML libre y crear/borrar bases de usar y tirar
+# (Ruling 4 de I3); los permisos de los roles los prueba roles_test.sh.
+# Uso:  bash infra/db/tests/schema_test.sh [--selfcheck] [--db base]
+#       (o: make -C infra test-schema [SCHEMA_TEST_SELFCHECK=1] [TEST_DB=base])
+# --db: base sobre la que corre (por defecto la de PRUEBAS cdda_test; ^[a-z][a-z0-9_]{0,62}$).
 # Cada comprobacion imprime "OK <nombre>" o "FAIL <nombre>"; sale con 1 si hay algun FAIL.
 # Es repetible: usa un sufijo unico por ejecucion y borra sus filas al salir (tambien con trap si
 # termina a mitad o con INT/TERM). No depende de la engine_address configurada de 'valle-muerto':
@@ -9,7 +13,20 @@
 export MSYS_NO_PATHCONV=1
 # --selfcheck equivale a SCHEMA_TEST_SELFCHECK=1 (el Makefile lo pasa como argumento: bajo el make
 # de MSYS2 las variables de entorno no llegan a este bash).
-[ "$1" = "--selfcheck" ] && SCHEMA_TEST_SELFCHECK=1
+DB="cdda_test"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --selfcheck) SCHEMA_TEST_SELFCHECK=1 ;;
+    --db) shift; DB="${1-}" ;;
+    *) echo "uso: schema_test.sh [--selfcheck] [--db base]" >&2; exit 2 ;;
+  esac
+  shift
+done
+if ! [[ "$DB" =~ ^[a-z][a-z0-9_]{0,62}$ ]]; then
+  echo "FAIL preflight_db_name: nombre de base no valido (a-z, 0-9 y '_', empezando por letra, hasta 63). No se ha tocado nada."
+  echo "RESULTADO: 1 comprobaciones FAIL"; exit 1
+fi
+echo "INFO base de la prueba: $DB"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../.." || exit 1   # infra/: compose toma docker-compose.yml y .env de aqui
 if docker compose version >/dev/null 2>&1; then
@@ -26,7 +43,7 @@ FAILS=0
 # sql "<sentencias>": devuelve el codigo de salida de psql (0 = todo bien). Descarta stdout y
 # deja el stderr (con VERBOSITY=verbose: SQLSTATE y nombre de restriccion) en $ERR.
 sql() {
-  ERR="$("${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' _ "$1" 2>&1 >/dev/null)"
+  ERR="$("${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -q -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$DB" "$1" 2>&1 >/dev/null)"
 }
 short_err() { printf '%s' "$ERR" | head -2 | tr '\r\n' '  '; }
 # check_fail <sqlstate> <restriccion> <sql>: 0 solo si la sentencia falla CON ESE SQLSTATE y ESA
@@ -47,7 +64,7 @@ selfcheck_fail() {  # <nombre> <sqlstate> <restriccion> <sql>
 }
 # val "<consulta>": imprime el valor escalar.
 val() {
-  "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' _ "$1" 2>/dev/null | tr -d '\r\n'
+  "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$DB" "$1" 2>/dev/null | tr -d '\r\n'
 }
 # Igual que sql/val pero contra OTRA base (las de usar y tirar de la seccion 12, o "postgres").
 psql_in() {  # <base> "<sentencias>"
@@ -68,11 +85,15 @@ ADDR_RE='^[A-Za-z0-9._-]+:[0-9]{1,5}$'   # misma gramatica que db/seed.sh
 
 # --- mundo real 'valle-muerto': debe existir; se GUARDA su engine_address y se restaura tal cual -
 # La prueba cambia temporalmente esa direccion (pasos de make seed). Nunca crea el mundo: si falta,
-# falla aqui sin tocar nada (make -C infra migrate lo crea).
+# falla aqui sin tocar nada (make -C infra migrate-test / migrate lo crea).
 if [ "$(val "select count(*) from worlds where slug='valle-muerto'")" != "1" ]; then
-  echo "FAIL preflight_default_world: no existe el mundo 'valle-muerto' (o no se pudo consultar la base). No se ha tocado nada. Ejecute make -C infra migrate."
+  echo "FAIL preflight_default_world: no existe el mundo 'valle-muerto' en $DB (o no existe la base o no se pudo consultar). No se ha tocado nada. Ejecute make -C infra migrate-test (o migrate para la de desarrollo)."
   echo "RESULTADO: 1 comprobaciones FAIL"; exit 1
 fi
+# engine_address de 'valle-muerto' en la base de DESARROLLO (POSTGRES_DB del contenedor): si la
+# prueba corre en otra base, al final se comprueba que la de desarrollo no se toco.
+val_dev() { "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' _ "$1" 2>/dev/null | tr -d '\r\n'; }
+DEV_ADDR_BEFORE="$(val_dev "select engine_address from worlds where slug='valle-muerto'")"
 SAVED_ADDR="$(val "select engine_address from worlds where slug='valle-muerto'")"
 if [ -z "$SAVED_ADDR" ]; then
   echo "FAIL preflight_saved_address: no se pudo leer engine_address de 'valle-muerto'. No se ha tocado nada."
@@ -85,7 +106,7 @@ TEST_ADDR="10.1.2.3:9999"; [ "$TEST_ADDR" = "$SAVED_ADDR" ] && TEST_ADDR="10.1.2
 # restore_addr: vuelve a poner EXACTAMENTE la direccion guardada (variable psql, nunca concatenada).
 restore_addr() {
   printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'valle-muerto' and engine_address is distinct from :'addr';" \
-    | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$SAVED_ADDR" >/dev/null 2>&1
+    | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$2" -v addr="$1"' _ "$SAVED_ADDR" "$DB" >/dev/null 2>&1
 }
 
 # Bases de datos de usar y tirar para la guarda de migrate-down (seccion 12): nunca se ejecuta un
@@ -207,7 +228,7 @@ expect_val  default_world_clock  "select current_turn from world_clock where wor
 
 # 9. idempotencia: ejecutar DIRECTAMENTE el up dos veces (sin migrate) no cambia el numero de filas
 cnt() { val "select (select count(*) from worlds)||'/'||(select count(*) from world_clock)"; }
-run_seed_sql() { "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$HERE/../migrations/000002_default_world.up.sql" >/dev/null 2>&1; }
+run_seed_sql() { "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$1"' _ "$DB" < "$HERE/../migrations/000002_default_world.up.sql" >/dev/null 2>&1; }
 BEFORE="$(cnt)"
 if run_seed_sql && run_seed_sql; then AFTER="$(cnt)"; else AFTER="la ejecucion directa fallo"; fi
 if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then echo "OK seed_up_idempotent_direct ($BEFORE)"; else echo "FAIL seed_up_idempotent_direct (antes '$BEFORE', despues '$AFTER')"; FAILS=$((FAILS+1)); fi
@@ -222,7 +243,7 @@ addr_now() { val "select engine_address from worlds where slug='valle-muerto'"; 
 seed_rejects() {  # <nombre> <valor>: debe salir con codigo != 0 y dejar la direccion intacta
   local before after rc
   before="$(addr_now)"
-  ENGINE_ADDRESS="$2" bash "$SEEDSH" >/dev/null 2>&1; rc=$?
+  bash "$SEEDSH" "$2" "$DB" >/dev/null 2>&1; rc=$?
   after="$(addr_now)"
   if [ "$rc" -ne 0 ] && [ "$before" = "$after" ] && [ -n "$before" ]; then echo "OK $1"; else echo "FAIL $1 (rc=$rc, antes '$before', despues '$after')"; FAILS=$((FAILS+1)); fi
 }
@@ -234,22 +255,33 @@ seed_rejects seed_rejects_port_70000   "127.0.0.1:70000"
 seed_rejects seed_rejects_port_0       "127.0.0.1:0"
 seed_rejects seed_rejects_injection    "x'; drop table worlds; --:1"
 expect_val  worlds_table_survives_injection "select count(*) from worlds where slug='valle-muerto'" 1
+# el nombre de base (parametro opcional de seed.sh / SEED_DB de make seed) tambien se valida antes
+seed_rejects_db() {  # <nombre> <base>
+  local before after rc
+  before="$(addr_now)"
+  bash "$SEEDSH" "$TEST_ADDR" "$2" >/dev/null 2>&1; rc=$?
+  after="$(addr_now)"
+  if [ "$rc" -ne 0 ] && [ "$before" = "$after" ] && [ -n "$before" ]; then echo "OK $1"; else echo "FAIL $1 (rc=$rc, antes '$before', despues '$after')"; FAILS=$((FAILS+1)); fi
+}
+seed_rejects_db seed_rejects_db_injection   "x;drop"
+seed_rejects_db seed_rejects_db_digit_first "1cdda"
+seed_rejects_db seed_rejects_db_unknown     "${DB}_no_existe"
 # "Valor sin cambios" = la direccion GUARDADA al empezar (no un valor por defecto fijo).
-if ENGINE_ADDRESS="$TEST_ADDR" bash "$SEEDSH" >/dev/null 2>&1; then
+if bash "$SEEDSH" "$TEST_ADDR" "$DB" >/dev/null 2>&1; then
   expect_val seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
 else echo "FAIL seed_changes_address (seed.sh fallo)"; FAILS=$((FAILS+1)); fi
-if ENGINE_ADDRESS="$SAVED_ADDR" bash "$SEEDSH" >/dev/null 2>&1; then
+if bash "$SEEDSH" "$SAVED_ADDR" "$DB" >/dev/null 2>&1; then
   expect_val seed_restores_saved "select engine_address from worlds where slug='valle-muerto'" "$SAVED_ADDR"
 else echo "FAIL seed_restores_saved (seed.sh fallo con la direccion guardada '$SAVED_ADDR')"; FAILS=$((FAILS+1)); fi
 # mismo recorrido a traves de "make seed" (si hay make en el PATH; en MSYS2: export PATH=$PATH:/c/msys64/usr/bin)
 if command -v make >/dev/null 2>&1; then
   MKDIR="$HERE/../.."
-  make -C "$MKDIR" seed ENGINE_ADDRESS="$TEST_ADDR" >/dev/null 2>&1
+  make -C "$MKDIR" seed SEED_DB="$DB" ENGINE_ADDRESS="$TEST_ADDR" >/dev/null 2>&1
   expect_val make_seed_changes_address "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
-  make -C "$MKDIR" seed ENGINE_ADDRESS="x'; drop table worlds; --:1" >/dev/null 2>&1; rc=$?
+  make -C "$MKDIR" seed SEED_DB="$DB" ENGINE_ADDRESS="x'; drop table worlds; --:1" >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne 0 ]; then echo "OK make_seed_rejects_injection"; else echo "FAIL make_seed_rejects_injection (rc=0)"; FAILS=$((FAILS+1)); fi
   expect_val make_seed_injection_untouched "select engine_address from worlds where slug='valle-muerto'" "$TEST_ADDR"
-  make -C "$MKDIR" seed ENGINE_ADDRESS="$SAVED_ADDR" >/dev/null 2>&1
+  make -C "$MKDIR" seed SEED_DB="$DB" ENGINE_ADDRESS="$SAVED_ADDR" >/dev/null 2>&1
   expect_val make_seed_restores_saved "select engine_address from worlds where slug='valle-muerto'" "$SAVED_ADDR"
 else
   echo "FAIL make_seed (make no esta en el PATH)"; FAILS=$((FAILS+1))
@@ -257,7 +289,7 @@ fi
 # el camino psql (-v addr + :'addr' por stdin) NO ejecuta una cadena maliciosa: se guarda como texto literal
 EVIL="x'; drop table worlds; --:1"
 printf '%s\n' "update worlds set engine_address = :'addr' where slug = 'st-${SFX}-w';" \
-  | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v addr="$1"' _ "$EVIL" >/dev/null 2>&1
+  | "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$2" -v addr="$1"' _ "$EVIL" "$DB" >/dev/null 2>&1
 expect_val  psql_variable_keeps_injection_literal "select count(*) from worlds where slug='st-${SFX}-w' and engine_address = \$\$x'; drop table worlds; --:1\$\$" 1
 expect_val  psql_variable_worlds_still_exist "select to_regclass('public.worlds') is not null" t
 
@@ -459,12 +491,17 @@ else
   expect_val_in up_again_version_3 "$SCR" "select version||'/'||dirty from schema_migrations" '3/false'
   expect_val_in up_again_checks    "$SCR" "select count(*) from pg_constraint where contype='c' and convalidated and conname in ('worlds_slug_format_chk','worlds_status_chk','worlds_time_scale_chk','accounts_role_chk')" 4
 fi
-# la base de desarrollo no se toco
+# la base de la prueba ($DB; "dev_db" por historia: hasta I3 era la de desarrollo) no recibio
+# ningun migrate-down
 expect_val  dev_db_version_untouched "select version||'/'||dirty from schema_migrations" "$DEV_VER_BEFORE"
 expect_val  dev_db_version_is_3      "select version||'/'||dirty from schema_migrations" '3/false'
 
 # limpieza explicita (cuenta como comprobacion: borra las filas st_ y restaura la direccion guardada)
 cleanup || FAILS=$((FAILS+1))
+# y la engine_address de la base de DESARROLLO sigue igual (la prueba solo siembra en $DB)
+got="$(val_dev "select engine_address from worlds where slug='valle-muerto'")"
+if [ -n "$DEV_ADDR_BEFORE" ] && [ "$got" = "$DEV_ADDR_BEFORE" ]; then echo "OK dev_db_engine_address_untouched ($got)"
+else echo "FAIL dev_db_engine_address_untouched (antes '$DEV_ADDR_BEFORE', ahora '$got')"; FAILS=$((FAILS+1)); fi
 
 if [ "$FAILS" -ne 0 ]; then echo "RESULTADO: $FAILS comprobaciones FAIL"; exit 1; fi
 echo "RESULTADO: todo OK"

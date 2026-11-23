@@ -5,12 +5,25 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help up down ps logs psql migrate migrate-down test-schema test e2e vectors seed clean
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean
+
+# Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
+# que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
+TEST_DB_NAME := cdda_test
 
 help: ## Lista los objetivos
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 
-up: ## Levanta postgres, redis y gateway (reconstruye si cambio) y espera a que esten sanos
+# Interno: compose exige GATEWAY_DB_PASSWORD en infra/.env para leer el archivo; se genera aqui si
+# falta (db/roles.sh --env-only; nunca se imprime).
+env-passwords:
+	@bash db/roles.sh --env-only
+
+# El gateway entra como cdda_gateway: antes de levantarlo, postgres sano y los roles al dia (en una
+# pila recien creada, solo roles y conexion; make migrate concede luego los permisos de tablas).
+up: env-passwords ## Levanta postgres, redis y gateway (reconstruye si cambio), aplica make roles y espera a que esten sanos
+	$(COMPOSE) up -d --wait postgres redis
+	bash db/roles.sh
 	$(COMPOSE) up -d --wait --build
 
 down: ## Detiene los servicios (conserva los datos)
@@ -36,8 +49,25 @@ BACKUP_DIR_ARG = $(if $(filter command line,$(origin BACKUP_DIR)),$(BACKUP_DIR))
 # base: ^[a-z][a-z0-9_]{0,62}$ (misma regla que db/guard_migrate_down.sh).
 MIGRATE_SH = db="$${1:-$$POSTGRES_DB}"; case "$$db" in ""|[!a-z]*|*[!a-z0-9_]*) echo "ERROR: MIGRATE_DB no valido" >&2; exit 2;; esac; [ $${\#db} -le 63 ] || { echo "ERROR: MIGRATE_DB demasiado largo" >&2; exit 2; }; migrate -path=/migrations -database "postgres://$$POSTGRES_USER:$$POSTGRES_PASSWORD@postgres:5432/$$db?sslmode=disable"
 
-migrate: ## Aplica las migraciones pendientes (up); MIGRATE_DB=base para otra base
+# Tras migrar se vuelve a aplicar db/roles.sql (permisos de tablas nuevas) si la base es la de
+# desarrollo o cdda_test; en cualquier otra (las de usar y tirar de schema_test.sh) no.
+migrate: env-passwords ## Aplica las migraciones pendientes (up) y los permisos de los roles; MIGRATE_DB=base para otra base
 	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) up' _ "$(MIGRATE_DB_ARG)"
+	bash db/roles.sh --after-migrate "$(MIGRATE_DB_ARG)"
+
+test-db: env-passwords ## Crea la base de pruebas cdda_test si no existe (idempotente; propietario POSTGRES_USER)
+	printf '%s\n' "select format('create database %I', '$(TEST_DB_NAME)') where not exists (select from pg_database where datname = '$(TEST_DB_NAME)') \gexec" | $(COMPOSE) exec -T postgres sh -c 'psql -X -q -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d postgres'
+
+migrate-test: test-db ## Crea cdda_test si falta, le aplica las MISMAS migraciones y los permisos de los roles
+	$(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) up' _ "$(TEST_DB_NAME)"
+	bash db/roles.sh --after-migrate "$(TEST_DB_NAME)"
+
+roles: ## Roles cdda_gateway/cdda_engine con permisos minimos en cdda y cdda_test (idempotente; contrasenas en infra/.env, nunca se muestran)
+	bash db/roles.sh
+
+# ROLES_TEST_SELFCHECK=1 en la linea de comandos: el comprobador debe rechazar SQLSTATE y mensajes falsos.
+test-roles: migrate-test ## Prueba de permisos de los roles contra cdda_test (SQLSTATE exacto); make test-roles ROLES_TEST_SELFCHECK=1
+	bash db/tests/roles_test.sh $(if $(ROLES_TEST_SELFCHECK),--selfcheck)
 
 # Guardas de los objetivos destructivos (migrate-down, clean): CONFIRM=yes debe venir EXACTO y en
 # la LINEA DE COMANDOS de make; $(origin CONFIRM) descarta un CONFIRM exportado en el entorno.
@@ -58,10 +88,13 @@ endif
 # Bajo el make de MSYS2 las variables de entorno no llegan al bash de las recetas (ni exportadas en
 # la propia linea): la autoverificacion se pide en la LINEA DE COMANDOS de make y llega al script
 # como argumento: make test-schema SCHEMA_TEST_SELFCHECK=1
-test-schema: ## Prueba del esquema (pila arriba y migrada); make test-schema SCHEMA_TEST_SELFCHECK=1 para la autoverificacion
-	bash db/tests/schema_test.sh $(if $(SCHEMA_TEST_SELFCHECK),--selfcheck)
+# TEST_DB (solo en la linea de comandos; por defecto cdda_test): base sobre la que corre la prueba
+# del esquema; el script la valida (^[a-z][a-z0-9_]{0,62}$).
+TEST_DB_ARG = $(if $(filter command line,$(origin TEST_DB)),$(TEST_DB))
+test-schema: migrate-test ## Prueba del esquema contra cdda_test (TEST_DB=base para otra); make test-schema SCHEMA_TEST_SELFCHECK=1 para la autoverificacion
+	bash db/tests/schema_test.sh $(if $(SCHEMA_TEST_SELFCHECK),--selfcheck) $(if $(TEST_DB_ARG),--db "$(TEST_DB_ARG)")
 
-test: ## Pruebas Go del gateway (go test -p 1 ./... contra el postgres/redis de compose)
+test: migrate-test ## Pruebas Go del gateway contra cdda_test (rol cdda_gateway + conexion de fixtures del propietario)
 	$(COMPOSE) --profile test run --rm --build gateway-test
 
 e2e: ## Recorrido de extremo a extremo con curl (pila arriba y migrada; 18 peticiones, usuario e2e_ nuevo)
@@ -75,8 +108,10 @@ vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (deter
 	$(COMPOSE) --profile test run --rm -T --no-deps gateway-test sh -c 'go test -count=1 ./internal/ticket -run TestVectorsFileUpToDate -update >/dev/null && cat testdata/ticket_vectors.json' > gateway/testdata/ticket_vectors.json.tmp
 	mv gateway/testdata/ticket_vectors.json.tmp gateway/testdata/ticket_vectors.json
 
-seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto
-	@bash db/seed.sh "$$ENGINE_ADDRESS"
+# SEED_DB (solo en la linea de comandos; por defecto POSTGRES_DB): base a sembrar; seed.sh la valida.
+SEED_DB_ARG = $(if $(filter command line,$(origin SEED_DB)),$(SEED_DB))
+seed: ## Fija engine_address de 'valle-muerto': make seed ENGINE_ADDRESS=host:puerto [SEED_DB=base]
+	@bash db/seed.sh "$$ENGINE_ADDRESS" "$(SEED_DB_ARG)"
 
 clean: ## BORRA los volumenes; exige CONFIRM=yes exacto en la linea de comandos (make clean CONFIRM=yes)
 ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
