@@ -862,6 +862,18 @@ void run_extra_cases( const std::string &secret, int64_t now, selftest_counts &c
             ++counts.fail;
             ticket_line( "FAIL extra_signature_flip_setup: la firma válida no decodifica a 32 bytes" );
         } else {
+            // Signature length malleability: the VALID 32-byte MAC with bytes
+            // added or removed (canonical encoding: b64url_encode leaves the
+            // unused bits at zero) must be bad_signature; only the length rule
+            // rejects the longer ones. Control: the exact 32 bytes give ok.
+            run( "signature_valid_mac_reencoded_control", secret,
+                 valid_p64 + "." + b64url_encode( mac ), now, "ok" );
+            run( "signature_valid_mac_plus_one_byte", secret,
+                 valid_p64 + "." + b64url_encode( mac + std::string( 1, '\0' ) ), now, "bad_signature" );
+            run( "signature_valid_mac_plus_three_bytes", secret,
+                 valid_p64 + "." + b64url_encode( mac + "\x01\x02\x03" ), now, "bad_signature" );
+            run( "signature_valid_mac_minus_one_byte", secret,
+                 valid_p64 + "." + b64url_encode( mac.substr( 0, sig_len - 1 ) ), now, "bad_signature" );
             const size_t flip_at[] = { 0, 16, 31 };
             for( const size_t i : flip_at ) {
                 std::string b = mac;
