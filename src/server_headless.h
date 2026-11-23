@@ -171,6 +171,16 @@ avatar *add_extra_avatar( const std::string &name, std::string &err );
 // terminated. `user_dir` is unused (no files are written). A watchdog ends
 // the process if a step hangs. Returns 0 on PASS.
 int run_db_selftest( const std::string &user_dir );
+
+// Ticket gate (--ticket-selftest; only in a -DDB=ON build, defined in
+// server_ticket.cpp). Does NOT boot the engine and needs no database or
+// network. Loads the gateway's vectors file (`vectors_path`, normally
+// infra/gateway/testdata/ticket_vectors.json; at least 55 cases), runs
+// verify_ticket() on every case and requires the exact `expect` (and the
+// payload of the ok cases), then runs extra engine-side cases. Prints
+// "OK <case>" / "FAIL <case>: ..." and "RESULT: PASS|FAIL"; a watchdog ends
+// the process if it hangs. Returns 0 on PASS.
+int run_ticket_selftest( const std::string &vectors_path );
 #endif
 
 // Building blocks of the new-world bootstrap, shared with server_zone.

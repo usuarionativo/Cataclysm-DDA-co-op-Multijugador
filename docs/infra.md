@@ -289,9 +289,9 @@ El servidor dedicado (`cataclysm-server`) habla con PostgreSQL por `libpq` desde
 ### Opción CMake `DB`
 
 - `DB` está **apagada por defecto**. `-DDB=ON` exige `-DNET=ON` (si no, CMake se para con «DB=ON requires NET=ON»).
-- Afecta **solo** al objetivo `cataclysm-server`: añade `src/server_db.cpp` a sus fuentes, la definición `CATA_SERVER_DB` y las bibliotecas `libpq` y `OpenSSL::Crypto`, todo `PRIVATE`. No hay ninguna definición global: la biblioteca de objetos del motor (`cataclysm-common`) y el cliente (`cataclysm`) no se recompilan ni enlazan `libpq`. `server_db.cpp` está excluido de las fuentes del motor aunque el `GLOB` de `src/*.cpp` lo encuentre.
-- `libpq` se busca con `pkg-config libpq` (el paquete de MSYS2 trae `libpq.pc`) y `find_path`/`find_library`, también en `$MSYSTEM_PREFIX` y `C:/msys64/ucrt64`. El motor se enlaza en estático (`DYNAMIC_LINKING=OFF`, `-static`), pero `libpq` se enlaza con su **biblioteca de importación** (`libpq.dll.a`), así que **`cataclysm-server.exe` con `DB=ON` necesita `libpq.dll`** (y las DLL de las que depende: OpenSSL, libintl…) al ejecutarse: están en `C:\msys64\ucrt64\bin`, que debe estar en el `PATH` (en la shell de MSYS2 UCRT64 ya lo está). Motivo: la `libpq.a` estática de MSYS2 trae su propia emulación de pthreads (`pthread-win32.c`), que choca con winpthread (`std::thread`) al enlazar («multiple definition of `pthread_mutex_lock`»); además su lista estática de `libpq.pc` está incompleta (faltan `pgcommon_shlib` y `libiconv`) y pondría un `-lzstd` del sistema delante del `zstd` propio del motor (`src/third-party`). `OpenSSL::Crypto` sí va en estático (`libcrypto.a`); lo usará la verificación del ticket (Task 6).
-- Con `DB=OFF`, `--db-selftest` no existe (el servidor lo rechaza como argumento desconocido, código 2) y el binario no contiene `libpq`.
+- Afecta **solo** al objetivo `cataclysm-server`: añade `src/server_db.cpp` y `src/server_ticket.cpp` a sus fuentes, la definición `CATA_SERVER_DB` y las bibliotecas `libpq` y `OpenSSL::Crypto`, todo `PRIVATE`. No hay ninguna definición global: la biblioteca de objetos del motor (`cataclysm-common`) y el cliente (`cataclysm`) no se recompilan ni enlazan `libpq`. `server_db.cpp` y `server_ticket.cpp` están excluidos de las fuentes del motor aunque el `GLOB` de `src/*.cpp` los encuentre.
+- `libpq` se busca con `pkg-config libpq` (el paquete de MSYS2 trae `libpq.pc`) y `find_path`/`find_library`, también en `$MSYSTEM_PREFIX` y `C:/msys64/ucrt64`. El motor se enlaza en estático (`DYNAMIC_LINKING=OFF`, `-static`), pero `libpq` se enlaza con su **biblioteca de importación** (`libpq.dll.a`), así que **`cataclysm-server.exe` con `DB=ON` necesita `libpq.dll`** (y las DLL de las que depende: OpenSSL, libintl…) al ejecutarse: están en `C:\msys64\ucrt64\bin`, que debe estar en el `PATH` (en la shell de MSYS2 UCRT64 ya lo está). Motivo: la `libpq.a` estática de MSYS2 trae su propia emulación de pthreads (`pthread-win32.c`), que choca con winpthread (`std::thread`) al enlazar («multiple definition of `pthread_mutex_lock`»); además su lista estática de `libpq.pc` está incompleta (faltan `pgcommon_shlib` y `libiconv`) y pondría un `-lzstd` del sistema delante del `zstd` propio del motor (`src/third-party`). `OpenSSL::Crypto` sí va en estático (`libcrypto.a`); lo usa la verificación del ticket (`server_ticket`). `libpq.dll` lleva su propia copia de OpenSSL: nunca se pasan objetos de OpenSSL a través de esa frontera.
+- Con `DB=OFF`, `--db-selftest` y `--ticket-selftest` no existen (el servidor los rechaza como argumentos desconocidos, código 2) y el binario no contiene `libpq` ni OpenSSL.
 
 Paquetes (MSYS2 UCRT64), una vez:
 
@@ -323,7 +323,7 @@ Activar `DB` en un directorio ya compilado solo recompila los objetos propios de
 
 ### `--db-selftest` y `infra/engine-env.sh`
 
-El servidor lee `DATABASE_URL` (y, desde la Task 6, `TICKET_SECRET`) **del entorno**, nunca de la línea de comandos. `infra/engine-env.sh` construye la cadena del rol del motor desde `infra/.env` y ejecuta **un** comando hijo con ella en su entorno, sin imprimirla:
+El servidor lee `DATABASE_URL` (y `TICKET_SECRET`, con `read_ticket_secret_from_env`; el servidor con `--db` lo usará desde la Task 10) **del entorno**, nunca de la línea de comandos. `infra/engine-env.sh` construye la cadena del rol del motor desde `infra/.env` y ejecuta **un** comando hijo con ella en su entorno, sin imprimirla:
 
 ```sh
 bash infra/engine-env.sh --db cdda_test -- ./build-client/src/cataclysm-server.exe --db-selftest
@@ -349,6 +349,30 @@ bash infra/engine-env.sh --db cdda_test --port 1 -- ./build-client/src/cataclysm
 10. reconexión: una **segunda** conexión del mismo rol termina el backend de la primera (`pg_terminate_backend`, permitido sobre los backends del propio rol); `ping` falla, `ensure_connected` reconecta con otro backend y conserva `statement_timeout`; una segunda caída inmediata con un intervalo de 60 s se niega al instante («reconexión aplazada …», sin intentarlo) y con intervalo 0 vuelve a conectar.
 
 Con la base inalcanzable (por ejemplo `--port 1`) el paso 1 falla en unos 2 s (Windows reintenta la conexión rechazada antes de rendirse) con «no conecta: connection to server at "127.0.0.1", port 1 failed: …» y `RESULT: FAIL`, sin la cadena ni la contraseña.
+
+### Verificación del ticket en el motor (`server_ticket`)
+
+`src/server_ticket.h/.cpp` (solo en `cataclysm-server` con `DB=ON`; excluido del `GLOB` del motor como `server_db.cpp`) es la réplica en C++ de `ticket.Verify` del gateway. **Imita el contrato de Go** (sección «Ticket de entrada» de arriba) y su oráculo es `infra/gateway/testdata/ticket_vectors.json`, que el motor **consume sin cambios** (nunca se edita a mano: lo genera Go).
+
+- `ticket_error verify_ticket(secret, ticket, now_unix, want_world, ticket_payload &out)` devuelve `ticket_error::ok`, `malformed`, `bad_signature`, `expired` o `wrong_world` (`ticket_error_name()` da los mismos nombres cortos que `ticket.Reason` y que el campo `expect` de los vectores). `ticket_payload` = `acc`, `wld`, `chr` (`std::optional`, vacío si es `null`) y `exp` (`int64_t`). Con cualquier error `out` queda vacío.
+- Orden y estrictitud, idénticos a Go: (1) longitud 1..1024 bytes (lo primero, antes de recorrer la cadena), exactamente un `.`, ambas partes no vacías y solo `[A-Za-z0-9_-]` → `malformed`; (2) secreto vacío, firma que no decodifica en base64url estricto o que no da 32 bytes, o distinta (`CRYPTO_memcmp`, tiempo constante) de `HMAC-SHA256(secret, payload_b64)` calculado con `HMAC()`/`EVP_sha256()` de OpenSSL **sobre el texto `payload_b64` recibido** → `bad_signature`; (3) solo entonces se decodifica el payload (base64url estricto) y se comprueba la gramática exacta con un analizador escrito a mano (equivalente a la expresión anclada de arriba; `exp` se acumula en `uint64_t` con 19 dígitos como máximo y se compara con `INT64_MAX`: nunca pasa por `double`) → `malformed`; (4) `now_unix >= exp` → `expired`; (5) `wld != want_world` (bytes exactos) → `wrong_world`.
+- Base64url estricto propio: rechaza `=`, espacios, saltos de línea, `+` y `/`, longitud `% 4 == 1` y bits sobrantes del último carácter distintos de cero (como `base64.RawURLEncoding.Strict()` de Go).
+- **El motor no debe añadir un `exp` máximo propio** (ni un margen): un `exp` lejano con firma válida se acepta por diseño (`valid_exp_int64_max`); la vida de 60 s es la política con la que el gateway emite. Un tope en el motor rompería la conformidad con los vectores.
+- `read_ticket_secret_from_env(&err)`: lee `TICKET_SECRET` del entorno (los bytes tal cual, como el gateway) y lo devuelve si tiene al menos 32 bytes; si falta o es más corta devuelve una cadena vacía y un mensaje que nombra la variable **sin mostrar su valor**. El secreto nunca se registra ni aparece en un error. Lo usará el servidor con `--db` (Task 10); el autotest no lo usa (usa el secreto **solo de prueba** del archivo de vectores).
+- Sin estado global; seguro para llamarlo desde varios hilos a la vez.
+
+Autotest (no arranca el motor, no necesita base de datos ni red; menos de un segundo):
+
+```sh
+export PATH=/c/msys64/ucrt64/bin:$PATH    # DLL de libpq/OpenSSL del binario DB=ON
+./build-client/src/cataclysm-server.exe --ticket-selftest                       # desde la raíz del repo
+./build-client/src/cataclysm-server.exe --ticket-selftest --vectors /ruta/absoluta/ticket_vectors.json
+```
+
+- Carga el archivo con el lector JSON del motor (`TextJsonIn`/`TextJsonObject`; `exp` y `now` se leen como `int64_t` exactos), comprueba `format` = `cdda-join-ticket-v1`, `max_ticket_bytes` = 1024 y que `expect_values` solo trae nombres conocidos, ejecuta **todos** los casos con el `now` y el `secret` del archivo y exige el `expect` exacto y, en los casos `ok`, el `payload` exacto (incluido `exp` = `9223372036854775807`). Imprime `OK <caso>` o `FAIL <caso>: esperado X, obtenido Y` por caso y un recuento final.
+- Falla si el archivo no se puede leer, trae menos de 55 casos, un nombre repetido o un `expect` desconocido.
+- Casos propios del motor (prefijo `extra_`): el firmador de prueba coincide con el verificador (`ok` con `chr` y con `chr` null + `exp` int64 máximo), ticket válido rellenado hasta 1025 bytes, 1 MiB sin punto (1000 veces, debe ser casi instantáneo), NUL incrustado (dentro del payload y justo detrás de un ticket válido: no se trunca como una cadena C), `exp` negativo (`malformed`), `exp` = 0 y `exp` = `now` (`expired`), `exp` = `now` + 1 (`ok`), secreto vacío (`bad_signature` con un ticket bien formado, como Go; `malformed` si la estructura ya falla), ticket vacío, `.` y `..`, firma válida sobre un payload fuera de la gramática (`malformed`: firma antes que gramática), firma mala sobre basura o sobre un payload indecodificable (`bad_signature`: el payload no se mira antes de la firma), firma de 31/33 bytes, caducado y de otro mundo (`expired`), solo de otro mundo, clave `exp` repetida y un byte tras la llave final. En todos los errores se comprueba además que `out` quedó vacío.
+- Termina con `RESULT: PASS` (código 0) o `RESULT: FAIL` (código 1); un temporizador de seguridad de 60 s aborta con `RESULT: FAIL` (código 3) si algo se cuelga.
 
 ## Mundo por defecto
 

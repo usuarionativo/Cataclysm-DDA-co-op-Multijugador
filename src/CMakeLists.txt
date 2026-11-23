@@ -44,10 +44,12 @@ set(NET_CLIENT_SOURCES
 
 set(NET_SOURCES ${NET_SERVER_SOURCES} ${NET_CLIENT_SOURCES})
 
-# PostgreSQL module of the dedicated server (-DDB=ON): it includes libpq-fe.h,
-# so it never goes into the engine object library; only cataclysm-server
-# compiles it, and only with DB=ON.
-set(SERVER_DB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/server_db.cpp)
+# PostgreSQL and join-ticket modules of the dedicated server (-DDB=ON): they
+# include libpq-fe.h / OpenSSL headers, so they never go into the engine
+# object library; only cataclysm-server compiles them, and only with DB=ON.
+set(SERVER_DB_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_db.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_ticket.cpp)
 
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP})
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${NET_SOURCES})

@@ -158,6 +158,12 @@ static void print_usage( const char *prog ) {
     printf( "  --db-selftest       PostgreSQL gate (DB=ON build; does not boot the engine): reads\n"
             "                      DATABASE_URL from the environment (never printed), checks the\n"
             "                      engine role's access, timeouts and reconnection, and exits\n" );
+    printf( "  --ticket-selftest [--vectors PATH]\n"
+            "                      Join-ticket gate (DB=ON build; no engine boot, no database,\n"
+            "                      no network): runs every case of the gateway's vectors file\n"
+            "                      (default: infra/gateway/testdata/ticket_vectors.json, relative\n"
+            "                      to the repo root; an absolute PATH is accepted) and extra\n"
+            "                      engine-side cases, and exits\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
@@ -226,6 +232,8 @@ int main( int argc, char *argv[] ) {
     bool avatars_selftest = false;
 #if defined(CATA_SERVER_DB)
     bool db_selftest = false;
+    bool ticket_selftest = false;
+    std::string vectors_path = "infra/gateway/testdata/ticket_vectors.json";
 #endif
     int expect_turn = 0;
     std::string expect_marker;
@@ -277,6 +285,10 @@ int main( int argc, char *argv[] ) {
 #if defined(CATA_SERVER_DB)
         } else if( std::strcmp( argv[i], "--db-selftest" ) == 0 ) {
             db_selftest = true;
+        } else if( std::strcmp( argv[i], "--ticket-selftest" ) == 0 ) {
+            ticket_selftest = true;
+        } else if( std::strcmp( argv[i], "--vectors" ) == 0 && i + 1 < argc ) {
+            vectors_path = argv[++i];
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -314,6 +326,13 @@ int main( int argc, char *argv[] ) {
     if( db_selftest ) {
         // No engine boot: only libpq. Same exit path as the other selftests.
         const int rc = server_headless::run_db_selftest( user_dir );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+    if( ticket_selftest ) {
+        // No engine boot, no database, no network: only the verifier and
+        // the engine's JSON reader. Same exit path as the other selftests.
+        const int rc = server_headless::run_ticket_selftest( vectors_path );
         std::fflush( nullptr );
         std::_Exit( rc );
     }
