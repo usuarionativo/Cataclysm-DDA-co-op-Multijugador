@@ -376,7 +376,7 @@ export PATH=/c/msys64/ucrt64/bin:$PATH    # DLL de libpq/OpenSSL del binario DB=
 
 ### Prueba de `jsonb` con un personaje real (`--character-jsonb-spike`, `make engine-spike`)
 
-Puerta de la Task 7 de I3: decide cómo se guarda `characters.data` (resultado: **`jsonb`**). Hallazgos completos, cifras y lo que deben hacer las Tasks 8-10 en [`docs/superpowers/specs/2026-11-22-infra-i3-jsonb-spike.md`](superpowers/specs/2026-11-22-infra-i3-jsonb-spike.md).
+Puerta de la Task 7 de I3: decide cómo se guarda `characters.data` (resultado: **`jsonb`**, con condiciones: sanear NUL/UTF-8 del texto del jugador, sello `savegame_version` en columna propia, carga en el hilo del tick). Hallazgos completos, cifras, alcance y lo que deben hacer las Tasks 8-10 en [`docs/superpowers/specs/2026-11-22-infra-i3-jsonb-spike.md`](superpowers/specs/2026-11-22-infra-i3-jsonb-spike.md).
 
 ```sh
 export PATH=$PATH:/c/msys64/usr/bin                 # make de MSYS2 al final del PATH
@@ -386,6 +386,7 @@ make -C infra engine-spike SPIKE_SABOTAGE=truncate  # sabotaje: debe terminar en
 
 - Necesita `build-client/src/cataclysm-server.exe` compilado con `DB=ON`, la pila arriba y `cdda_test` migrada (`make migrate-test`). Se ejecuta desde la raíz del repo (el motor necesita `data/`).
 - `infra/engine-spike.sh` crea como propietario (psql dentro del contenedor) una cuenta desechable `spike_<hex>`, pasa su id y el de `valle-muerto` al servidor solo por el entorno del hijo (`SPIKE_ACCOUNT_ID`, `SPIKE_WORLD_ID`), lanza el servidor con `infra/engine-env.sh --db cdda_test` (rol `cdda_engine`) y un `--user-dir` nuevo `.spike-user-<hex>/`, y al salir (también con Ctrl+C) borra los personajes de la cuenta, la cuenta y el directorio y comprueba que no queda nada (`limpieza OK: characters=0/0 accounts=0`).
+- Al empezar barre las cuentas obsoletas de ejecuciones matadas (`username like 'spike\_%' escape '\'`) y sus personajes, **solo en `cdda_test`**, e informa de cuántas filas borró. `bash infra/engine-spike.sh --sweep-only` hace solo ese barrido (sin arrancar el motor).
 - Escribe en la tabla **real** `characters` de `cdda_test` (Ruling 11), nunca en `cdda`. No imprime secretos.
 
 ## Mundo por defecto

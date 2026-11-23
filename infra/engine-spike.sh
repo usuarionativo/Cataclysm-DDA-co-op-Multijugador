@@ -7,6 +7,10 @@
 #   make -C infra engine-spike                          (MSYS2: make al final del PATH)
 #   make -C infra engine-spike SPIKE_SABOTAGE=truncate  (sabotaje: la ejecucion debe dar FAIL)
 #   bash infra/engine-spike.sh [--sabotage truncate|drop-skills]
+#   bash infra/engine-spike.sh --sweep-only             (solo el barrido de obsoletas; sin motor)
+#
+# Al empezar BARRE las cuentas spike_* (y sus personajes) que dejara una ejecucion matada sin
+# pasar por el trap (SIGKILL); solo en cdda_test, con '_' escapado en el LIKE.
 #
 # El rol del motor no puede insertar cuentas: este script, como PROPIETARIO (psql dentro del
 # contenedor cdda-infra-postgres-1 por su socket local; ninguna credencial sale del contenedor),
@@ -33,12 +37,16 @@ say() { echo "[engine-spike] $*"; }
 die() { echo "[engine-spike] ERROR: $*" >&2; exit 2; }
 
 sabotage=""
+sweep_only=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --sabotage) [ $# -ge 2 ] || die "falta el valor de --sabotage"; sabotage="$2"; shift 2 ;;
-    *) die "argumento desconocido: $1 (uso: bash infra/engine-spike.sh [--sabotage truncate|drop-skills])" ;;
+    --sweep-only) sweep_only=1; shift ;;
+    *) die "argumento desconocido: $1 (uso: bash infra/engine-spike.sh [--sabotage truncate|drop-skills] [--sweep-only])" ;;
   esac
 done
+# El barrido y la cuenta desechable solo se permiten en la base de PRUEBAS.
+[ "$DB" = "cdda_test" ] || die "este script solo trabaja sobre cdda_test (DB=$DB)"
 case "$sabotage" in
   ""|truncate|drop-skills) ;;
   *) die "sabotaje desconocido: $sabotage (truncate o drop-skills)" ;;
@@ -54,6 +62,25 @@ psql_owner() { # psql_owner "<sql>" [var=valor ...] -> salida -tA
   printf '%s\n' "$sql" | docker exec -i "$CONTAINER" sh -c \
     'db="$1"; shift; psql -X -q -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$db" "$@"' \
     _ "$DB" "${vars[@]}" 2>&1 | tr -d '\r'
+}
+
+# Barrido de cuentas obsoletas: una ejecucion matada con SIGKILL (o un corte de luz) no pasa por
+# el trap y deja su cuenta spike_<hex> y sus personajes. Al empezar se borran TODAS las cuentas
+# cuyo nombre empieza literalmente por "spike_" ('_' escapado: no es comodin de LIKE) y sus
+# personajes, solo en cdda_test (comprobado tambien con current_database()). Informa del recuento.
+sweep_stale() {
+  local out db_now
+  db_now="$(psql_owner "select current_database();")"
+  [ "$db_now" = "cdda_test" ] || die "barrido: la base conectada es '$db_now', no cdda_test; no se toca nada"
+  # Dos sentencias en una transaccion (characters.account_id es ON DELETE RESTRICT: primero los
+  # personajes); cada una imprime su recuento en una linea.
+  out="$(psql_owner "begin;
+with c as (delete from characters where account_id in (select id from accounts where username like 'spike\_%' escape '\') returning 1) select count(*) from c;
+with a as (delete from accounts where username like 'spike\_%' escape '\' returning 1) select count(*) from a;
+commit;")"
+  out="${out//$'\n'/ }"
+  [[ "$out" =~ ^[0-9]+\ [0-9]+$ ]] || die "barrido fallido: $out"
+  say "INFO barrido de cuentas obsoletas spike_*: personajes=${out% *} cuentas=${out#* }"
 }
 
 SPIKE_USER="spike_$(randhex 8)"       # 22 caracteres: cumple ^[a-z0-9_]{3,32}$
@@ -89,8 +116,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-[ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
 docker exec "$CONTAINER" true >/dev/null 2>&1 || die "el contenedor $CONTAINER no responde (make -C infra up)"
+if [ "$sweep_only" = "1" ]; then
+  CLEANED=1          # nada propio que limpiar: no se crea cuenta ni user-dir
+  trap - EXIT INT TERM
+  sweep_stale
+  exit 0
+fi
+[ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+sweep_stale
 
 wld="$(psql_owner "select id from worlds where slug = :'s';" "s=$WORLD_SLUG")"
 [[ "$wld" =~ $UUID_RE ]] || die "no se encuentra el mundo $WORLD_SLUG en $DB (make -C infra migrate-test): $wld"
