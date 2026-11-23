@@ -166,14 +166,22 @@ func cleanupContaining(t *testing.T, db *pgxpool.Pool, token string) {
 	})
 }
 
-func countRows(t *testing.T, db *pgxpool.Pool, table string) int {
+// countTokenRows cuenta solo las filas de la prueba: cuentas cuyo usuario contiene
+// token y filas de audit_log cuyo actor o payload lo contienen (sin distinguir
+// mayúsculas, sin comodines de LIKE). Lo usa la conexión de fixtures (el gateway no
+// puede leer audit_log).
+func countTokenRows(t *testing.T, db *pgxpool.Pool, token string) (accounts, audit int) {
 	t.Helper()
-	var n int
-	// table es una constante de la prueba, nunca una entrada externa.
-	if err := db.QueryRow(context.Background(), "select count(*) from "+table).Scan(&n); err != nil {
-		t.Fatalf("count %s: %v", table, err)
+	ctx := context.Background()
+	if err := db.QueryRow(ctx, `select count(*) from accounts where strpos(lower(username), lower($1)) > 0`, token).Scan(&accounts); err != nil {
+		t.Fatalf("count accounts: %v", err)
 	}
-	return n
+	if err := db.QueryRow(ctx,
+		`select count(*) from audit_log where strpos(lower(actor), lower($1)) > 0 or strpos(lower(payload::text), lower($1)) > 0`,
+		token).Scan(&audit); err != nil {
+		t.Fatalf("count audit_log: %v", err)
+	}
+	return accounts, audit
 }
 
 // countingStore envuelve un Store y cuenta TODAS las llamadas (para afirmar
@@ -289,8 +297,10 @@ func TestRegisterInvalidInputs(t *testing.T) {
 	okName := "t5inv_" + token // válido: si alguna petición se colara, se borra igual
 	cleanupContaining(t, db, token)
 
-	accountsBefore := countRows(t, db, "accounts")
-	auditBefore := countRows(t, db, "audit_log")
+	// Conteos acotados a las filas que llevan el token de ESTA prueba (todos los
+	// usuarios válidos de la tabla lo contienen): una escritura ajena durante la
+	// ejecución (otro paquete de pruebas, el e2e) no puede volverla inestable.
+	accountsBefore, auditBefore := countTokenRows(t, db, token)
 
 	big := strings.Repeat("a", 5000)
 	validObj := registerBody(t, okName, "contraseña valida")
@@ -378,11 +388,54 @@ func TestRegisterInvalidInputs(t *testing.T) {
 	if n := st.calls.Load(); n != 0 {
 		t.Fatalf("las peticiones inválidas hicieron %d llamadas al store; se esperaban 0", n)
 	}
-	if a := countRows(t, db, "accounts"); a != accountsBefore {
-		t.Fatalf("accounts: %d filas antes, %d después", accountsBefore, a)
+	accountsAfter, auditAfter := countTokenRows(t, db, token)
+	if accountsAfter != accountsBefore {
+		t.Fatalf("accounts con el token: %d filas antes, %d después", accountsBefore, accountsAfter)
 	}
-	if a := countRows(t, db, "audit_log"); a != auditBefore {
-		t.Fatalf("audit_log: %d filas antes, %d después", auditBefore, a)
+	if auditAfter != auditBefore {
+		t.Fatalf("audit_log con el token: %d filas antes, %d después", auditBefore, auditAfter)
+	}
+}
+
+// El conteo acotado de TestRegisterInvalidInputs ignora las filas ajenas (otra cuenta
+// creada a la vez no lo mueve) y sí ve las que llevan el token (en el usuario, en el
+// actor o en el payload de auditoría), sin distinguir mayúsculas.
+func TestRegisterInvalidInputsScopedCounts(t *testing.T) {
+	_, db := realDB(t)
+	ctx := context.Background()
+	token := randHex(t, 6)
+	other := randHex(t, 6)
+	cleanupContaining(t, db, token)
+	cleanupContaining(t, db, other)
+	a0, l0 := countTokenRows(t, db, token)
+	if a0 != 0 || l0 != 0 {
+		t.Fatalf("token nuevo con filas previas: %d cuentas, %d auditoría", a0, l0)
+	}
+	// Escrituras ajenas: no cuentan.
+	if _, err := db.Exec(ctx, `insert into accounts (username, password_hash) values ($1, 'x')`, "ajena_"+other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `insert into audit_log (actor, event_type) values ($1, 'register')`, "ajena_"+other); err != nil {
+		t.Fatal(err)
+	}
+	if a, l := countTokenRows(t, db, token); a != 0 || l != 0 {
+		t.Fatalf("filas ajenas contadas: %d cuentas, %d auditoría", a, l)
+	}
+	// Filas con el token: sí cuentan (usuario en mayúsculas; actor; payload).
+	if _, err := db.Exec(ctx, `insert into accounts (username, password_hash) values ($1, 'x')`, "PROPIA_"+strings.ToUpper(token)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `insert into audit_log (actor, event_type) values ($1, 'register')`, "propia_"+token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `insert into audit_log (actor, event_type, payload) values ('invalid', 'login_fail', jsonb_build_object('u', $1::text))`, "x_"+token); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(context.Background(), `delete from audit_log where strpos(payload::text, $1) > 0`, token)
+	})
+	if a, l := countTokenRows(t, db, token); a != 1 || l != 2 {
+		t.Fatalf("filas con el token: %d cuentas, %d auditoría; se esperaban 1 y 2", a, l)
 	}
 }
 

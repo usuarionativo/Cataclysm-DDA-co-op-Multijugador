@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -296,6 +297,49 @@ func TestRedisDownReturns503(t *testing.T) {
 		assertCode(t, serve(s, reqFrom(http.MethodGet, "/healthz", "", "192.0.2.6:1")), http.StatusOK, `{"status":"ok"}`)
 		if rec := serve(s, reqFrom(http.MethodPost, "/v1/register", registerBody(t, "nuevo_x", "clave larga"), "192.0.2.6:1")); rec.Code != http.StatusCreated {
 			t.Fatalf("register con el límite de login caído: %d %q", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+// failingLimiter: el limitador siempre falla (Redis caído), sin red.
+type failingLimiter struct{}
+
+func (failingLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+	return false, 0, errors.New("redis: conexión rechazada (detalle interno)")
+}
+
+// El 503 del limitador caído lleva Retry-After: 1, igual que el de la cola de argon2
+// (una sola política de reintento para el cliente), en los DOS puntos donde se
+// consulta: el límite global (toda ruta) y el de login. El cuerpo es el de siempre,
+// byte a byte.
+func TestLimiterUnavailableHasRetryAfter(t *testing.T) {
+	check := func(t *testing.T, what string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != bodyUnavailable {
+			t.Fatalf("%s: %d %q; se esperaba 503 %s", what, rec.Code, rec.Body.String(), bodyUnavailable)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Fatalf("%s: Content-Type = %q", what, ct)
+		}
+		if ra := rec.Header().Values("Retry-After"); len(ra) != 1 || ra[0] != "1" {
+			t.Fatalf("%s: Retry-After = %q; se esperaba exactamente \"1\"", what, ra)
+		}
+	}
+	t.Run("global", func(t *testing.T) {
+		s := newLimitedServer(t, &fakeStore{}, failingLimiter{})
+		check(t, "GET /healthz", serve(s, reqFrom(http.MethodGet, "/healthz", "", "192.0.2.60:1")))
+		check(t, "POST /v1/login", loginFrom(t, s, "192.0.2.60:1", "alguien", "clave larga"))
+		check(t, "GET /no-existe", serve(s, reqFrom(http.MethodGet, "/no-existe", "", "192.0.2.60:1")))
+	})
+	t.Run("login", func(t *testing.T) {
+		s := newLimitedServer(t, &fakeStore{}, keyRouter{global: allowAll{}, login: failingLimiter{}})
+		for _, user := range []string{"alguien", "Inválido!"} {
+			check(t, "login "+user, loginFrom(t, s, "192.0.2.61:1", user, "clave larga"))
+		}
+		// Con el global sano, /healthz no lleva Retry-After.
+		rec := serve(s, reqFrom(http.MethodGet, "/healthz", "", "192.0.2.61:1"))
+		if rec.Code != http.StatusOK || rec.Header().Get("Retry-After") != "" {
+			t.Fatalf("/healthz con el global sano: %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
 		}
 	})
 }

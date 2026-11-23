@@ -298,14 +298,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_token")
 		return
 	}
-	revoked, err := s.st.RevokeSession(ctx, sess.ID)
-	if err != nil {
+	// La propiedad se comprueba arriba y OTRA vez en el SQL (predicado account_id):
+	// ErrNotFound aquí = ya revocada (o carrera con otra revocación): 204 idempotente
+	// sin auditoría.
+	err := s.st.RevokeSession(ctx, sess.ID, accountID)
+	switch {
+	case err == nil:
+		s.audit(ctx, sess.Username, "logout", map[string]any{"account_id": accountID, "session_id": sess.ID})
+	case errors.Is(err, store.ErrNotFound):
+	default:
 		slog.Error("logout: no se pudo revocar la sesión", "account_id", accountID, "err", err)
 		writeError(w, http.StatusServiceUnavailable, "unavailable")
 		return
-	}
-	if revoked {
-		s.audit(ctx, sess.Username, "logout", map[string]any{"account_id": accountID, "session_id": sess.ID})
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)

@@ -74,6 +74,22 @@ func run() int {
 	}
 	defer st.Close()
 
+	// Purga horaria de sesiones caducadas (purge.go). Se detiene con la señal de
+	// apagado o al salir de run, y se espera a que termine ANTES de cerrar el pool
+	// (los defer corren en orden inverso: este va antes que st.Close).
+	purgeCtx, stopPurge := context.WithCancel(ctx)
+	purgeTicker := time.NewTicker(purgeInterval)
+	purgeDone := make(chan struct{})
+	go func() {
+		defer close(purgeDone)
+		purgeLoop(purgeCtx, st, time.Now, time.After(purgeFirstDelay), purgeTicker.C)
+	}()
+	defer func() {
+		stopPurge()
+		purgeTicker.Stop()
+		<-purgeDone
+	}()
+
 	rdb, err := newRedisClient(cfg.RedisURL)
 	if err != nil {
 		slog.Error("configuración inválida", "err", err)

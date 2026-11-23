@@ -212,13 +212,36 @@ func (s *Store) RotateSession(ctx context.Context, oldID, accountID string, newH
 	return id, nil
 }
 
-// RevokeSession revoca la sesión; true si estaba viva y esta llamada la revocó.
-func (s *Store) RevokeSession(ctx context.Context, sessionID string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `update sessions set revoked = true where id = $1 and not revoked`, sessionID)
+// RevokeSession revoca la sesión sessionID SOLO si pertenece a accountID y sigue
+// viva. La propiedad la impone el propio SQL (`and account_id = $2`): aunque el
+// código Go que llama se equivocara, la sesión de una cuenta nunca se revoca a
+// través de otra. nil si esta llamada la revocó; ErrNotFound si no existe, es de
+// otra cuenta o ya estaba revocada (el mismo error en los tres casos: sin oráculo).
+func (s *Store) RevokeSession(ctx context.Context, sessionID, accountID string) error {
+	tag, err := s.pool.Exec(ctx,
+		`update sessions set revoked = true where id = $1 and account_id = $2 and not revoked`, sessionID, accountID)
 	if err != nil {
-		return false, fmt.Errorf("store: revocar sesión: %w", err)
+		return fmt.Errorf("store: revocar sesión: %w", err)
 	}
-	return tag.RowsAffected() == 1, nil
+	if tag.RowsAffected() != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PurgeExpiredSessions borra las sesiones con expires_at < now (estricto: la que
+// caduca justo en now se conserva hasta la pasada siguiente) y devuelve cuántas
+// borró. Las revocadas que aún no han caducado se CONSERVAN: /v1/refresh las
+// necesita para detectar el reuso de un refresh rotado o cerrado hasta que caduca
+// (borrarlas antes convertiría un reuso en un simple «desconocido»). now lo pone el
+// llamador (reloj del gateway, inyectable en las pruebas). Usa el índice
+// sessions_expires_at_idx.
+func (s *Store) PurgeExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `delete from sessions where expires_at < $1`, now)
+	if err != nil {
+		return 0, fmt.Errorf("store: purgar sesiones: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RevokeAllSessions revoca todas las sesiones vivas de la cuenta y devuelve

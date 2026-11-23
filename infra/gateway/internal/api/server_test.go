@@ -145,16 +145,19 @@ func (f *fakeStore) RotateSession(ctx context.Context, oldID, accountID string, 
 	return "", store.ErrSessionRevoked
 }
 
-func (f *fakeStore) RevokeSession(ctx context.Context, sessionID string) (bool, error) {
+// RevokeSession imita el predicado SQL `where id = $1 and account_id = $2 and not
+// revoked`: una sesión de otra cuenta, inexistente o ya revocada da el mismo
+// store.ErrNotFound y no se toca.
+func (f *fakeStore) RevokeSession(ctx context.Context, sessionID, accountID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, s := range f.sessions {
-		if s.ID == sessionID && !s.Revoked {
+		if s.ID == sessionID && s.AccountID == accountID && !s.Revoked {
 			s.Revoked = true
-			return true, nil
+			return nil
 		}
 	}
-	return false, nil
+	return store.ErrNotFound
 }
 
 func (f *fakeStore) RevokeAllSessions(ctx context.Context, accountID string) (int64, error) {

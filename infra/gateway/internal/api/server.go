@@ -58,8 +58,10 @@ type Store interface {
 	// RotateSession revoca oldID y crea la sesión nueva en UNA transacción;
 	// store.ErrSessionRevoked si oldID ya estaba revocada (otro la rotó antes).
 	RotateSession(ctx context.Context, oldID, accountID string, newHash [32]byte, expires time.Time, ip, ua string) (string, error)
-	// RevokeSession revoca una sesión; true si esta llamada la revocó.
-	RevokeSession(ctx context.Context, sessionID string) (bool, error)
+	// RevokeSession revoca la sesión SOLO si es de accountID y está viva (predicado
+	// en el SQL); nil si esta llamada la revocó, store.ErrNotFound si no existe, es
+	// de otra cuenta o ya estaba revocada (sin distinguir).
+	RevokeSession(ctx context.Context, sessionID, accountID string) error
 	// RevokeAllSessions revoca todas las sesiones vivas de la cuenta y devuelve cuántas.
 	RevokeAllSessions(ctx context.Context, accountID string) (int64, error)
 
@@ -140,12 +142,15 @@ func retryAfterSeconds(d, window time.Duration) int {
 // allowRequest consulta el limitador. Si la petición cabe devuelve true; si
 // no, responde 429 {"error":"rate_limited"} con Retry-After (mismo cuerpo y
 // cabeceras sea cual sea la clave: no es un oráculo de cuentas) o, si el
-// limitador falla (Redis caído o lento), 503 {"error":"unavailable"}: el
-// límite falla CERRADO, nunca se omite.
+// limitador falla (Redis caído o lento), 503 {"error":"unavailable"} con
+// Retry-After: 1 (la misma política que el 503 de la cola de argon2): el límite
+// falla CERRADO, nunca se omite. Vale para los dos puntos que lo llaman (límite
+// global y límite de login).
 func (s *Server) allowRequest(w http.ResponseWriter, r *http.Request, key string, limit int) bool {
 	ok, retry, err := s.rl.Allow(r.Context(), key, limit, rateWindow)
 	if err != nil {
 		slog.Warn("límite de peticiones: el limitador falló; se responde 503", "err", err)
+		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "unavailable")
 		return false
 	}

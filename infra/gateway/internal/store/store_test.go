@@ -401,21 +401,106 @@ func TestRevokeSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ok, err := st.RevokeSession(ctx, id)
-	if err != nil || !ok {
-		t.Fatalf("primera revocación: %v, %v; se esperaba true", ok, err)
+	if err := st.RevokeSession(ctx, id, acc); err != nil {
+		t.Fatalf("primera revocación: %v; se esperaba nil", err)
 	}
-	ok, err = st.RevokeSession(ctx, id)
-	if err != nil || ok {
-		t.Fatalf("segunda revocación: %v, %v; se esperaba false (ya revocada)", ok, err)
+	if err := st.RevokeSession(ctx, id, acc); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("segunda revocación: %v; se esperaba ErrNotFound (ya revocada)", err)
 	}
 	s, err := st.SessionByHash(ctx, h)
 	if err != nil || !s.Revoked {
 		t.Fatalf("sesión tras revocar: %+v, %v", s, err)
 	}
-	// Un uuid inexistente no es error: simplemente no revoca nada.
-	if ok, err := st.RevokeSession(ctx, "00000000-0000-4000-8000-00000000dead"); err != nil || ok {
-		t.Fatalf("uuid inexistente: %v, %v", ok, err)
+	// Un uuid inexistente: ErrNotFound, no revoca nada.
+	if err := st.RevokeSession(ctx, "00000000-0000-4000-8000-00000000dead", acc); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uuid inexistente: %v; se esperaba ErrNotFound", err)
+	}
+}
+
+// La propiedad la impone el SQL (`where id = $1 and account_id = $2`), no solo el
+// código Go del logout: la cuenta B no puede revocar la sesión de A aunque conozca su
+// id, y recibe EXACTAMENTE el mismo error que con un id inexistente (sin oráculo).
+// La sesión de A sigue viva; A sí puede revocarla.
+func TestRevokeSessionRequiresOwner(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	accA := sessionAccount(t, st, "sra_")
+	accB := sessionAccount(t, st, "srb_")
+	hA := randHash(t)
+	idA, err := st.CreateSession(ctx, accA, hA, sessNow.Add(time.Hour), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errB := st.RevokeSession(ctx, idA, accB)
+	errUnknown := st.RevokeSession(ctx, "00000000-0000-4000-8000-00000000beef", accB)
+	if !errors.Is(errB, ErrNotFound) || !errors.Is(errUnknown, ErrNotFound) || errB.Error() != errUnknown.Error() {
+		t.Fatalf("B revoca la sesión de A: err = %v; id inexistente: err = %v; se esperaba el mismo ErrNotFound", errB, errUnknown)
+	}
+	if s, err := st.SessionByHash(ctx, hA); err != nil || s.Revoked {
+		t.Fatalf("la cuenta B revocó la sesión de A: %+v, %v", s, err)
+	}
+	if err := st.RevokeSession(ctx, idA, accA); err != nil {
+		t.Fatalf("A revoca su propia sesión: %v", err)
+	}
+	if s, err := st.SessionByHash(ctx, hA); err != nil || !s.Revoked {
+		t.Fatalf("A no pudo revocar su sesión: %+v, %v", s, err)
+	}
+}
+
+// PurgeExpiredSessions borra SOLO las sesiones con expires_at < now (estricto), por el
+// rol restringido. Las revocadas aún no caducadas se conservan (las necesita la
+// detección de reuso del refresh hasta que caducan); expires_at == now se conserva.
+// Para no tocar las sesiones de otras pruebas que corren a la vez contra cdda_test, el
+// "ahora" inyectado es una fecha del año 2001 que ninguna otra prueba usa: con él, la
+// purga solo puede alcanzar las filas de esta prueba (el recuento lo confirma).
+func TestPurgeExpiredSessions(t *testing.T) {
+	st := testStore(t)
+	fx := fixtures(t)
+	ctx := context.Background()
+	acc := sessionAccount(t, st, "sp_")
+	now := time.Date(2001, 3, 4, 5, 6, 7, 0, time.UTC)
+	type row struct {
+		name    string
+		expires time.Time
+		revoked bool
+		kept    bool
+	}
+	rows := []row{
+		{"caducada", now.Add(-time.Hour), false, false},
+		{"viva", now.Add(time.Hour), false, true},
+		{"revocada sin caducar", now.Add(time.Hour), true, true},
+		{"caducada y revocada", now.Add(-time.Second), true, false},
+		{"límite expires_at == now", now, false, true},
+		{"un microsegundo antes", now.Add(-time.Microsecond), false, false},
+	}
+	ids := make([]string, len(rows))
+	for i, r := range rows {
+		h := randHash(t)
+		if err := fx.QueryRow(ctx,
+			`insert into sessions (account_id, token_hash, expires_at, revoked) values ($1, $2, $3, $4) returning id::text`,
+			acc, h[:], r.expires, r.revoked).Scan(&ids[i]); err != nil {
+			t.Fatalf("fixture %s: %v", r.name, err)
+		}
+	}
+	n, err := st.PurgeExpiredSessions(ctx, now)
+	if err != nil {
+		t.Fatalf("PurgeExpiredSessions: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("PurgeExpiredSessions borró %d filas; se esperaban 3", n)
+	}
+	for i, r := range rows {
+		var exists bool
+		if err := fx.QueryRow(ctx, `select exists (select 1 from sessions where id = $1)`, ids[i]).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists != r.kept {
+			t.Errorf("%s: existe = %v; se esperaba %v", r.name, exists, r.kept)
+		}
+	}
+	// Segunda pasada con el mismo reloj: nada más que borrar.
+	if n, err := st.PurgeExpiredSessions(ctx, now); err != nil || n != 0 {
+		t.Fatalf("segunda purga = %d, %v; se esperaba 0", n, err)
 	}
 }
 
