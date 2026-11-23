@@ -181,6 +181,19 @@ int run_db_selftest( const std::string &user_dir );
 // "OK <case>" / "FAIL <case>: ..." and "RESULT: PASS|FAIL"; a watchdog ends
 // the process if it hangs. Returns 0 on PASS.
 int run_ticket_selftest( const std::string &vectors_path );
+
+// jsonb viability spike (--character-jsonb-spike; only in a -DDB=ON build,
+// defined in server_character_spike.cpp; I3 Task 7). Boots world "JsonbSpike"
+// headless, gives an extra avatar recognisable state, stores it with
+// avatar::serialize, writes it into the real `characters` table (engine role,
+// DATABASE_URL; account/world from SPIKE_ACCOUNT_ID/SPIKE_WORLD_ID, created by
+// infra/engine-spike.sh), reads it back, loads it into fresh avatars and
+// compares field by field and as JSON trees; prints sizes, timings and the
+// loader's behaviour on empty/malformed data. `sabotage` ("truncate" or
+// "drop-skills") corrupts the main write: the run must then FAIL. Returns 0 on
+// PASS.
+int run_character_jsonb_spike( const std::string &user_dir,
+                               const std::string &sabotage = std::string() );
 #endif
 
 // Building blocks of the new-world bootstrap, shared with server_zone.

@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup engine-spike
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -109,6 +109,14 @@ restore-test: env-passwords ## Restaura el volcado mas reciente (o BACKUP_FILE=)
 # BACKUP_TEST_SELFCHECK=1 en la linea de comandos (bajo el make de MSYS2 la variable de entorno no llega).
 test-backup: migrate-test ## Prueba de backup/restore-test/rotacion contra cdda_test (dir propio .test-backups-*); make test-backup BACKUP_TEST_SELFCHECK=1
 	bash db/tests/backup_test.sh $(if $(BACKUP_TEST_SELFCHECK),--selfcheck)
+
+# Prueba de viabilidad de jsonb con un personaje real (I3, Task 7): engine-spike.sh crea una cuenta
+# desechable en cdda_test (propietario), ejecuta el servidor --character-jsonb-spike con el rol del
+# motor y lo borra todo al salir. SPIKE_SABOTAGE=truncate|drop-skills solo en la LINEA DE COMANDOS
+# (sabotaje: la ejecucion debe dar FAIL). Necesita build-client/src/cataclysm-server.exe (DB=ON).
+SPIKE_SABOTAGE_ARG = $(if $(filter command line,$(origin SPIKE_SABOTAGE)),--sabotage "$(SPIKE_SABOTAGE)")
+engine-spike: env-passwords ## Prueba jsonb del personaje en cdda_test (motor sin pantalla, 3-7 min); SPIKE_SABOTAGE=truncate|drop-skills
+	bash engine-spike.sh $(SPIKE_SABOTAGE_ARG)
 
 test: migrate-test ## Pruebas Go del gateway contra cdda_test (rol cdda_gateway + conexion de fixtures del propietario)
 	$(COMPOSE) --profile test run --rm --build gateway-test

@@ -279,3 +279,5 @@ infra/.docker/
 infra/backups/
 # volcados de prueba de infra/db/tests/schema_test.sh y backup_test.sh (directorio propio por ejecución)
 infra/.test-backups-*/
+# --user-dir de usar y tirar de infra/engine-spike.sh (lo borra al salir)
+/.spike-user-*/

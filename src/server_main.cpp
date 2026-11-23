@@ -166,6 +166,13 @@ static void print_usage( const char *prog ) {
             "                      extra engine-side cases (one reads src/server_ticket.cpp, also\n"
             "                      relative to the current directory: run it from the repo root),\n"
             "                      and exits\n" );
+    printf( "  --character-jsonb-spike [--spike-sabotage truncate|drop-skills]\n"
+            "                      jsonb viability spike (DB=ON build): boots headless (world\n"
+            "                      \"JsonbSpike\"), stores an avatar with recognisable state in\n"
+            "                      the real characters table (DATABASE_URL, engine role;\n"
+            "                      SPIKE_ACCOUNT_ID/SPIKE_WORLD_ID from infra/engine-spike.sh),\n"
+            "                      reads it back, reloads it and compares; prints sizes and\n"
+            "                      timings, and exits. Use a new --user-dir\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
@@ -236,6 +243,8 @@ int main( int argc, char *argv[] ) {
     bool db_selftest = false;
     bool ticket_selftest = false;
     std::string vectors_path = "infra/gateway/testdata/ticket_vectors.json";
+    bool jsonb_spike = false;
+    std::string spike_sabotage;
 #endif
     int expect_turn = 0;
     std::string expect_marker;
@@ -291,6 +300,10 @@ int main( int argc, char *argv[] ) {
             ticket_selftest = true;
         } else if( std::strcmp( argv[i], "--vectors" ) == 0 && i + 1 < argc ) {
             vectors_path = argv[++i];
+        } else if( std::strcmp( argv[i], "--character-jsonb-spike" ) == 0 ) {
+            jsonb_spike = true;
+        } else if( std::strcmp( argv[i], "--spike-sabotage" ) == 0 && i + 1 < argc ) {
+            spike_sabotage = argv[++i];
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -335,6 +348,13 @@ int main( int argc, char *argv[] ) {
         // No engine boot, no database, no network: only the verifier and
         // the engine's JSON reader. Same exit path as the other selftests.
         const int rc = server_headless::run_ticket_selftest( vectors_path );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+    if( jsonb_spike ) {
+        // Boots the engine; the spike shuts it down. Skip static destructors
+        // like the other engine selftests.
+        const int rc = server_headless::run_character_jsonb_spike( user_dir, spike_sabotage );
         std::fflush( nullptr );
         std::_Exit( rc );
     }
