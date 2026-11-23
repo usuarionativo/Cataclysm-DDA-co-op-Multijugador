@@ -9,11 +9,19 @@
 // Rules: only parameterized queries (PQexecParams); no globals; no exception
 // escapes (bool/err or db_result); the connection string and the password are
 // never logged nor returned inside an error message.
+//
+// THREADING AND BLOCKING RULE: a server_db is NOT thread-safe; use one
+// instance per thread. Every call blocks: connect() and ensure_connected()
+// up to connect_timeout_s per host, query()/ping() up to the server's
+// statement_timeout plus the TCP keepalive window if the server goes silent
+// (keepalives_idle_s + keepalives_interval_s * keepalives_count, ~11 s with
+// these values). NEVER call them from the tick thread.
 
 #include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct pg_conn; // = PGconn (libpq-fe.h: typedef struct pg_conn PGconn)
@@ -28,7 +36,9 @@ struct db_result {
     std::string error;
     std::vector<std::string> columns;
     std::vector<std::vector<std::optional<std::string>>> rows;
-    // Rows touched by INSERT/UPDATE/DELETE (PQcmdTuples), 0 otherwise.
+    // Row count reported by the command tag (PQcmdTuples): rows affected by
+    // INSERT/UPDATE/DELETE/MERGE, or processed by SELECT/FETCH/MOVE/COPY;
+    // 0 when the command reports none (e.g. DDL).
     long long affected = 0;
 
     // Text of row `r`, column `c`, or `fallback` when absent or NULL.
@@ -39,10 +49,15 @@ class server_db
 {
     public:
         // Applied to every connection (they override the same keys of the
-        // connection string): connect_timeout (seconds, per host),
-        // application_name, and options=-c statement_timeout=<ms>.
+        // connection string; see fixed_connection_options()):
+        // connect_timeout (seconds, per host), application_name,
+        // options=-c statement_timeout=<ms>, client_encoding=UTF8 and TCP
+        // keepalives (plus tcp_user_timeout=10000 on Linux).
         static constexpr int connect_timeout_s = 5;
         static constexpr int statement_timeout_ms = 5000;
+        static constexpr int keepalives_idle_s = 5;
+        static constexpr int keepalives_interval_s = 2;
+        static constexpr int keepalives_count = 3;
         static constexpr const char *application_name = "cataclysm-server";
         // Default minimum time between two reconnection attempts.
         static constexpr std::chrono::milliseconds default_reconnect_interval{ 2000 };
@@ -88,6 +103,13 @@ class server_db
 
         // libpq version as "MAJOR.MINOR" (PQlibVersion).
         static std::string libpq_version();
+
+        // The keyword/value pairs connect() passes to libpq after the
+        // connection string (no password among them).
+        static std::vector<std::pair<std::string, std::string>> fixed_connection_options();
+        // Value libpq actually uses for `key` on this connection (PQconninfo);
+        // empty if unknown/unset. Never returns the password.
+        std::string effective_option( const std::string &key ) const;
 
     private:
         server_db( pg_conn *conn, std::string secret );

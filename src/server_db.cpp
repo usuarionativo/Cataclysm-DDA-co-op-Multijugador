@@ -8,6 +8,15 @@
 #include <thread>
 #include <utility>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <libpq-fe.h>
 
 // ---------------------------------------------------------------------------
@@ -18,7 +27,87 @@ namespace
 {
 
 const char *const db_tag = "[db-selftest]";
-constexpr int db_steps = 9;
+constexpr int db_steps = 10;
+
+// A TCP listener on 127.0.0.1 (ephemeral port) that never accepts nor
+// answers: the kernel completes the TCP handshake for connections waiting in
+// the backlog, so a client gets a connected socket and then silence, like a
+// paused or hung server. No PostgreSQL involved.
+class silent_listener
+{
+    public:
+        silent_listener() {
+#if defined(_WIN32)
+            WSADATA wsa;
+            wsa_ok_ = WSAStartup( MAKEWORD( 2, 2 ), &wsa ) == 0;
+            if( !wsa_ok_ ) {
+                return;
+            }
+#endif
+            fd_ = socket( AF_INET, SOCK_STREAM, 0 );
+            if( !valid() ) {
+                return;
+            }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl( 0x7f000001u );
+            addr.sin_port = 0;
+            sockaddr_in bound{};
+#if defined(_WIN32)
+            int len = sizeof( bound );
+#else
+            socklen_t len = sizeof( bound );
+#endif
+            if( bind( fd_, reinterpret_cast<sockaddr *>( &addr ), sizeof( addr ) ) != 0 ||
+                listen( fd_, 4 ) != 0 ||
+                getsockname( fd_, reinterpret_cast<sockaddr *>( &bound ), &len ) != 0 ) {
+                close_fd();
+                return;
+            }
+            port_ = ntohs( bound.sin_port );
+        }
+        ~silent_listener() {
+            close_fd();
+#if defined(_WIN32)
+            if( wsa_ok_ ) {
+                WSACleanup();
+            }
+#endif
+        }
+        silent_listener( const silent_listener & ) = delete;
+        silent_listener &operator=( const silent_listener & ) = delete;
+
+        // 0 if the listener could not be set up.
+        int port() const {
+            return port_;
+        }
+
+    private:
+#if defined(_WIN32)
+        using fd_type = SOCKET;
+        static constexpr fd_type no_fd = ~static_cast<SOCKET>( 0 );
+        bool wsa_ok_ = false;
+#else
+        using fd_type = int;
+        static constexpr fd_type no_fd = -1;
+#endif
+        bool valid() const {
+            return fd_ != no_fd;
+        }
+        void close_fd() {
+            if( valid() ) {
+#if defined(_WIN32)
+                closesocket( fd_ );
+#else
+                ::close( fd_ );
+#endif
+                fd_ = no_fd;
+            }
+        }
+
+        fd_type fd_ = no_fd;
+        int port_ = 0;
+};
 
 void db_line( const std::string &line )
 {
@@ -346,11 +435,75 @@ int run_db_selftest_impl( int &step )
     db_ok( step, "puerto cerrado -> error en " + std::to_string( dead_ms ) + " ms sin DSN ni "
            "contraseña (\"" + closed_err + "\"); cadena inválida -> \"" + err + "\"" );
 
-    // 9. ensure_connected(): the backend is terminated from a SECOND
+    // 9. Client-side bounds. (a) The keepalive / timeout / encoding keys are
+    //    in the list connect() passes to libpq AND libpq really uses them on
+    //    the live connection; the server sees client_encoding UTF8. (b) A
+    //    server that accepts TCP and never answers: connect() gives up after
+    //    connect_timeout_s instead of hanging.
+    step = 9;
+    watchdog.arm( step, 20 );
+    {
+        std::vector<std::pair<std::string, std::string>> want = {
+            { "connect_timeout", std::to_string( server_db::connect_timeout_s ) },
+            { "client_encoding", "UTF8" },
+            { "keepalives", "1" },
+            { "keepalives_idle", "5" },
+            { "keepalives_interval", "2" },
+            { "keepalives_count", "3" },
+        };
+#if defined(__linux__)
+        want.emplace_back( "tcp_user_timeout", "10000" );
+#endif
+        const std::vector<std::pair<std::string, std::string>> fixed =
+            server_db::fixed_connection_options();
+        std::string seen;
+        for( const std::pair<std::string, std::string> &w : want ) {
+            bool listed = false;
+            for( const std::pair<std::string, std::string> &f : fixed ) {
+                listed = listed || ( f.first == w.first && f.second == w.second );
+            }
+            const std::string effective = db->effective_option( w.first );
+            if( !listed || effective != w.second ) {
+                return db_fail( step, "la clave " + w.first + "=" + w.second +
+                                " no llega a libpq (en la lista: " + ( listed ? "sí" : "no" ) +
+                                ", efectiva: '" + effective + "')" );
+            }
+            seen += " " + w.first + "=" + effective;
+        }
+        r = db->query( "select current_setting('client_encoding')" );
+        if( !r.ok || r.value( 0, 0 ) != "UTF8" ) {
+            return db_fail( step, "client_encoding del servidor: " + describe( r ) + " valor='" +
+                            r.value( 0, 0 ) + "'" );
+        }
+        silent_listener silent;
+        if( silent.port() == 0 ) {
+            return db_fail( step, "no se pudo abrir el servidor TCP mudo en 127.0.0.1" );
+        }
+        const std::string mute = "host=127.0.0.1 port=" + std::to_string( silent.port() ) +
+                                 " dbname=x user=cdda_engine sslmode=disable gssencmode=disable";
+        err.clear();
+        t0 = db_now_ms();
+        std::unique_ptr<server_db> hung = server_db::connect( mute, err );
+        const long long hung_ms = db_now_ms() - t0;
+        if( hung ) {
+            return db_fail( step, "conectar a un servidor mudo debía fallar" );
+        }
+        if( err.empty() || hung_ms >= 7000 ||
+            hung_ms < ( server_db::connect_timeout_s - 1 ) * 1000LL ) {
+            return db_fail( step, "servidor mudo: connect volvió en " + std::to_string( hung_ms ) +
+                            " ms (esperado ~" + std::to_string( server_db::connect_timeout_s ) +
+                            " s, < 7 s) con \"" + err + "\"" );
+        }
+        db_ok( step, "claves efectivas en libpq:" + seen + "; servidor client_encoding=UTF8; "
+               "servidor TCP mudo (puerto " + std::to_string( silent.port() ) + ") -> connect "
+               "abandona en " + std::to_string( hung_ms ) + " ms (\"" + err + "\")" );
+    }
+
+    // 10. ensure_connected(): the backend is terminated from a SECOND
     //    connection of the same role (allowed for one's own role); ping then
     //    fails, ensure_connected() reconnects (new backend), and a second
     //    break right away is throttled until the interval allows a retry.
-    step = 9;
+    step = 10;
     watchdog.arm( step, 40 );
     std::unique_ptr<server_db> killer = server_db::connect( url, err );
     if( !killer ) {
@@ -495,7 +648,59 @@ std::string clean_libpq_message( const char *msg, const std::string &secret )
     return m.empty() ? std::string( "error desconocido de libpq" ) : m;
 }
 
+void notice_receiver( void * /*arg*/, const PGresult *res )
+{
+    const char *severity = PQresultErrorField( res, PG_DIAG_SEVERITY_NONLOCALIZED );
+    const char *state = PQresultErrorField( res, PG_DIAG_SQLSTATE );
+    std::fprintf( stderr, "[server_db] aviso de PostgreSQL: %s %s (texto omitido)\n",
+                  severity != nullptr ? severity : "NOTICE", state != nullptr ? state : "-----" );
+    std::fflush( stderr );
+}
+
 } // namespace
+
+std::vector<std::pair<std::string, std::string>> server_db::fixed_connection_options()
+{
+    std::vector<std::pair<std::string, std::string>> o = {
+        { "connect_timeout", std::to_string( connect_timeout_s ) },
+        { "application_name", application_name },
+        { "options", "-c statement_timeout=" + std::to_string( statement_timeout_ms ) },
+        { "client_encoding", "UTF8" },
+        // A server that goes silent mid-session (docker pause, suspended VM,
+        // network hole) would otherwise leave recv() waiting for the OS
+        // keepalive default (~2 h on Windows): probe after 5 s idle, every
+        // 2 s, give up after 3 lost probes.
+        { "keepalives", "1" },
+        { "keepalives_idle", std::to_string( keepalives_idle_s ) },
+        { "keepalives_interval", std::to_string( keepalives_interval_s ) },
+        { "keepalives_count", std::to_string( keepalives_count ) },
+    };
+#if defined(__linux__)
+    // Linux only (libpq ignores it elsewhere): unacknowledged data also
+    // ends the connection after this many ms.
+    o.emplace_back( "tcp_user_timeout", "10000" );
+#endif
+    return o;
+}
+
+std::string server_db::effective_option( const std::string &key ) const
+{
+    if( conn_ == nullptr || key == "password" ) {
+        return std::string();
+    }
+    std::string v;
+    PQconninfoOption *opts = PQconninfo( conn_ );
+    if( opts == nullptr ) {
+        return v;
+    }
+    for( PQconninfoOption *o = opts; o->keyword != nullptr; ++o ) {
+        if( key == o->keyword && o->val != nullptr ) {
+            v = o->val;
+        }
+    }
+    PQconninfoFree( opts );
+    return v;
+}
 
 std::string db_result::value( size_t r, size_t c, const std::string &fallback ) const
 {
@@ -542,13 +747,18 @@ std::unique_ptr<server_db> server_db::connect( const std::string &conninfo, std:
 
         // expand_dbname = 1: the first "dbname" value is expanded as the
         // connection string; the keys after it override the same keys in it.
-        const std::string timeout = std::to_string( connect_timeout_s );
-        const std::string options = "-c statement_timeout=" + std::to_string( statement_timeout_ms );
-        const char *const keys[] = { "dbname", "connect_timeout", "application_name", "options", nullptr };
-        const char *const vals[] = { conninfo.c_str(), timeout.c_str(), application_name,
-                                     options.c_str(), nullptr
-                                   };
-        PGconn *conn = PQconnectdbParams( keys, vals, 1 );
+        const std::vector<std::pair<std::string, std::string>> fixed = fixed_connection_options();
+        std::vector<const char *> keys;
+        std::vector<const char *> vals;
+        keys.push_back( "dbname" );
+        vals.push_back( conninfo.c_str() );
+        for( const std::pair<std::string, std::string> &kv : fixed ) {
+            keys.push_back( kv.first.c_str() );
+            vals.push_back( kv.second.c_str() );
+        }
+        keys.push_back( nullptr );
+        vals.push_back( nullptr );
+        PGconn *conn = PQconnectdbParams( keys.data(), vals.data(), 1 );
         if( conn == nullptr ) {
             err = "libpq no pudo reservar la conexión";
             return nullptr;
@@ -558,6 +768,10 @@ std::unique_ptr<server_db> server_db::connect( const std::string &conninfo, std:
             PQfinish( conn );
             return nullptr;
         }
+        // Server NOTICE/WARNING messages: one line with severity and
+        // SQLSTATE only (their text may carry data), never libpq's default
+        // dump to stderr. Kept by PQreset (same PGconn).
+        PQsetNoticeReceiver( conn, notice_receiver, nullptr );
         return std::unique_ptr<server_db>( new server_db( conn, std::move( secret ) ) );
     } catch( const std::exception &e ) {
         err = std::string( "excepción al conectar: " ) + e.what();

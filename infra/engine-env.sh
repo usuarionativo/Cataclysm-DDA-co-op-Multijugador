@@ -61,4 +61,16 @@ if [ -n "$ticket" ]; then
   export TICKET_SECRET
 fi
 unset pw ticket
+
+# El servidor DB=ON enlaza libpq como DLL (libpq.dll, libcrypto-3-x64.dll...): en MSYS2/Git Bash
+# se antepone /c/msys64/ucrt64/bin al PATH del hijo si no esta ya, para que Windows las encuentre.
+# Los scripts de prueba de las Tasks 7-11 deben lanzar el servidor a traves de este script (o
+# anteponer ese directorio al PATH).
+UCRT_BIN=/c/msys64/ucrt64/bin
+if [ -d "$UCRT_BIN" ]; then
+  case ":$PATH:" in
+    *":$UCRT_BIN:"*|*":/ucrt64/bin:"*) ;;
+    *) PATH="$UCRT_BIN:$PATH"; export PATH ;;
+  esac
+fi
 exec "$@"

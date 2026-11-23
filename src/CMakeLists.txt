@@ -353,11 +353,16 @@ if (NET)
             # list is incomplete (pgcommon_shlib, libiconv) and would put a
             # system -lzstd ahead of the engine's bundled zstd. The DLL
             # brings its own dependencies (OpenSSL, libintl...).
-            find_library(CATA_LIBPQ_LIBRARY NAMES libpq.dll.a
-                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib NO_CACHE)
+            # (Own cache variable per kind, so switching DYNAMIC_LINKING
+            # never reuses the other kind's cached path; no NO_CACHE, which
+            # needs CMake 3.21 while the project declares 3.20.)
+            find_library(CATA_LIBPQ_IMPORT_LIBRARY NAMES libpq.dll.a
+                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib)
+            set(CATA_LIBPQ_LIBRARY ${CATA_LIBPQ_IMPORT_LIBRARY})
         else ()
-            find_library(CATA_LIBPQ_LIBRARY NAMES pq libpq
-                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib NO_CACHE)
+            find_library(CATA_LIBPQ_PLAIN_LIBRARY NAMES pq libpq
+                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib)
+            set(CATA_LIBPQ_LIBRARY ${CATA_LIBPQ_PLAIN_LIBRARY})
         endif ()
         if (NOT CATA_LIBPQ_INCLUDE_DIR OR NOT CATA_LIBPQ_LIBRARY)
             message(FATAL_ERROR
