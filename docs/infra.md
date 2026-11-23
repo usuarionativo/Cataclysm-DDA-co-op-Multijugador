@@ -1,7 +1,7 @@
 # Infraestructura (fases I0-I3)
 
 Entorno de contenedores del servidor co-op de Cataclysm-DDA. Todo vive en `infra/`.
-Las fases I0-I2 levantan PostgreSQL 16 (I0), el esquema y el mundo por defecto (I1) y un gateway HTTP en Go con cuentas, sesiones, límite de peticiones, lista de mundos y tickets de entrada firmados (I2). El motor C++ no se toca. Resumen operativo al final: «Cómo levantar, probar y limpiar».
+Las fases I0-I2 levantan PostgreSQL 16 (I0), el esquema y el mundo por defecto (I1) y un gateway HTTP en Go con cuentas, sesiones, límite de peticiones, lista de mundos y tickets de entrada firmados (I2). En I3 el servidor del motor C++ se conecta a PostgreSQL (opción CMake `DB`, ver «El motor y PostgreSQL»). Resumen operativo al final: «Cómo levantar, probar y limpiar».
 
 ## Requisitos
 
@@ -281,6 +281,70 @@ docker run --rm -v <volumen>:/data:ro -v <dir>:/out alpine tar czf /out/world-<A
 Al empezar informa (`INFO`, sin borrar) de bases `cdda_restore_check_%` y `cdda_scratch_%` y de directorios `.test-backups-*` de ejecuciones anteriores (un `SIGKILL` no pasa por el `trap`; se borran a mano). Cada negativa exige el código de salida y el mensaje concretos y tiene su control positivo. `make test-backup BACKUP_TEST_SELFCHECK=1` (en la línea de comandos de make: bajo el `make` de MSYS2 la variable de entorno no llega al script) exige además que el comprobador rechace un mensaje falso y el código de salida invertido en cada caso, y que los comprobadores de cabecera, nombre, restos y rotación rechacen entradas malas.
 
 Sabotajes comprobados (cada uno hace fallar la comprobación indicada): comparar solo el número de filas y no el hash → `restore_detects_tampered_row`; renombrar sin validar el código de salida y la cabecera → `backup_pg_dump_failure` y `backup_failure_no_final_no_temp_file`; rotar por `*.dump` en lugar del nombre exacto → `rotate_keeps_7_newest` y `rotate_unrelated_files_untouched`; quitar el `DROP` de la base temporal del `trap` → `restore_failed_temp_db_dropped`; excluir `characters` del volcado → `restore_ok` («DIFERENCIA tablas»).
+
+## El motor y PostgreSQL (I3)
+
+El servidor dedicado (`cataclysm-server`) habla con PostgreSQL por `libpq` desde el módulo `src/server_db.h/.cpp`. Todo va detrás de la opción CMake `DB`: sin ella el servidor y el juego son exactamente los de antes.
+
+### Opción CMake `DB`
+
+- `DB` está **apagada por defecto**. `-DDB=ON` exige `-DNET=ON` (si no, CMake se para con «DB=ON requires NET=ON»).
+- Afecta **solo** al objetivo `cataclysm-server`: añade `src/server_db.cpp` a sus fuentes, la definición `CATA_SERVER_DB` y las bibliotecas `libpq` y `OpenSSL::Crypto`, todo `PRIVATE`. No hay ninguna definición global: la biblioteca de objetos del motor (`cataclysm-common`) y el cliente (`cataclysm`) no se recompilan ni enlazan `libpq`. `server_db.cpp` está excluido de las fuentes del motor aunque el `GLOB` de `src/*.cpp` lo encuentre.
+- `libpq` se busca con `pkg-config libpq` (el paquete de MSYS2 trae `libpq.pc`) y `find_path`/`find_library`, también en `$MSYSTEM_PREFIX` y `C:/msys64/ucrt64`. El motor se enlaza en estático (`DYNAMIC_LINKING=OFF`, `-static`), pero `libpq` se enlaza con su **biblioteca de importación** (`libpq.dll.a`), así que **`cataclysm-server.exe` con `DB=ON` necesita `libpq.dll`** (y las DLL de las que depende: OpenSSL, libintl…) al ejecutarse: están en `C:\msys64\ucrt64\bin`, que debe estar en el `PATH` (en la shell de MSYS2 UCRT64 ya lo está). Motivo: la `libpq.a` estática de MSYS2 trae su propia emulación de pthreads (`pthread-win32.c`), que choca con winpthread (`std::thread`) al enlazar («multiple definition of `pthread_mutex_lock`»); además su lista estática de `libpq.pc` está incompleta (faltan `pgcommon_shlib` y `libiconv`) y pondría un `-lzstd` del sistema delante del `zstd` propio del motor (`src/third-party`). `OpenSSL::Crypto` sí va en estático (`libcrypto.a`); lo usará la verificación del ticket (Task 6).
+- Con `DB=OFF`, `--db-selftest` no existe (el servidor lo rechaza como argumento desconocido, código 2) y el binario no contiene `libpq`.
+
+Paquetes (MSYS2 UCRT64), una vez:
+
+```sh
+export PATH=/c/msys64/usr/bin:/c/msys64/ucrt64/bin:$PATH MSYSTEM=UCRT64
+pacman -S --needed mingw-w64-ucrt-x86_64-postgresql    # libpq (cabeceras, libpq.dll, libpq.pc); probado con 18.6
+# OpenSSL 3 (mingw-w64-ucrt-x86_64-openssl) ya viene con la cadena de herramientas; probado con 3.6.2
+```
+
+Compilar (solo `-j1` en esta máquina; medir antes la memoria libre, con menos de ~3 GB el sistema mata la compilación):
+
+```sh
+export PATH=/c/msys64/ucrt64/bin:$PATH MSYSTEM=UCRT64 MSYSTEM_PREFIX=C:/msys64/ucrt64
+cmake -S . -B build-client -DNET=ON -DDB=ON        # conserva el resto de opciones de la caché
+cmake --build build-client --target cataclysm-server -j1
+```
+
+Activar `DB` en un directorio ya compilado solo recompila los objetos propios del servidor (`server_main`, `messages`, `server_db`; más `version.cpp`, que se regenera siempre) y vuelve a enlazar; `ninja -C build-client -n cataclysm-server` lo muestra antes de compilar. Volver a `-DDB=OFF` quita `server_db.cpp`, la definición y las bibliotecas del objetivo.
+
+### `server_db`
+
+- `server_db::connect(conninfo, err)`: cadena `postgresql://…` o `clave=valor`. Siempre añade (y prevalecen sobre la cadena) `connect_timeout=5` (segundos por host), `application_name=cataclysm-server` y `options=-c statement_timeout=5000` (toda consulta se cancela a los 5 s con SQLSTATE `57014`).
+- Solo consultas parametrizadas: `query(sql, params)` usa `PQexecParams` (valores como `$1…$n`, `std::nullopt` = `NULL`) y devuelve `db_result` con `ok`, `sqlstate` (`PG_DIAG_SQLSTATE`), `error` (mensaje principal), columnas y filas en texto; el `PGresult` se libera siempre (RAII). Ninguna excepción sale del módulo: `bool` + `err` o `db_result`.
+- **Nunca** imprime ni devuelve la cadena de conexión ni la contraseña: la cadena se analiza primero con `PQconninfoParse` y, si no es válida, el error es genérico («cadena de conexión inválida (no se muestra)», porque los mensajes de análisis de `libpq` citan trozos de la cadena); en los errores de conexión se borra la contraseña si apareciera y se deja solo la primera línea (`libpq` sí puede nombrar el host y el puerto).
+- `ensure_connected(err)`: sin coste si la conexión está viva; si no, **un** intento de `PQreset` (mismos parámetros y plazos), y nunca dos intentos con menos de `reconnect_interval()` de separación (2 s por defecto): una base caída no se martillea en cada tick. Ojo: `libpq` solo se entera de que el servidor murió cuando falla una consulta.
+- Sin estado global: cada `server_db` es dueño de su conexión.
+
+### `--db-selftest` y `infra/engine-env.sh`
+
+El servidor lee `DATABASE_URL` (y, desde la Task 6, `TICKET_SECRET`) **del entorno**, nunca de la línea de comandos. `infra/engine-env.sh` construye la cadena del rol del motor desde `infra/.env` y ejecuta **un** comando hijo con ella en su entorno, sin imprimirla:
+
+```sh
+bash infra/engine-env.sh --db cdda_test -- ./build-client/src/cataclysm-server.exe --db-selftest
+bash infra/engine-env.sh --db cdda_test --port 1 -- ./build-client/src/cataclysm-server.exe --db-selftest   # fallo rápido
+```
+
+- `DATABASE_URL = postgresql://cdda_engine:<ENGINE_DB_PASSWORD>@127.0.0.1:<PG_PORT>/<base>?sslmode=disable`: TCP al puerto que compose publica solo en el bucle local (5433), autenticación scram. `--db` es obligatorio (`^[a-z][a-z0-9_]{0,62}$`; `cdda_test` para las pruebas, `cdda` para el servidor real); `--port` cambia el puerto (por defecto `PG_PORT` de `infra/.env`, o 5433).
+- Exige que `ENGINE_DB_PASSWORD` exista y sea alfanumérica (la genera `make roles`; si no, «ENGINE_DB_PASSWORD falta …», código 2). `TICKET_SECRET` se exporta si está en `infra/.env`.
+- El script no usa `set -x`, no imprime nada en una ejecución correcta y la contraseña no aparece en ninguna línea de comandos (`exec` del comando hijo con las variables exportadas).
+
+`--db-selftest` **no arranca el motor** (tarda unos 9 s: 5 del paso 7 y 2 del paso 8), solo existe en un binario `DB=ON`, tiene un temporizador de seguridad por paso (si un paso se cuelga: `FAIL step N: WATCHDOG …`, código 3) y termina con `RESULT: PASS` (código 0) o `FAIL step N: <motivo>` + `RESULT: FAIL` (código 1). Sin `DATABASE_URL`: `FAIL step 0` con un mensaje que remite aquí. Pasos (contra `cdda_test` con el rol `cdda_engine`):
+
+1. conecta y `select 1` devuelve `1`;
+2. `current_user` es `cdda_engine` (falla si la cadena usa otro rol, p. ej. el propietario); `application_name` = `cataclysm-server` y `statement_timeout` = `5s` (los aplica `server_db`);
+3. el rol no es superusuario ni puede crear roles o bases ni saltarse RLS (`pg_roles`);
+4. `select … from sessions` falla con `42501` y la conexión sigue viva;
+5. `select id, banned from accounts` funciona y `select password_hash from accounts` falla con `42501`;
+6. `select $1::text` con `x'; drop table accounts; --` como **parámetro** devuelve el mismo texto (nada se ejecuta; `accounts` sigue legible) y `std::nullopt` llega como `NULL`;
+7. `pg_sleep(8)` se cancela con `57014` a los ~5 s y la conexión sigue viva;
+8. conectar a `127.0.0.1:1` (puerto cerrado, misma cadena) falla en menos de 10 s con un mensaje que no contiene ni la cadena ni la contraseña; una cadena con un escape `%` inválido junto a la contraseña da el error genérico sin repetirla;
+9. reconexión: una **segunda** conexión del mismo rol termina el backend de la primera (`pg_terminate_backend`, permitido sobre los backends del propio rol); `ping` falla, `ensure_connected` reconecta con otro backend y conserva `statement_timeout`; una segunda caída inmediata con un intervalo de 60 s se niega al instante («reconexión aplazada …», sin intentarlo) y con intervalo 0 vuelve a conectar.
+
+Con la base inalcanzable (por ejemplo `--port 1`) el paso 1 falla en unos 2 s (Windows reintenta la conexión rechazada antes de rendirse) con «no conecta: connection to server at "127.0.0.1", port 1 failed: …» y `RESULT: FAIL`, sin la cadena ni la contraseña.
 
 ## Mundo por defecto
 

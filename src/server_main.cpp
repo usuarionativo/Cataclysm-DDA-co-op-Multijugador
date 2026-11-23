@@ -154,6 +154,11 @@ static void print_usage( const char *prog ) {
             "                      60 world steps with two avatars (per-avatar processing) and\n"
             "                      60 with one (same calls as before the registry), and exit\n"
             "                      (8 steps)\n" );
+#if defined(CATA_SERVER_DB)
+    printf( "  --db-selftest       PostgreSQL gate (DB=ON build; does not boot the engine): reads\n"
+            "                      DATABASE_URL from the environment (never printed), checks the\n"
+            "                      engine role's access, timeouts and reconnection, and exits\n" );
+#endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
 
@@ -219,6 +224,9 @@ int main( int argc, char *argv[] ) {
     bool headless_mode_selftest = false;
     bool headless_mode_legacy_boot = false;
     bool avatars_selftest = false;
+#if defined(CATA_SERVER_DB)
+    bool db_selftest = false;
+#endif
     int expect_turn = 0;
     std::string expect_marker;
     std::string expect_zones;
@@ -266,6 +274,10 @@ int main( int argc, char *argv[] ) {
             headless_mode_selftest = true;
         } else if( std::strcmp( argv[i], "--avatars-selftest" ) == 0 ) {
             avatars_selftest = true;
+#if defined(CATA_SERVER_DB)
+        } else if( std::strcmp( argv[i], "--db-selftest" ) == 0 ) {
+            db_selftest = true;
+#endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
             headless_mode_legacy_boot = true;
@@ -297,6 +309,15 @@ int main( int argc, char *argv[] ) {
     if( user_dir.empty() || user_dir.back() != '/' ) {
         user_dir += '/';
     }
+
+#if defined(CATA_SERVER_DB)
+    if( db_selftest ) {
+        // No engine boot: only libpq. Same exit path as the other selftests.
+        const int rc = server_headless::run_db_selftest( user_dir );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+#endif
 
     if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ||
         zones_measure || headless_mode_selftest || headless_mode_legacy_boot || avatars_selftest ) {

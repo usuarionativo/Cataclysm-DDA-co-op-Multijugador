@@ -30,6 +30,7 @@ option(DYNAMIC_LINKING
         "Use dynamic linking. Or use static to remove MinGW dependency instead." "ON")
 option(JSON_FORMAT "Build JSON formatter" "OFF")
 option(NET "Build with co-op networking support (ENet, dedicated server)" "OFF")
+option(DB "Link the dedicated server (cataclysm-server only) with libpq and OpenSSL; requires NET=ON" "OFF")
 option(CATA_CCACHE "Try to find and build with ccache" "ON")
 option(CATA_CLANG_TIDY_PLUGIN "Build Cata's custom clang-tidy checks as a plugin" "OFF")
 option(CATA_CLANG_TIDY_EXECUTABLE "Build Cata's custom clang-tidy checks as an executable" "OFF")
@@ -451,6 +452,14 @@ endif ()
 
 if (NET)
     add_definitions(-DNET_ENABLED)
+endif ()
+
+# DB only affects the cataclysm-server target (src/CMakeLists.txt): no global
+# definition here, so the engine object library and the client never change.
+if (DB AND NOT NET)
+    message(FATAL_ERROR
+        "DB=ON requires NET=ON: the database module is part of cataclysm-server. \
+         Configure with -DNET=ON -DDB=ON, or leave DB=OFF.")
 endif ()
 
 add_subdirectory(src)

@@ -44,8 +44,14 @@ set(NET_CLIENT_SOURCES
 
 set(NET_SOURCES ${NET_SERVER_SOURCES} ${NET_CLIENT_SOURCES})
 
+# PostgreSQL module of the dedicated server (-DDB=ON): it includes libpq-fe.h,
+# so it never goes into the engine object library; only cataclysm-server
+# compiles it, and only with DB=ON.
+set(SERVER_DB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/server_db.cpp)
+
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP})
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${NET_SOURCES})
+list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${SERVER_DB_SOURCES})
 
 file(GLOB CATACLYSM_DDA_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/*.h)
 
@@ -314,6 +320,86 @@ if (NET)
 
     if (CMAKE_THREAD_LIBS_INIT)
         target_link_libraries(cataclysm-server PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+    endif ()
+
+    if (DB)
+        # PostgreSQL (libpq) and OpenSSL, for cataclysm-server ONLY: every
+        # source, definition, include and library below is PRIVATE to this
+        # target, so the engine object library and the client are not rebuilt.
+        if (NOT DYNAMIC_LINKING)
+            set(OPENSSL_USE_STATIC_LIBS TRUE)
+        endif ()
+        find_package(OpenSSL REQUIRED)
+
+        # libpq: located through pkg-config (MSYS2's
+        # mingw-w64-ucrt-x86_64-postgresql ships libpq.pc) or, without it, in
+        # $MSYSTEM_PREFIX / C:/msys64/ucrt64.
+        if (PKG_CONFIG_FOUND)
+            pkg_check_modules(CATA_PQ QUIET libpq)
+        endif ()
+        set(CATA_PQ_HINTS ${CATA_PQ_LIBRARY_DIRS})
+        if (DEFINED ENV{MSYSTEM_PREFIX})
+            list(APPEND CATA_PQ_HINTS "$ENV{MSYSTEM_PREFIX}")
+        endif ()
+        list(APPEND CATA_PQ_HINTS "C:/msys64/ucrt64")
+        find_path(CATA_LIBPQ_INCLUDE_DIR libpq-fe.h
+            HINTS ${CATA_PQ_INCLUDE_DIRS} ${CATA_PQ_HINTS} PATH_SUFFIXES include include/postgresql)
+        if (WIN32 AND NOT DYNAMIC_LINKING)
+            # The engine links statically (-static), but libpq goes through
+            # its IMPORT library (libpq.dll at run time): the static libpq.a
+            # carries its own pthread emulation (pthread-win32.c), which
+            # clashes with winpthread (std::thread) at link time ("multiple
+            # definition of pthread_mutex_lock"), and its libpq.pc static
+            # list is incomplete (pgcommon_shlib, libiconv) and would put a
+            # system -lzstd ahead of the engine's bundled zstd. The DLL
+            # brings its own dependencies (OpenSSL, libintl...).
+            find_library(CATA_LIBPQ_LIBRARY NAMES libpq.dll.a
+                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib NO_CACHE)
+        else ()
+            find_library(CATA_LIBPQ_LIBRARY NAMES pq libpq
+                HINTS ${CATA_PQ_HINTS} PATH_SUFFIXES lib NO_CACHE)
+        endif ()
+        if (NOT CATA_LIBPQ_INCLUDE_DIR OR NOT CATA_LIBPQ_LIBRARY)
+            message(FATAL_ERROR
+                "DB=ON: libpq not found (libpq-fe.h / libpq library). \
+                 On MSYS2 UCRT64: pacman -S --needed mingw-w64-ucrt-x86_64-postgresql")
+        endif ()
+        set(CATA_LIBPQ_LIBRARIES ${CATA_LIBPQ_LIBRARY})
+        set(CATA_LIBPQ_INCLUDE_DIRS ${CATA_LIBPQ_INCLUDE_DIR})
+        if (CATA_PQ_VERSION)
+            set(CATA_LIBPQ_VERSION ${CATA_PQ_VERSION})
+        else ()
+            set(CATA_LIBPQ_VERSION "unknown")
+        endif ()
+
+        # Do not pass the compiler's own system include directory again as
+        # -I (it would reorder the system headers); keep only extra ones.
+        set(CATA_LIBPQ_EXTRA_INCLUDES "")
+        foreach (dir IN LISTS CATA_LIBPQ_INCLUDE_DIRS)
+            get_filename_component(real_dir "${dir}" REALPATH)
+            set(is_implicit FALSE)
+            foreach (implicit IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+                get_filename_component(real_implicit "${implicit}" REALPATH)
+                if (real_dir STREQUAL real_implicit)
+                    set(is_implicit TRUE)
+                endif ()
+            endforeach ()
+            if (NOT is_implicit)
+                list(APPEND CATA_LIBPQ_EXTRA_INCLUDES "${real_dir}")
+            endif ()
+        endforeach ()
+
+        target_sources(cataclysm-server PRIVATE ${SERVER_DB_SOURCES})
+        target_compile_definitions(cataclysm-server PRIVATE CATA_SERVER_DB)
+        if (CATA_LIBPQ_EXTRA_INCLUDES)
+            target_include_directories(cataclysm-server SYSTEM PRIVATE ${CATA_LIBPQ_EXTRA_INCLUDES})
+        endif ()
+        target_link_libraries(cataclysm-server PRIVATE ${CATA_LIBPQ_LIBRARIES} OpenSSL::Crypto)
+
+        message(STATUS "Co-op database: ENABLED — cataclysm-server links libpq "
+            "${CATA_LIBPQ_VERSION} and OpenSSL ${OPENSSL_VERSION}")
+    else ()
+        message(STATUS "Co-op database: disabled (DB=OFF) — cataclysm-server without libpq/OpenSSL")
     endif ()
 
     if (WIN32)

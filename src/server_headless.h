@@ -159,6 +159,20 @@ int run_avatars_selftest( const std::string &user_dir );
 // avatars yet (Task 5), so is_empty() still reports their tile as empty.
 avatar *add_extra_avatar( const std::string &name, std::string &err );
 
+#if defined(CATA_SERVER_DB)
+// PostgreSQL gate (--db-selftest; only in a -DDB=ON build, defined in
+// server_db.cpp). Does NOT boot the engine. Reads DATABASE_URL from the
+// environment (never printed) and checks, with the engine role: a query, that
+// current_user is cdda_engine and not a superuser, that `sessions` and
+// accounts.password_hash are denied (SQLSTATE 42501) while accounts(id,
+// banned) is readable, that a parameter with an apostrophe is not injected,
+// that a closed port fails fast without the DSN in the error, and that
+// ensure_connected() reconnects (and throttles) after the backend is
+// terminated. `user_dir` is unused (no files are written). A watchdog ends
+// the process if a step hangs. Returns 0 on PASS.
+int run_db_selftest( const std::string &user_dir );
+#endif
+
 // Building blocks of the new-world bootstrap, shared with server_zone.
 // Need a booted engine; they use the current `g`.
 namespace internal
