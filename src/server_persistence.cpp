@@ -13,6 +13,7 @@
 #include "calendar.h"
 #include "character_id.h"
 #include "coordinates.h"
+#include "creature_tracker.h"
 #include "current_avatar.h"
 #include "enums.h"
 #include "game.h"
@@ -25,6 +26,7 @@
 #include "map_scale_constants.h"
 #include "memory_fast.h"
 #include "mission.h"
+#include "monster.h"
 #include "net_protocol_ticket.h"
 #include "net_server.h"
 #include "npc.h"
@@ -238,6 +240,97 @@ std::optional<tripoint_bub_ms> free_tile_near( map &here, const tripoint_bub_ms 
         }
     }
     return std::nullopt;
+}
+
+// Mission references of a stored avatar are filtered IN THE JSON, before the
+// engine loader runs: only ids of world missions assigned to this character
+// (data.id) survive in active_missions / completed_missions /
+// failed_missions, and active_mission becomes -1 unless it survived. Nothing
+// is done to world_missions (avatar::remove_active_mission would ERASE an
+// in-progress world mission and leave other holders with dangling
+// pointers). Works on the jsonb text of PostgreSQL ("key": [1, 2]) and on
+// the compact text of JsonOut ("key":[1,2]); arrays of integers only.
+// Returns how many references were dropped.
+int filter_mission_refs( std::string &json, int data_id )
+{
+    const auto own = [data_id]( long long id ) {
+        const mission *m = mission::find( static_cast<int>( id ), true );
+        return m != nullptr && m->get_assigned_player_id().get_value() == data_id;
+    };
+    // Position right after `"key"` and the colon (skipping spaces), or npos.
+    const auto value_at = [&json]( const std::string &key ) {
+        const size_t k = json.find( "\"" + key + "\"" );
+        if( k == std::string::npos ) {
+            return std::string::npos;
+        }
+        size_t p = k + key.size() + 2;
+        while( p < json.size() && json[p] == ' ' ) {
+            ++p;
+        }
+        if( p >= json.size() || json[p] != ':' ) {
+            return std::string::npos;
+        }
+        ++p;
+        while( p < json.size() && json[p] == ' ' ) {
+            ++p;
+        }
+        return p;
+    };
+    int dropped = 0;
+    std::vector<long long> kept_active;
+    for( const char *key : {
+             "active_missions", "completed_missions", "failed_missions"
+         } ) {
+        const size_t p = value_at( key );
+        if( p == std::string::npos || json[p] != '[' ) {
+            continue;
+        }
+        const size_t end = json.find( ']', p );
+        if( end == std::string::npos ) {
+            continue;
+        }
+        std::vector<long long> kept;
+        size_t i = p + 1;
+        while( i < end ) {
+            if( json[i] == '-' || ( json[i] >= '0' && json[i] <= '9' ) ) {
+                size_t j = i + 1;
+                while( j < end && json[j] >= '0' && json[j] <= '9' ) {
+                    ++j;
+                }
+                const long long id = std::strtoll( json.substr( i, j - i ).c_str(), nullptr, 10 );
+                if( own( id ) ) {
+                    kept.push_back( id );
+                } else {
+                    ++dropped;
+                }
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+        std::string arr = "[";
+        for( size_t n = 0; n < kept.size(); ++n ) {
+            arr += ( n ? ", " : "" ) + std::to_string( kept[n] );
+        }
+        arr += "]";
+        json.replace( p, end + 1 - p, arr );
+        if( std::string( key ) == "active_missions" ) {
+            kept_active = kept;
+        }
+    }
+    const size_t p = value_at( "active_mission" );
+    if( p != std::string::npos && ( json[p] == '-' || ( json[p] >= '0' && json[p] <= '9' ) ) ) {
+        size_t j = p + 1;
+        while( j < json.size() && json[j] >= '0' && json[j] <= '9' ) {
+            ++j;
+        }
+        const long long id = std::strtoll( json.substr( p, j - p ).c_str(), nullptr, 10 );
+        if( id != -1 && std::find( kept_active.begin(), kept_active.end(), id ) == kept_active.end() ) {
+            json.replace( p, j - p, "-1" );
+            ++dropped;
+        }
+    }
+    return dropped;
 }
 
 int64_t max_item_uid( const avatar &a )
@@ -569,10 +662,16 @@ struct runtime::impl {
     avatar *build_loaded( const std::string &json, int loading_version, int data_id,
                           std::string &reason, std::string &err ) {
         std::unique_ptr<avatar> fresh = std::make_unique<avatar>();
+        std::string text = json;
+        const int dropped_missions = filter_mission_refs( text, data_id );
+        if( dropped_missions > 0 ) {
+            plog( "personaje con data.id " + std::to_string( data_id ) + ": " + std::to_string(
+                      dropped_missions ) + " referencias a misiones ajenas o desconocidas descartadas antes de cargar" );
+        }
         try {
             loading_version_pin pin( loading_version );
             swap_avatar as_loaded( *fresh );
-            JsonValue jv = json_loader::from_string( json );
+            JsonValue jv = json_loader::from_string( text );
             JsonObject jo = jv.get_object();
             jo.allow_omitted_members();
             fresh->deserialize( jo );
@@ -659,10 +758,11 @@ struct runtime::impl {
     // activity with any target that does not resolve is cancelled (targets
     // inside containers or on an extra avatar never resolve after a load:
     // Task 7); the activity backlog and the destination activity are always
-    // cleared (they chain from the dropped context). Missions: ids the
-    // world does not know are already dropped by the loader
-    // (mission::to_ptr_vector); missions assigned to another character are
-    // removed from this one.
+    // cleared (they chain from the dropped context). Missions are NOT touched
+    // here: avatar::remove_active_mission would erase the world mission
+    // (use-after-free for its other holders); foreign or unknown mission ids
+    // were already filtered out of the JSON before loading
+    // (filter_mission_refs).
     void sanitize_loaded( avatar &a ) {
         swap_avatar as_a( a );
         a.remove_effect( effect_riding );
@@ -682,11 +782,6 @@ struct runtime::impl {
         }
         a.backlog.clear();
         a.clear_destination_activity();
-        for( mission *m : a.get_active_missions() ) {
-            if( m != nullptr && m->get_assigned_player_id() != a.getID() ) {
-                a.remove_active_mission( *m );
-            }
-        }
     }
 
     void admit( const admission_event &e ) {
@@ -1060,7 +1155,9 @@ struct runtime::impl {
                                      ( a.has_effect( effect_riding ) ? "1" : "0" ) + " mounted=" +
                                      ( a.mounted_creature ? "1" : "0" ) + " last_target=" +
                                      ( a.last_target.lock() ? "1" : "0" ) + " backlog=" + std::to_string( a.backlog.size() ) +
-                                     " destination=" + ( a.has_destination_activity() ? "1" : "0" );
+                                     " destination=" + ( a.has_destination_activity() ? "1" : "0" ) +
+                                     " missions=" + std::to_string( a.get_active_missions().size() ) + " active_mission=" +
+                                     std::to_string( a.get_active_mission() ? a.get_active_mission()->get_id() : -1 );
         return "ok" + dangling + " uuid=" + s.character_id + " id=" + std::to_string( a.getID().get_value() ) + " x=" +
                std::to_string( p.x() ) + " y=" + std::to_string( p.y() ) + " z=" + std::to_string( p.z() ) +
                " hp_arm_l=" + std::to_string( a.get_part_hp_cur( arm_l ) ) + " hpmax_arm_l=" + std::to_string(
@@ -1183,6 +1280,33 @@ struct runtime::impl {
                 a.add_effect( effect_riding, 1_turns, true );
             }
             return status_of( s );
+        }
+        if( cmd == "make_mission" ) {
+            // A real IN-PROGRESS world mission assigned to THIS avatar (built
+            // through the save-file reader: mission::assign needs an NPC).
+            const int uid = g->assign_mission_id();
+            mission m;
+            const JsonValue jv = json_loader::from_string( "{\"type_id\":\"MISSION_NULL\",\"uid\":" +
+                                 std::to_string( uid ) + ",\"target\":[0,0,0],\"npc_id\":-1,\"player_id\":" +
+                                 std::to_string( a.getID().get_value() ) + "}" );
+            m.deserialize( jv.get_object() );
+            mission::add_existing( m );
+            const mission *w = mission::find( uid, true );
+            return "ok uid=" + std::to_string( uid ) + " in_progress=" + ( w && w->in_progress() ? "1" : "0" );
+        }
+        if( cmd == "mission_exists" ) {
+            const mission *w = mission::find( std::atoi( arg.c_str() ), true );
+            return std::string( "ok exists=" ) + ( w ? "1" : "0" ) + " assigned=" + std::to_string( w ?
+                    w->get_assigned_player_id().get_value() : 0 ) + " in_progress=" + ( w && w->in_progress() ? "1" :
+                            "0" );
+        }
+        if( cmd == "monster_tempid" ) {
+            // Temporary id of a live monster in the bubble (what a save
+            // writes for mounted_creature / last_target).
+            for( monster &critter : g->all_monsters() ) {
+                return "ok tempid=" + std::to_string( g->critter_tracker->temporary_id( critter ) );
+            }
+            return "err sin monstruos en la burbuja";
         }
         if( cmd == "poison_name" ) {
             // An embedded NUL: JsonOut writes \u0000, jsonb rejects it (22P05,

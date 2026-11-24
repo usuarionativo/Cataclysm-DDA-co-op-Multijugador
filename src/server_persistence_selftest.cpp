@@ -1548,13 +1548,28 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             }
             c.pump_all( 500 );
         }
-        // A mount and a target that do not exist in this session.
+        // N4: a mount and a last target that DO resolve in this session (the
+        // temporary id of a live monster), so only the sanitizer clears them;
+        // N1: a REAL in-progress world mission assigned to D, referenced as
+        // A's active mission: it must survive A's load and A must not keep it.
+        reply mt;
+        reply mm;
+        if( !c.command( cd, "monster_tempid", mt ) || !mt.ok ) {
+            return ps_fail( c, 16, "monster_tempid: " + mt.raw );
+        }
+        if( !c.command( cd, "make_mission", mm ) || !mm.ok || mm.num( "in_progress" ) != 1 ) {
+            return ps_fail( c, 16, "make_mission: " + mm.raw );
+        }
+        const std::string tempid = mt.get( "tempid" );
+        const std::string muid = mm.get( "uid" );
         {
             const db_result q = c.db->query( "update characters set version = version + 1, data = data || "
-                                             "'{\"mounted_creature\": 987654, \"last_target\": 424242, \"last_target_type\": 1}'::jsonb "
-                                             "where id = $1::uuid returning version", { saved.id } );
+                                             "jsonb_build_object('mounted_creature', $2::int, 'last_target', $2::int, "
+                                             "'last_target_type', -1, 'active_missions', jsonb_build_array($3::int), "
+                                             "'active_mission', $3::int) where id = $1::uuid returning version",
+            { saved.id, tempid, muid } );
             if( !q.ok || q.rows.size() != 1 ) {
-                return ps_fail( c, 16, "no se pudo añadir montura/objetivo colgantes: " + q.sqlstate );
+                return ps_fail( c, 16, "no se pudo añadir montura/objetivo/misión colgantes: " + q.sqlstate );
             }
         }
         client c3;
@@ -1578,6 +1593,15 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             if( r16.get( "activity" ) != "none" ) {
                 dirty += " activity=" + r16.get( "activity" ) + " (objetivo no resoluble y no cancelada)";
             }
+            if( r16.num( "missions", 1 ) != 0 || r16.get( "active_mission" ) != "-1" ) {
+                dirty += " missions=" + r16.get( "missions" ) + " active_mission=" + r16.get( "active_mission" ) +
+                         " (misión de otro personaje)";
+            }
+            reply me;
+            if( !c.command( cd, "mission_exists " + muid, me ) || me.num( "exists" ) != 1 ||
+                me.num( "in_progress" ) != 1 || me.num( "assigned" ) != id_d ) {
+                dirty += " la misión " + muid + " de D ya NO existe en el mundo tras cargar a A (" + me.raw + ")";
+            }
             if( !dirty.empty() ) {
                 return ps_fail( c, 16, "tras cargar quedan referencias colgantes:" + dirty );
             }
@@ -1591,9 +1615,9 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             }
         }
         ps_ok( 16, "A guardado durante una actividad (" + ra16.get( "activity" ) + ", objetivo dentro de un "
-               "contenedor) con vehículo/control/agarre/montura/objetivo colgantes, recargado DESDE LA FILA "
+               "contenedor) con vehículo/control/agarre, montura y objetivo QUE RESUELVEN (monstruo vivo) y una misión en curso de D, recargado DESDE LA FILA "
                "sin error y saneado: actividad cancelada (objetivo no resoluble), in_vehicle, controlling, "
-               "grab, riding, mounted, last_target, backlog y destination a 0; sigue varios turnos" );
+               "grab, riding, mounted, last_target, backlog y destination a 0, A sin la misión de D y la misión sigue en el mundo (en curso, asignada a D); sigue varios turnos" );
 
         // ---- Step 17: death is persistent; the next admission creates a new character.
         watchdog.arm( 17, 120 );
