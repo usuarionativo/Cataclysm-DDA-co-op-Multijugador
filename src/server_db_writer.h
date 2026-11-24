@@ -49,9 +49,17 @@
 //   shows that attempt WAS applied (version = expected+1 and the same data,
 //   or dead) it counts as written (stats().auto_resolved), otherwise it is a
 //   real conflict.
-// - an exception on the worker (out of memory, a throwing log callback) never
-//   ends the process: the job in flight is dropped with a `worker_error`
-//   event and the writer goes on with the next job.
+// - an exception on the worker never ends the process. While a job runs
+//   (out of memory in libpq/the repository, the test hook) that job is
+//   dropped (stats().lost_worker_error) with a `worker_error` event and the
+//   writer goes on with the next job; a throwing log callback only produces
+//   a `worker_error` event. An exception anywhere else in the loop (with the
+//   lock held, e.g. out of memory in the queue) STOPS the writer cleanly: a
+//   `worker_error` event, every later enqueue_* returns false and what was
+//   queued counts as lost.
+// - a job superseded by a newer save of its character while in flight hands
+//   its failure state (streak, stall report, own backoff) to the newer one,
+//   so a character the tick keeps saving still stalls once and stays behind.
 // - one warning line at most every warn_interval (counters, SQLSTATE and the
 //   primary message: no data, no DSN, no password); one unthrottled line the
 //   first time each unknown SQLSTATE is seen; recovery logs one line too.
@@ -143,7 +151,8 @@ struct db_writer_stats {
     uint64_t conflicts = 0;
     uint64_t skipped = 0;       // jobs refused/skipped: unknown, blocked or dead character
     uint64_t worker_errors = 0; // exceptions caught on the worker
-    uint64_t lost_on_stop = 0;  // jobs never written because of stop() or a worker error
+    uint64_t lost_worker_error = 0; // jobs dropped because of an exception on the worker
+    uint64_t lost_on_stop = 0;  // jobs still pending when the worker stopped
     uint64_t events_dropped = 0;
     uint64_t warnings_logged = 0;
     // "transient", "permanent", "conflict" or "" (none yet); SQLSTATE of it.
@@ -154,7 +163,7 @@ struct db_writer_stats {
 };
 
 struct db_writer_stop_result {
-    uint64_t lost = 0;          // jobs that were never written
+    uint64_t lost = 0;          // jobs still pending when the worker stopped (= lost_on_stop)
     long long elapsed_ms = 0;
 };
 

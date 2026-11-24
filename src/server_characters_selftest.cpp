@@ -1359,12 +1359,13 @@ int run_impl( int &step )
         w.enqueue_save( k2.id, "{\"s13\":2}", 0, 0, 0, ct_sgv );
         const db_writer_stop_result sr = w.stop( true, 10000 );
         st = w.stats();
-        // lost counts every job never written: exactly the one dropped by the
-        // injected exception.
-        if( sr.lost != 1 || read_row( *db, k2.id ).version != k2.version + 1 || !data_is( *db, k2.id, "{\"s13\":2}" ) ) {
-            return ct_fail( step, "el personaje del trabajo descartado debía poder guardarse (perdidos = solo el "
-                            "trabajo de la excepción): lost=" +
-                            std::to_string( sr.lost ) + " " + row_text( read_row( *db, k2.id ) ) );
+        // The job dropped by the exception is counted apart (lost_worker_error);
+        // lost / lost_on_stop only counts what was pending at the stop.
+        if( sr.lost != 0 || st.lost_worker_error != 1 || read_row( *db, k2.id ).version != k2.version + 1 ||
+            !data_is( *db, k2.id, "{\"s13\":2}" ) ) {
+            return ct_fail( step, "el personaje del trabajo descartado debía poder guardarse (lost=0 al parar, "
+                            "lost_worker_error=1): lost=" + std::to_string( sr.lost ) + " lost_worker_error=" +
+                            std::to_string( st.lost_worker_error ) + " " + row_text( read_row( *db, k2.id ) ) );
         }
         audit_expect.emplace_back( "chartest.s13.after" );
         ct_ok( step, "excepción inyectada en el save de k2 -> evento worker_error (save k2), trabajo descartado; "
@@ -1519,7 +1520,7 @@ int run_impl( int &step )
     // I2: a job that keeps failing transiently WITH a SQLSTATE is reported
     // stalled once and moved behind the rest, which goes on.
     step = 15;
-    watchdog.arm( step, 60 );
+    watchdog.arm( step, 120 );
     {
         stored_character k2;
         stored_character kb;
@@ -1588,9 +1589,112 @@ int run_impl( int &step )
         }
         audit_expect.emplace_back( "chartest.s15.1" );
         audit_expect.emplace_back( "chartest.s15.2" );
-        ct_ok( step, "save de k2 con 57014 persistente: tras " + std::to_string( o.stall_after ) + " fallos -> UN evento "
-               "stalled y pasa detrás; el save de kb y las 2 auditorías se escriben mientras tanto (" +
-               std::to_string( st.retries ) + " reintentos); al retirar el fallo el save de k2 se aplica (+1)" );
+        const uint64_t part_a_retries = st.retries;
+
+        // (b) The tick saves the stuck character AGAIN while its job is in
+        //     flight (the hook enqueues from inside the flight window), every
+        //     attempt: the failure state must carry over to the superseding
+        //     save, so it still stalls exactly once and the others go on.
+        // (c) Reinsertion merge + unknown outcome: kb's save is applied but
+        //     its reply "lost", and a newer save of kb arrives during that
+        //     flight: the newer one lands on top (+2), no conflict.
+        stored_character k2b;
+        stored_character kbb;
+        if( !alive_character( *db, accs[2], world, k2b ).ok() || !alive_character( *db, accs[3], world, kbb ).ok() ) {
+            return ct_fail( step, "(b) no se pudieron releer k2/kb" );
+        }
+        std::atomic<bool> stuck2{ true };
+        std::atomic<int> refeeds{ 0 };
+        std::atomic<int> kb_refeeds{ 0 };
+        std::mutex last_m;
+        std::string last_k2_data;
+        db_writer w2;
+        db_writer_options o2;
+        o2.application_name = "chartest-w15b-" + token;
+        o2.retry_min = std::chrono::milliseconds( 50 );
+        o2.retry_max = std::chrono::milliseconds( 200 );
+        o2.log = []( const std::string & line ) {
+            ct_line( "(log del escritor) " + line );
+        };
+        const std::string k2_id = k2b.id;
+        const std::string kb_id = kbb.id;
+        o2.fault_injector = [&]( const std::string & job, const std::string & key ) {
+            if( job == "save" && key == k2_id && stuck2.load() ) {
+                // From inside the flight window, on EVERY attempt: a newer save
+                // of k2 (the tick keeps saving it), so the failing job is
+                // always superseded while in flight.
+                const int n = refeeds.fetch_add( 1 ) + 1;
+                const std::string d = "{\"s15b\":" + std::to_string( n ) + "}";
+                {
+                    std::lock_guard<std::mutex> lk( last_m );
+                    last_k2_data = d;
+                }
+                w2.enqueue_save( k2_id, d, 0, 0, 0, ct_sgv );
+                return db_writer_fault::transient_before;
+            }
+            if( job == "save" && key == kb_id && kb_refeeds.fetch_add( 1 ) == 0 ) {
+                w2.enqueue_save( kb_id, "{\"s15c\":\"nuevo\"}", 0, 0, 0, ct_sgv );
+                return db_writer_fault::transient_after;
+            }
+            return db_writer_fault::none;
+        };
+        if( !w2.start( url, o2, err ) ) {
+            return ct_fail( step, "(b) db_writer::start: " + err );
+        }
+        w2.register_character( k2b.id, k2b.version );
+        w2.register_character( kbb.id, kbb.version );
+        w2.enqueue_save( k2b.id, "{\"s15b\":0}", 0, 0, 0, ct_sgv );
+        w2.enqueue_save( kbb.id, "{\"s15c\":\"viejo\"}", 0, 0, 0, ct_sgv );
+        w2.enqueue_audit( world, actor, "chartest.s15b.1", "{}" );
+        w2.enqueue_audit( world, actor, "chartest.s15b.2", "{}" );
+        // Bounded wait: kb (+2) and both audits written, k2 reported stalled.
+        const long long until_b = ct_now_ms() + 15000;
+        while( ct_now_ms() < until_b && ( w2.stats().stalled < 1 || w2.stats().completed < 3 ) ) {
+            ct_sleep_ms( 20 );
+        }
+        ct_sleep_ms( 1000 );    // more failures of the stuck save, more re-feeds
+        db_writer_stats st2 = w2.stats();
+        std::vector<db_event> ev2 = w2.poll_events();
+        int stalled2 = 0;
+        int conflicts2 = 0;
+        for( const db_event &e : ev2 ) {
+            stalled2 += ( e.kind == db_event_kind::stalled && e.character_id == k2b.id ) ? 1 : 0;
+            conflicts2 += e.kind == db_event_kind::conflict ? 1 : 0;
+        }
+        const ct_row rkb = read_row( *db, kbb.id );
+        if( st2.stalled != 1 || stalled2 != 1 || refeeds.load() < 3 || st2.completed < 3 || conflicts2 != 0 ||
+            rkb.version != kbb.version + 2 || !data_is( *db, kbb.id, "{\"s15c\":\"nuevo\"}" ) ||
+            read_row( *db, k2b.id ).version != k2b.version ) {
+            w2.stop( false, 0 );
+            return ct_fail( step, "(b/c) un save de k2 reencolado DURANTE el vuelo con 57014 persistente debía atascarse "
+                            "UNA vez (racha conservada) dejando avanzar a los demás, y kb (+2, el nuevo, sin conflicto): "
+                            "stalled=" + std::to_string( st2.stalled ) + " eventos stalled=" + std::to_string( stalled2 ) +
+                            " reencolados=" + std::to_string( refeeds.load() ) + " " + stats_text( st2 ) + " eventos: " +
+                            events_text( ev2 ) + " | kb " + row_text( rkb ) );
+        }
+        stuck2.store( false );
+        const bool idle2 = wait_idle( w2, 10000 );
+        const db_writer_stop_result sr2 = w2.stop( true, 5000 );
+        std::string want_k2;
+        {
+            std::lock_guard<std::mutex> lk( last_m );
+            want_k2 = last_k2_data;
+        }
+        st2 = w2.stats();
+        if( !idle2 || sr2.lost != 0 || read_row( *db, k2b.id ).version != k2b.version + 1 ||
+            !data_is( *db, k2b.id, want_k2 ) || st2.stalled != 1 ) {
+            return ct_fail( step, "(b) al retirar el fallo debía aplicarse el ÚLTIMO save de k2 (" + want_k2 + ") con "
+                            "version +1: " + stats_text( st2 ) + " fila k2: " + row_text( read_row( *db, k2b.id ) ) );
+        }
+        audit_expect.emplace_back( "chartest.s15b.1" );
+        audit_expect.emplace_back( "chartest.s15b.2" );
+        ct_ok( step, "(a) save de k2 con 57014 persistente: tras " + std::to_string( o.stall_after ) + " fallos -> UN "
+               "evento stalled y pasa detrás; el save de kb y las 2 auditorías se escriben mientras tanto (" +
+               std::to_string( part_a_retries ) + " reintentos); al retirar el fallo el save de k2 se aplica (+1); "
+               "(b) con un save NUEVO de k2 encolado desde dentro de cada vuelo (" + std::to_string( refeeds.load() ) +
+               " veces) la racha se conserva: UN solo stalled, kb y las auditorías avanzan, y al retirar el fallo se "
+               "aplica el último (" + want_k2 + ", +1); (c) kb aplicado con respuesta perdida y superado en vuelo por "
+               "uno nuevo -> +2 con el nuevo, sin conflicto (fusión por reinserción + autorresolución)" );
     }
 
     // ---------------------------------------------------------------- 16

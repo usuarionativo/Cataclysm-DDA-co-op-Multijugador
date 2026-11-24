@@ -273,16 +273,28 @@ void db_writer::reinsert_failed_locked( job &&j, bool to_back )
             pending_marks_.find( j.key ) == pending_marks_.end() ) {
             // A newer snapshot of the same character is already queued and no
             // death lies in between: the failed one is superseded. Its data is
-            // kept in case that failed attempt was applied (unknown outcome).
-            l->second->has_prior = true;
-            l->second->prior_data = std::move( j.data );
+            // kept in case that failed attempt was applied (unknown outcome),
+            // and its failure state carries over, so a character saved again
+            // while its job is in flight still reaches (and stays in) the
+            // stalled state instead of restarting from zero every time.
+            job &newer = *l->second;
+            newer.has_prior = true;
+            newer.prior_data = std::move( j.data );
+            newer.failed_transiently = true;
+            newer.transient_streak = std::max( newer.transient_streak, j.transient_streak );
+            newer.stall_reported = newer.stall_reported || j.stall_reported;
+            newer.not_before = std::max( newer.not_before, j.not_before );
             ++st_.coalesced;
             return;
         }
     } else if( j.kind == job_kind::clock ) {
         const auto c = clock_job_.find( j.key );
         if( c != clock_job_.end() ) {
-            c->second->turn = std::max( c->second->turn, j.turn );
+            job &newer = *c->second;
+            newer.turn = std::max( newer.turn, j.turn );
+            newer.transient_streak = std::max( newer.transient_streak, j.transient_streak );
+            newer.stall_reported = newer.stall_reported || j.stall_reported;
+            newer.not_before = std::max( newer.not_before, j.not_before );
             ++st_.coalesced;
             return;
         }
@@ -763,7 +775,35 @@ void db_writer::run( std::string conninfo )
     int last_pid = 0;
     std::vector<std::string> lines;
     steady::time_point next_attempt = steady::now();
+    // A job has left the queue and is not finished (written, re-queued or
+    // reported): if an exception escapes now, it is lost.
+    bool holding_job = false;
     std::unique_lock<std::mutex> lk( m_ );
+    // Safety net for an exception that escapes the loop (with the lock held,
+    // e.g. out of memory in the queue): the writer STOPS cleanly with an
+    // event. Nothing in here may let an exception out of the thread.
+    const auto stopped_by = [&]( const char *what ) {
+        try {
+            if( !lk.owns_lock() ) {
+                lk.lock();
+            }
+            accepting_ = false;
+            in_flight_ = false;
+            ++st_.worker_errors;
+            if( holding_job ) {
+                holding_job = false;
+                ++st_.lost_worker_error;
+            }
+            db_event ev;
+            ev.kind = db_event_kind::worker_error;
+            ev.message = std::string( "el hilo del escritor se detiene por una excepción: " ) +
+                         ( what != nullptr ? what : "desconocida" );
+            lines.push_back( "ERROR: " + ev.message );
+            add_event_locked( std::move( ev ) );
+        } catch( ... ) {
+            // Last resort: nothing else can be done safely.
+        }
+    };
     try {
         // First connection right away, so the session exists (and is
         // labelled) before the first job; a failure is a transient one.
@@ -777,6 +817,10 @@ void db_writer::run( std::string conninfo )
                 fail = outcome();
                 fail.kind = outcome_kind::transient;
                 fail.message = std::string( "excepción al conectar: " ) + e.what();
+            } catch( ... ) {
+                fail = outcome();
+                fail.kind = outcome_kind::transient;
+                fail.message = "excepción desconocida al conectar";
             }
             lk.lock();
             st_.connected = up;
@@ -792,6 +836,7 @@ void db_writer::run( std::string conninfo )
             }
         }
         while( true ) {
+            holding_job = false;
             flush_lines( lk, lines );
             // Wait for a runnable job (global backoff while the database is
             // unreachable, per-job backoff of stalled jobs) or for the stop.
@@ -835,6 +880,7 @@ void db_writer::run( std::string conninfo )
             }
 
             job j = take_locked( picked );
+            holding_job = true;
             int expected = 0;
             uint64_t generation = 0;
             if( is_char_job( j.kind ) ) {
@@ -914,7 +960,8 @@ void db_writer::run( std::string conninfo )
             const bool same_registration = cs != chars_.end() && cs->second.generation == generation;
             if( threw ) {
                 ++st_.worker_errors;
-                ++st_.lost_on_stop;
+                ++st_.lost_worker_error;
+                holding_job = false;
                 if( same_registration && j.kind == job_kind::mark_dead ) {
                     cs->second.death_requested = false;
                 }
@@ -1001,6 +1048,9 @@ void db_writer::run( std::string conninfo )
                         if( !j.stall_reported ) {
                             j.stall_reported = true;
                             ++st_.stalled;
+                            // Those failures were this job's own: the others
+                            // succeeding from now on is not a "recovery".
+                            consecutive_failures_ = 0;
                             db_event e;
                             e.kind = db_event_kind::stalled;
                             e.job = job_name( j.kind );
@@ -1025,54 +1075,37 @@ void db_writer::run( std::string conninfo )
             }
         }
     } catch( const std::exception &e ) {
-        // Safety net (an exception with the lock held, e.g. out of memory in
-        // the queue): never leave the thread with an exception.
-        if( !lk.owns_lock() ) {
-            lk.lock();
-        }
-        if( in_flight_ ) {
-            in_flight_ = false;
-            ++st_.lost_on_stop;
-        }
-        ++st_.worker_errors;
-        db_event ev;
-        ev.kind = db_event_kind::worker_error;
-        ev.message = std::string( "el hilo del escritor se detiene por una excepción: " ) + e.what();
-        lines.push_back( "ERROR: " + ev.message );
-        add_event_locked( std::move( ev ) );
+        stopped_by( e.what() );
     } catch( ... ) {
+        stopped_by( nullptr );
+    }
+    // Epilogue: whatever is still queued was never written. Guarded as a
+    // last resort (allocation or locking can still fail here).
+    try {
         if( !lk.owns_lock() ) {
             lk.lock();
         }
-        if( in_flight_ ) {
-            in_flight_ = false;
-            ++st_.lost_on_stop;
+        accepting_ = false;
+        in_flight_ = false;
+        st_.connected = false;
+        st_.backend_pid = 0;
+        const size_t left = queue_.size();
+        st_.lost_on_stop += left;
+        queue_.clear();
+        droppable_.clear();
+        last_char_job_.clear();
+        pending_marks_.clear();
+        clock_job_.clear();
+        in_flight_key_.clear();
+        if( left > 0 ) {
+            lines.push_back( "AVISO: escritor parado con " + std::to_string( left ) +
+                             " trabajo(s) sin escribir (perdidos)" );
         }
-        ++st_.worker_errors;
-        db_event ev;
-        ev.kind = db_event_kind::worker_error;
-        ev.message = "el hilo del escritor se detiene por una excepción desconocida";
-        lines.push_back( "ERROR: " + ev.message );
-        add_event_locked( std::move( ev ) );
+        lk.unlock();
+        int failures = 0;
+        emit( lines, failures );    // never throws
+    } catch( ... ) {
+        // Last resort: never let an exception out of the worker thread.
     }
-    // Whatever is still queued was never written.
-    st_.lost_on_stop += queue_.size();
-    if( !queue_.empty() ) {
-        lines.push_back( "AVISO: escritor parado con " + std::to_string( queue_.size() ) +
-                         " trabajo(s) sin escribir (perdidos)" );
-    }
-    queue_.clear();
-    droppable_.clear();
-    last_char_job_.clear();
-    pending_marks_.clear();
-    clock_job_.clear();
-    accepting_ = false;
-    in_flight_ = false;
-    in_flight_key_.clear();
-    st_.connected = false;
-    st_.backend_pid = 0;
-    lk.unlock();
-    int failures = 0;
-    emit( lines, failures );        // never throws
     db.reset();
 }
