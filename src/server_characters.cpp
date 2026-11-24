@@ -415,7 +415,8 @@ repo_result alive_character( server_db &db, const std::string &account_id,
 repo_result create_character( server_db &db, const std::string &account_id,
                               const std::string &world_id, const std::string &name,
                               const std::string &data, int x, int y, int z,
-                              int savegame_version, stored_character &out, bool &created )
+                              std::optional<int> savegame_version, stored_character &out,
+                              bool &created )
 {
     out = stored_character();
     created = false;
@@ -428,7 +429,7 @@ repo_result create_character( server_db &db, const std::string &account_id,
     if( has_nul( data ) ) {
         return invalid_input( "data con un byte NUL" );
     }
-    if( savegame_version <= 0 ) {
+    if( savegame_version && *savegame_version <= 0 ) {
         return invalid_input( "savegame_version debe ser > 0" );
     }
     repo_result r;
@@ -436,13 +437,16 @@ repo_result create_character( server_db &db, const std::string &account_id,
         return r;
     }
     // Only the 9 columns the role may insert; id, status ('alive'),
-    // version (0) and created_at come from their defaults.
+    // version (0) and created_at come from their defaults. An empty
+    // savegame_version binds SQL NULL.
     const db_result q = db.query(
                             "insert into characters (account_id, world_id, name, data, pos_x, pos_y, pos_z, saved_at, "
                             "savegame_version) values ($1::uuid, $2::uuid, $3, $4::jsonb, $5::int, $6::int, $7::int, "
                             "now(), $8::int) returning id::text, version",
                             params_t{ account_id, world_id, name, data, std::to_string( x ), std::to_string( y ),
-                                      std::to_string( z ), std::to_string( savegame_version ) } );
+                                      std::to_string( z ),
+                                      savegame_version ? std::optional<std::string>( std::to_string( *savegame_version ) ) :
+                                      std::nullopt } );
     if( q.ok ) {
         stored_character c;
         c.id = q.value( 0, 0 );

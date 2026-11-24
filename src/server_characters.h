@@ -138,11 +138,15 @@ repo_result alive_character( server_db &db, const std::string &account_id,
 // won the race (23505 on characters_one_alive_uidx) the existing alive row
 // is re-read and returned with created=false (both callers get the same id).
 // Other 23505/23503 -> permanent_error. name: 1-128 bytes of valid
-// UTF-8, no control characters. savegame_version > 0.
+// UTF-8, no control characters. savegame_version > 0, or empty = SQL NULL
+// (Ruling 14: the admission of Task 9 inserts a NEW character as data='{}'
+// with savegame_version NULL = "not created yet"; Task 10 builds the avatar
+// and its first save writes both).
 repo_result create_character( server_db &db, const std::string &account_id,
                               const std::string &world_id, const std::string &name,
                               const std::string &data, int x, int y, int z,
-                              int savegame_version, stored_character &out, bool &created );
+                              std::optional<int> savegame_version, stored_character &out,
+                              bool &created );
 
 // Versioned save of an ALIVE character:
 //   update characters set data=$1::jsonb, pos_x=$2, pos_y=$3, pos_z=$4,

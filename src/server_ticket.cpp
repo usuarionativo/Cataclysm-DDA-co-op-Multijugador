@@ -928,6 +928,11 @@ int ticket_selftest_impl( const std::string &vectors_path )
 
 } // namespace
 
+std::string ticket_sign_for_test( const std::string &secret, const std::string &payload )
+{
+    return sign_for_test( secret, payload );
+}
+
 namespace server_headless
 {
 

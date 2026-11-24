@@ -1,4 +1,5 @@
 #include "net_server.h"
+#include "net_protocol_ticket.h"
 #include <enet/enet.h>
 #include <algorithm>
 #include <cstdio>
@@ -20,7 +21,7 @@ NetServer::~NetServer() {
     stop();
 }
 
-bool NetServer::start( uint16_t port, int max_clients ) {
+bool NetServer::start( uint16_t port, int max_clients, const char *bind_ip ) {
     if( !enet_init_once() ) {
         return false;
     }
@@ -28,6 +29,10 @@ bool NetServer::start( uint16_t port, int max_clients ) {
     ENetAddress addr;
     addr.host = ENET_HOST_ANY;
     addr.port = port;
+    if( bind_ip != nullptr && enet_address_set_host_ip( &addr, bind_ip ) != 0 ) {
+        fprintf( stderr, "[server] Invalid bind address %s\n", bind_ip );
+        return false;
+    }
 
     host_ = enet_host_create( &addr, static_cast<size_t>( max_clients ),
                                NET_CHANNEL_COUNT, 0, 0 );
@@ -87,6 +92,14 @@ void NetServer::handle_event( const ENetEvent &ev ) {
 
         case ENET_EVENT_TYPE_RECEIVE: {
             auto cid = static_cast<uint32_t>( reinterpret_cast<uintptr_t>( ev.peer->data ) );
+
+            if( ticket_mode_ ) {
+                // Ticket mode has its own path; the legacy one below is
+                // unchanged and only runs with ticket mode OFF (the default).
+                handle_receive_ticket_mode( cid, ev.packet->data, ev.packet->dataLength );
+                enet_packet_destroy( ev.packet );
+                break;
+            }
 
             if( on_message_ ) {
                 on_message_( cid, ev.packet->data, ev.packet->dataLength );
@@ -181,4 +194,114 @@ void NetServer::send_to( uint32_t client_id, const void *data, size_t len, bool 
 
 uint32_t NetServer::next_id() {
     return next_id_++;
+}
+
+uint16_t NetServer::bound_port() const {
+    return host_ != nullptr ? host_->address.port : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Ticket mode (I3, Task 9). Only reached when set_ticket_mode( true ) was
+// called; with the default (false) none of this runs.
+// ---------------------------------------------------------------------------
+
+void NetServer::handle_receive_ticket_mode( uint32_t cid, const uint8_t *data, size_t len ) {
+    auto it = std::find_if( clients_.begin(), clients_.end(),
+    [cid]( const NetClientInfo &c ) { return c.id == cid; } );
+    if( it == clients_.end() || it->closing ) {
+        ++ticket_stats_.unauthenticated_dropped;
+        return;
+    }
+    const bool authenticated = it->authenticated;
+    if( len < sizeof( NetHeader ) ) {
+        // Too short for a header: only an authenticated client's packets
+        // reach on_message (as in legacy mode); garbage of others is dropped.
+        if( authenticated && on_message_ ) {
+            on_message_( cid, data, len );
+        } else if( !authenticated ) {
+            ++ticket_stats_.unauthenticated_dropped;
+        }
+        return;
+    }
+    NetHeader hdr;
+    std::memcpy( &hdr, data, sizeof( hdr ) );
+
+    if( hdr.type == NetMsgType::HANDSHAKE ) {
+        // The legacy handshake never authenticates in ticket mode (whatever
+        // its size) and is not delivered. Answered in the legacy format so a
+        // legacy client prints the reason.
+        ++ticket_stats_.legacy_handshakes_rejected;
+        NetHandshakeAck ack{};
+        ack.header.type     = NetMsgType::HANDSHAKE_ACK;
+        ack.header.sequence = hdr.sequence;
+        ack.accepted        = 0;
+        ack.player_id       = 0;
+        std::strncpy( ack.reject_reason, "ticket handshake required (protocol 2)",
+                      sizeof( ack.reject_reason ) - 1 );
+        send_to( cid, &ack, sizeof( ack ), true );
+        printf( "[server] Client %u: legacy handshake refused (ticket mode)\n", cid );
+        return;
+    }
+
+    const bool deliver = authenticated || hdr.type == NET_MSG_HANDSHAKE_TICKET ||
+                         hdr.type == NetMsgType::PING;
+    if( !deliver ) {
+        ++ticket_stats_.unauthenticated_dropped;
+        return;
+    }
+    if( on_message_ ) {
+        // `it` is not used after this call (the callback may touch clients_).
+        on_message_( cid, data, len );
+    }
+    if( hdr.type == NetMsgType::PING && len >= sizeof( NetPing ) ) {
+        NetPing ping;
+        std::memcpy( &ping, data, sizeof( ping ) );
+        NetPong pong{};
+        pong.header.type     = NetMsgType::PONG;
+        pong.header.sequence = ping.header.sequence;
+        pong.timestamp_ms    = ping.timestamp_ms;
+        pong.server_tick     = 0;
+        send_to( cid, &pong, sizeof( pong ), false );
+    }
+}
+
+bool NetServer::set_client_authenticated( uint32_t client_id, bool authenticated ) {
+    auto it = std::find_if( clients_.begin(), clients_.end(),
+    [client_id]( const NetClientInfo &c ) { return c.id == client_id; } );
+    if( it == clients_.end() ) {
+        return false;
+    }
+    // A closing client never becomes authenticated again.
+    it->authenticated = authenticated && !it->closing;
+    return it->authenticated == authenticated;
+}
+
+bool NetServer::is_client_authenticated( uint32_t client_id ) const {
+    auto it = std::find_if( clients_.begin(), clients_.end(),
+    [client_id]( const NetClientInfo &c ) { return c.id == client_id; } );
+    return it != clients_.end() && it->authenticated;
+}
+
+bool NetServer::has_client( uint32_t client_id ) const {
+    return std::any_of( clients_.begin(), clients_.end(),
+    [client_id]( const NetClientInfo &c ) { return c.id == client_id; } );
+}
+
+bool NetServer::disconnect_client( uint32_t client_id, uint32_t reason ) {
+    auto it = std::find_if( clients_.begin(), clients_.end(),
+    [client_id]( const NetClientInfo &c ) { return c.id == client_id; } );
+    if( it == clients_.end() ) {
+        return false;
+    }
+    it->authenticated = false;
+    if( !it->closing && it->peer != nullptr ) {
+        it->closing = true;
+        // _later: the packets already queued (ack, notice) go out first
+        // (enet_peer_disconnect would drop them: it resets the queues).
+        enet_peer_disconnect_later( it->peer, reason );
+        if( host_ != nullptr ) {
+            enet_host_flush( host_ );
+        }
+    }
+    return true;
 }

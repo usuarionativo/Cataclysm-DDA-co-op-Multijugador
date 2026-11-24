@@ -5,6 +5,7 @@
 #include "server_headless.h"
 #include "server_world_step.h"
 #if defined(CATA_SERVER_DB)
+#include "server_admission.h"
 #include "server_characters.h"
 #endif
 #include <algorithm>
@@ -181,6 +182,12 @@ static void print_usage( const char *prog ) {
             "                      does not boot the engine): runs against cdda_test with the\n"
             "                      engine role (DATABASE_URL) and the CHARTEST_* fixtures of\n"
             "                      infra/engine-characters.sh, and exits\n" );
+    printf( "  --admission-selftest\n"
+            "                      Ticket handshake and admission gate (DB=ON build; does not\n"
+            "                      boot the engine): NetServer in ticket mode on 127.0.0.1\n"
+            "                      (ephemeral UDP port), test clients, cdda_test with the engine\n"
+            "                      role (DATABASE_URL), TICKET_SECRET and the ADMTEST_* fixtures\n"
+            "                      of infra/engine-admission.sh, and exits\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
@@ -254,6 +261,7 @@ int main( int argc, char *argv[] ) {
     bool jsonb_spike = false;
     std::string spike_sabotage;
     bool characters_selftest = false;
+    bool admission_selftest = false;
 #endif
     int expect_turn = 0;
     std::string expect_marker;
@@ -315,6 +323,8 @@ int main( int argc, char *argv[] ) {
             spike_sabotage = argv[++i];
         } else if( std::strcmp( argv[i], "--characters-selftest" ) == 0 ) {
             characters_selftest = true;
+        } else if( std::strcmp( argv[i], "--admission-selftest" ) == 0 ) {
+            admission_selftest = true;
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -372,6 +382,12 @@ int main( int argc, char *argv[] ) {
     if( characters_selftest ) {
         // No engine boot: libpq, the repository and the writer threads only.
         const int rc = server_characters::run_characters_selftest();
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+    if( admission_selftest ) {
+        // No engine boot: ENet, libpq and the admission worker threads only.
+        const int rc = server_admission::run_admission_selftest();
         std::fflush( nullptr );
         std::_Exit( rc );
     }

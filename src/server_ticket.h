@@ -76,4 +76,10 @@ ticket_error verify_ticket( const std::string &secret, const std::string &ticket
 // never contains its value.
 std::string read_ticket_secret_from_env( std::string *err = nullptr );
 
+// TEST ONLY (selftests): a ticket over arbitrary payload bytes, signed like
+// the gateway's ticket.Sign (base64url(payload) "." base64url(HMAC-SHA256(
+// secret, payload_b64))). Empty if the secret is empty. The server never
+// signs tickets; only --ticket-selftest and --admission-selftest call it.
+std::string ticket_sign_for_test( const std::string &secret, const std::string &payload );
+
 #endif // CATA_SRC_SERVER_TICKET_H
