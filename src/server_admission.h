@@ -169,6 +169,23 @@ struct gate_options {
     // not count (the NetServer's peer reserve absorbs them).
     size_t max_unadmitted = 16;
     size_t max_unadmitted_per_ip = 4;
+    // A connection never admitted that is being closed (rejected after its
+    // handshake: the ack was already queued and flushed) is dropped at once
+    // (NetServer::drop_client) after this grace, so a mute peer cannot keep
+    // its ENet slot until ENet's own timeout. Such connections also COUNT in
+    // both caps above while they last.
+    std::chrono::milliseconds closing_grace{ 1000 };
+    // Same bound for a connection that WAS admitted and is being closed
+    // gracefully (replaced, denied): the notice must arrive, but a mute peer
+    // is dropped after this.
+    std::chrono::milliseconds admitted_close_grace{ 5000 };
+    // Admitted connections at the same time (Task 10: the server's
+    // --players). A valid ticket of an account WITHOUT an active connection
+    // gets `server_full` on the tick thread, before any database work, when
+    // this many are admitted; re-checked when the worker's result is applied
+    // (several pending requests). A replacement of the SAME account never
+    // counts as one more.
+    size_t max_admitted = 8;
     // Single-use tickets (Ruling 17): SHA-256 of every ticket handed to the
     // worker is remembered until its exp; a second use is rejected
     // `ticket_signature` ("ticket ya usado" in the log) without any DB work.
@@ -249,6 +266,8 @@ struct gate_stats {
     uint64_t capped_unadmitted = 0;     // connections dropped by max_unadmitted
     uint64_t capped_per_ip = 0;         // connections dropped by max_unadmitted_per_ip
     uint64_t denied = 0;                // deny() calls that denied a client
+    uint64_t closing_dropped = 0;       // closing peers dropped after their grace
+    uint64_t rejected_admitted_cap = 0; // server_full because of max_admitted
     uint64_t queue_high_water = 0;
     uint64_t queued = 0;                // now
     bool in_flight = false;             // now
@@ -319,6 +338,9 @@ class admission_gate
             std::string character_id;
             // header.sequence of the client's ticket handshake (echoed in acks).
             uint32_t sequence = 0;
+            // It was admitted at some point (a closing one was replaced or
+            // denied, not rejected).
+            bool was_admitted = false;
         };
         struct digest_hash {
             size_t operator()( const std::array<uint8_t, 32> &d ) const;

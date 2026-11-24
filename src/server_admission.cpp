@@ -467,7 +467,9 @@ void admission_gate::close_conn( uint32_t client_id, NetReject reason )
         return;
     }
     if( it != conns_.end() ) {
+        // `since` = start of the closing grace (tick() drops it after).
         it->second.state = conn_state::closing;
+        it->second.since = steady::now();
     }
 }
 
@@ -568,7 +570,10 @@ void admission_gate::on_net_connect( const NetClientInfo &info )
     size_t total = 0;
     size_t same_ip = 0;
     for( const auto &kv : conns_ ) {
-        if( kv.second.state == conn_state::awaiting || kv.second.state == conn_state::pending ) {
+        // A never-admitted connection being closed still holds its ENet
+        // peer until dropped (closing_grace): it counts too (Ruling 18, R1).
+        if( kv.second.state == conn_state::awaiting || kv.second.state == conn_state::pending ||
+            ( kv.second.state == conn_state::closing && !kv.second.was_admitted ) ) {
             ++total;
             same_ip += kv.second.address == info.address ? 1 : 0;
         }
@@ -790,6 +795,17 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
             return;
         }
     }
+    // Admitted cap, before any DB work (a replacement of the same account
+    // does not count). Not burned: the ticket is not enqueued.
+    if( by_account_.size() >= opt_.max_admitted && by_account_.find( payload.acc ) == by_account_.end() ) {
+        {
+            std::lock_guard<std::mutex> lk( m_ );
+            ++st_.rejected_admitted_cap;
+        }
+        reject( client_id, NetReject::server_full,
+                "servidor lleno (" + std::to_string( opt_.max_admitted ) + " conexiones admitidas)", nullptr );
+        return;
+    }
 
     const int64_t margin = saturating_sub( payload.exp, now );
     const int64_t ticket_exp = payload.exp;
@@ -857,8 +873,20 @@ void admission_gate::apply_result( admission_result &r )
         reject( cid, r.code, r.log_detail, &r );
         return;
     }
-    // One active connection per account: the NEWEST wins.
+    // Admitted cap re-checked here (several requests of different accounts
+    // may have been pending at once). The DB part already ran (the row may
+    // have been created: it stays '{}' and is reused later).
     auto a = by_account_.find( r.account );
+    if( a == by_account_.end() && by_account_.size() >= opt_.max_admitted ) {
+        {
+            std::lock_guard<std::mutex> lk( m_ );
+            ++st_.rejected_admitted_cap;
+        }
+        reject( cid, NetReject::server_full,
+                "servidor lleno (" + std::to_string( opt_.max_admitted ) + " conexiones admitidas)", nullptr );
+        return;
+    }
+    // One active connection per account: the NEWEST wins.
     if( a != by_account_.end() && a->second != cid ) {
         const uint32_t old = a->second;
         r.replaced_client_id = old;
@@ -890,6 +918,7 @@ void admission_gate::apply_result( admission_result &r )
         return;
     }
     it->second.state = conn_state::admitted;
+    it->second.was_admitted = true;
     it->second.since = steady::now();
     it->second.account = r.account;
     it->second.character_id = r.character_id;
@@ -931,12 +960,27 @@ std::vector<admission_event> admission_gate::tick()
     const steady::time_point now = steady::now();
     std::vector<uint32_t> idle;
     std::vector<uint32_t> slow;
+    std::vector<uint32_t> stale_closing;
     for( const auto &kv : conns_ ) {
         if( kv.second.state == conn_state::awaiting && now - kv.second.since >= opt_.handshake_timeout ) {
             idle.push_back( kv.first );
         } else if( kv.second.state == conn_state::pending && now - kv.second.since >= opt_.admission_timeout ) {
             slow.push_back( kv.first );
+        } else if( kv.second.state == conn_state::closing &&
+                   now - kv.second.since >= ( kv.second.was_admitted ? opt_.admitted_close_grace : opt_.closing_grace ) ) {
+            stale_closing.push_back( kv.first );
         }
+    }
+    // A closing peer that did not finish its graceful disconnection within
+    // its grace (the ack/notice was queued and flushed long ago) is dropped
+    // at once: a mute peer must not keep its ENet slot (R1). Silent: it was
+    // already reported (rejected / replaced / denied / timed_out).
+    for( const uint32_t id : stale_closing ) {
+        {
+            std::lock_guard<std::mutex> lk( m_ );
+            ++st_.closing_dropped;
+        }
+        drop_conn( id, NetReject::none );
     }
     for( const uint32_t id : idle ) {
         {

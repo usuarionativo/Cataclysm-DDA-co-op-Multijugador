@@ -1645,9 +1645,12 @@ int run_impl( int &step )
         if( !blk.wait_entries( 1, 10000 ) ) {
             return at_fail( step, "el hilo de admisión no tomó la primera petición" );
         }
+        std::string full_ticket;   // the ticket of the last (server_full) request
         for( uint32_t id = first_id + 1; id <= first_id + 69; ++id ) {
             gq.on_net_connect( fake_info( id ) );
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[7], world, std::nullopt, valid_exp() ) );
+            const std::string t = make_ticket( acc[7], world, std::nullopt, valid_exp() );
+            full_ticket = t;
+            const std::vector<uint8_t> f = ticket_frame( t );
             gq.on_net_message( id, f.data(), f.size() );
         }
         collect( evq, gq.tick() );
@@ -1680,6 +1683,16 @@ int run_impl( int &step )
             count_chars( *dbt, acc[7], world ) != std::make_pair( 1, 1 ) ) {
             return at_fail( step, "tras vaciar la cola: replaced=" + std::to_string( replaced ) + " registradas=" +
                             std::to_string( gq.registered_count() ) + " (se esperaban 64 y 1, y un personaje)" );
+        }
+        // A server_full rejection does not burn the ticket: the SAME ticket,
+        // with room in the queue now, is admitted.
+        fake_submit( gq, first_id + 100, full_ticket );
+        if( !wait_until( [&]() {
+        collect( evq, gq.tick() );
+            return count_events( evq, admission_event::kind::admitted, first_id + 100 ) +
+                   count_events( evq, admission_event::kind::rejected, first_id + 100 ) == 1;
+        }, 15000 ) || count_events( evq, admission_event::kind::admitted, first_id + 100 ) != 1 ) {
+            return at_fail( step, "el MISMO ticket rechazado con server_full no se admitió al haber hueco (se quemó)" );
         }
         audits.add( gq.stats() );
         gq.stop();
@@ -1918,6 +1931,16 @@ int run_impl( int &step )
         if( !answered( 91003 ) || count_events( evr, admission_event::kind::admitted, 91003 ) != 1 ||
             count_events( evr, admission_event::kind::replaced, 91001 ) != 1 || gr.stats().used_tickets != 2 ) {
             return at_fail( step, "un ticket DISTINTO de la misma cuenta debía admitirse (y reemplazar al primero), 2 en caché" );
+        }
+        // One second before t1's exp the entry must still be there.
+        clk.store( t0 + 59 );
+        collect( evr, gr.tick() );
+        fake_submit( gr, 91005, t1 );
+        collect( evr, gr.tick() );
+        const admission_event *early = find_event( evr, admission_event::kind::rejected, 91005 );
+        if( gr.stats().used_tickets != 2 || early == nullptr || early->code != NetReject::ticket_signature ) {
+            return at_fail( step, "en exp-1 la caché debía conservar el ticket (en caché=" +
+                            std::to_string( gr.stats().used_tickets ) + ") y su reuso dar ticket_signature" );
         }
         clk.store( t0 + 62 );
         collect( evr, gr.tick() );
@@ -2256,11 +2279,304 @@ int run_impl( int &step )
                             ( again ? "true" : "false" ) + ", desregistrado=" + ( unregistered ? "sí" : "no" ) );
         }
     }
+    {
+        // A handshake from a client id the gate never saw is ignored and counted.
+        NetServer dummy;
+        admission_gate gu( dummy, base_options( url, world, cap ) );
+        if( !gu.start( err ) ) {
+            return at_fail( step, "gu.start: " + err );
+        }
+        const gate_stats su0 = gu.stats();
+        const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[5], world, std::nullopt, valid_exp() ) );
+        const bool consumed = gu.on_net_message( 999999, f.data(), f.size() );
+        const std::vector<admission_event> evu = gu.tick();
+        const gate_stats su1 = gu.stats();
+        gu.stop();
+        if( !consumed || !evu.empty() || su1.ignored_unauthenticated != su0.ignored_unauthenticated + 1 ||
+            su1.enqueued != su0.enqueued ) {
+            return at_fail( step, "handshake de un id desconocido: debía ignorarse y contarse (eventos=" +
+                            std::to_string( evu.size() ) + ")" );
+        }
+    }
+    {
+        // max_admitted = 1: another account -> server_full on the tick thread
+        // (no DB); the SAME account replaces; two pending for different
+        // accounts -> the second is refused when its result is applied.
+        NetServer dummy;
+        gate_options om = base_options( url, world, cap );
+        om.max_admitted = 1;
+        admission_gate gm( dummy, om );
+        if( !gm.start( err ) ) {
+            return at_fail( step, "gm.start: " + err );
+        }
+        std::vector<admission_event> evm;
+        auto answered = [&]( uint32_t id ) {
+            return wait_until( [&]() {
+                collect( evm, gm.tick() );
+                return count_events( evm, admission_event::kind::admitted, id ) +
+                       count_events( evm, admission_event::kind::rejected, id ) == 1;
+            }, 15000 );
+        };
+        fake_submit( gm, 95001, make_ticket( acc[5], world, std::nullopt, valid_exp() ) );
+        if( !answered( 95001 ) || count_events( evm, admission_event::kind::admitted, 95001 ) != 1 ) {
+            return at_fail( step, "max_admitted=1: el primero no se admitió" );
+        }
+        const gate_stats sm0 = gm.stats();
+        fake_submit( gm, 95002, make_ticket( acc[6], world, std::nullopt, valid_exp() ) );
+        collect( evm, gm.tick() );
+        const admission_event *full = find_event( evm, admission_event::kind::rejected, 95002 );
+        const gate_stats sm1 = gm.stats();
+        if( full == nullptr || full->code != NetReject::server_full || sm1.enqueued != sm0.enqueued ||
+            sm1.rejected_admitted_cap != 1 ) {
+            return at_fail( step, std::string( "max_admitted=1: otra cuenta debía dar server_full al instante sin BD (" ) +
+                            ( full != nullptr ? net_reject_name( full->code ) : "sin rechazo inmediato" ) + ", encolados +" +
+                            std::to_string( sm1.enqueued - sm0.enqueued ) + ")" );
+        }
+        fake_submit( gm, 95003, make_ticket( acc[5], world, std::nullopt, valid_exp() ) );
+        if( !answered( 95003 ) || count_events( evm, admission_event::kind::admitted, 95003 ) != 1 ||
+            count_events( evm, admission_event::kind::replaced, 95001 ) != 1 ) {
+            return at_fail( step, "max_admitted=1: un reemplazo de la MISMA cuenta debía admitirse" );
+        }
+        audits.add( gm.stats() );
+        gm.stop();
+
+        NetServer dummy2;
+        worker_blocker blk;
+        gate_options om2 = base_options( url, world, cap );
+        om2.max_admitted = 1;
+        om2.fault_injector = blk.hook();
+        admission_gate gm2( dummy2, om2 );
+        if( !gm2.start( err ) ) {
+            return at_fail( step, "gm2.start: " + err );
+        }
+        std::vector<admission_event> ev2;
+        fake_submit( gm2, 96001, make_ticket( acc[5], world, std::nullopt, valid_exp() ) );
+        fake_submit( gm2, 96002, make_ticket( acc[6], world, std::nullopt, valid_exp() ) );
+        if( !blk.wait_entries( 1, 10000 ) ) {
+            return at_fail( step, "max_admitted (aplicación): el hilo no tomó la petición" );
+        }
+        blk.open();
+        if( !wait_until( [&]() {
+        collect( ev2, gm2.tick() );
+            return count_events( ev2, admission_event::kind::admitted, 96001 ) +
+                   count_events( ev2, admission_event::kind::rejected, 96002 ) == 2;
+        }, 15000 ) ) {
+            return at_fail( step, "max_admitted (aplicación): la segunda cuenta pendiente no se rechazó al aplicar" );
+        }
+        const admission_event *late_full = find_event( ev2, admission_event::kind::rejected, 96002 );
+        const bool ok2 = late_full->code == NetReject::server_full && gm2.registered_count() == 1;
+        audits.add( gm2.stats() );
+        gm2.stop();
+        if( !ok2 ) {
+            return at_fail( step, std::string( "max_admitted (aplicación): código " ) + net_reject_name( late_full->code ) );
+        }
+    }
     at_ok( step, "deny() de un admitido -> true, evento denied (código y cuenta), desregistrado y no admitido; deny "
-           "repetido o de un cliente desconocido -> false" );
+           "repetido o de un cliente desconocido -> false; handshake de un id desconocido ignorado y contado; "
+           "max_admitted=1: otra cuenta -> server_full al instante sin BD, la misma cuenta reemplaza, y dos pendientes "
+           "de cuentas distintas -> la segunda server_full al aplicar" );
 
     // ---------------------------------------------------------------- 18
+    // Closing peers count in the caps and are dropped after a short grace
+    // (real NetServer: a mute peer would otherwise hold its ENet slot).
     step = 18;
+    watchdog.arm( step, 90 );
+    {
+        NetServer srvr;
+        srvr.set_peer_reserve( 2 );
+        if( !srvr.start( 0, 2, "127.0.0.1" ) ) {
+            return at_fail( step, "NetServer del paso 18 no arranca" );
+        }
+        gate_options orr = base_options( url, world, cap );
+        orr.max_unadmitted = 100;
+        orr.max_unadmitted_per_ip = 3;
+        orr.closing_grace = std::chrono::milliseconds( 1500 );
+        admission_gate grr( srvr, orr );
+        if( !grr.start( err ) ) {
+            return at_fail( step, "grr.start: " + err );
+        }
+        tick_loop loopr( srvr, &grr );
+        loopr.start();
+        const uint16_t portr = srvr.bound_port();
+        std::vector<uint8_t> bad = ticket_frame( make_ticket( acc[8], world, std::nullopt, valid_exp() ) );
+        bad.resize( 100 );
+        // 4 x "connect + wrong-size handshake + silence" from one IP (cap 3,
+        // 4 ENet peers in total). The clients are never serviced again, so
+        // they never acknowledge the server's disconnection.
+        std::vector<std::unique_ptr<NetTicketClient>> mute;
+        for( size_t i = 0; i < 4; ++i ) {
+            mute.push_back( std::make_unique<NetTicketClient>() );
+            if( !mute.back()->open( "127.0.0.1", portr, 3000, err ) ) {
+                return at_fail( step, "conexión muda " + std::to_string( i ) + ": " + err );
+            }
+            if( !wait_until( [&]() {
+            return loopr.locked( [&]() {
+                    return loopr.connects.size() == i + 1;
+                } );
+            }, 3000 ) ) {
+                return at_fail( step, "el servidor no vio la conexión muda " + std::to_string( i ) );
+            }
+            mute.back()->send_raw( bad.data(), bad.size(), true );
+            if( i < 3 && !wait_until( [&]() {
+            return grr.stats().rejected_malformed == i + 1;
+            }, 3000 ) ) {
+                return at_fail( step, "el saludo erróneo " + std::to_string( i ) + " no se rechazó" );
+            }
+        }
+        const long long t_last = at_now_ms();
+        const gate_stats sr = grr.stats();
+        if( sr.capped_per_ip != 1 || sr.rejected_malformed != 3 ) {
+            return at_fail( step, "las conexiones closing no cuentan en el tope por IP: capped_per_ip=" +
+                            std::to_string( sr.capped_per_ip ) + " rechazos=" + std::to_string( sr.rejected_malformed ) +
+                            " (se esperaba que la cuarta se cerrara por el tope 3)" );
+        }
+        if( !wait_until( [&]() {
+        return loopr.locked( [&]() {
+                return srvr.active_peer_count() == 0 && srvr.client_count() == 0;
+            } );
+        }, 3500 ) ) {
+            return at_fail( step, "tras la gracia (1,5 s) las plazas de los pares mudos no se liberaron: clientes/pares = " +
+                            loopr.locked( [&]() {
+                                return std::to_string( srvr.client_count() ) + "/" + std::to_string( srvr.active_peer_count() );
+                            } ) + " (se esperaba 0/0 en < 3,5 s; sin la gracia ENet los retiene >= 5 s)" );
+        }
+        const long long freed_ms = at_now_ms() - t_last;
+        NetTicketClient legit;
+        NetHandshakeTicketAck al;
+        if( !wire_admit( legit, portr, make_ticket( acc[8], world, std::nullopt, valid_exp() ), al, err ) ||
+            al.accepted != 1 ) {
+            return at_fail( step, "tras liberar las plazas un cliente legítimo no entró: " + err + " " + describe_ack( al ) );
+        }
+        const gate_stats sr2 = grr.stats();
+        legit.disconnect( 1000 );
+        loopr.stop();
+        audits.add( grr.stats() );
+        grr.stop();
+        srvr.stop();
+        at_ok( step, "una IP repite 'conectar + saludo de 100 bytes + silencio' 4 veces con tope 3: las closing cuentan "
+               "(la cuarta se cierra por el tope), y a los " + std::to_string( freed_ms ) + " ms las plazas quedan libres "
+               "(0 clientes, 0 pares ENet; closing_dropped=" + std::to_string( sr2.closing_dropped ) + "); un cliente "
+               "con ticket entra" );
+    }
+
+    // ---------------------------------------------------------------- 19
+    // Late `ok` for a connection that still exists as `closing` (real
+    // NetServer), and deny() on the wire.
+    step = 19;
+    watchdog.arm( step, 90 );
+    {
+        NetServer srvl;
+        if( !srvl.start( 0, 8, "127.0.0.1" ) ) {
+            return at_fail( step, "NetServer del paso 19 no arranca" );
+        }
+        worker_blocker blk;
+        blk.open();
+        gate_options olt = base_options( url, world, cap );
+        olt.fault_injector = blk.hook();
+        olt.admission_timeout = std::chrono::milliseconds( 300 );
+        olt.closing_grace = std::chrono::milliseconds( 4000 );
+        admission_gate glt( srvl, olt );
+        if( !glt.start( err ) ) {
+            return at_fail( step, "glt.start: " + err );
+        }
+        tick_loop loopl( srvl, &glt );
+        loopl.start();
+        const uint16_t portl = srvl.bound_port();
+        NetTicketClient live;
+        NetHandshakeTicketAck alive;
+        if( !wire_admit( live, portl, make_ticket( acc[9], world, std::nullopt, valid_exp() ), alive, err ) ||
+            alive.accepted != 1 ) {
+            return at_fail( step, "la conexión viva no se admitió: " + err );
+        }
+        const uint32_t pid_live = alive.player_id;
+        blk.close();
+        // The second client of the same account: its request times out
+        // (300 ms) while the worker is blocked; the client is not serviced,
+        // so its connection stays `closing` when the late `ok` arrives.
+        NetTicketClient late;
+        if( !late.open( "127.0.0.1", portl, 3000, err ) ||
+            !late.send_ticket( make_ticket( acc[9], world, std::nullopt, valid_exp() ) ) ) {
+            return at_fail( step, "segundo cliente: " + err );
+        }
+        uint32_t pid_late = 0;
+        if( !wait_until( [&]() {
+        return loopl.locked( [&]() {
+                for( const admission_event &e : loopl.events ) {
+                    if( e.type == admission_event::kind::timed_out && e.code == NetReject::unavailable ) {
+                        pid_late = e.client_id;
+                    }
+                }
+                return pid_late != 0 && srvl.has_client( pid_late );
+            } );
+        }, 5000 ) ) {
+            return at_fail( step, "la petición del segundo cliente no venció (o su conexión ya no existe)" );
+        }
+        const uint64_t discarded0 = glt.stats().results_discarded;
+        blk.open();
+        if( !wait_until( [&]() {
+        return glt.stats().results_discarded == discarded0 + 1;
+        }, 10000 ) ) {
+            return at_fail( step, "el ok tardío de una conexión closing no se descartó" );
+        }
+        at_sleep_ms( 100 );
+        std::string why;
+        loopl.locked( [&]() {
+            if( count_events( loopl.events, admission_event::kind::admitted, pid_late ) != 0 ) {
+                why = "la conexión closing fue admitida";
+            } else if( count_events( loopl.events, admission_event::kind::replaced, pid_live ) != 0 ) {
+                why = "la conexión viva fue expulsada (replaced)";
+            } else if( glt.client_of_account( acc[9] ) != pid_live || !srvl.is_client_authenticated( pid_live ) ) {
+                why = "la cuenta ya no apunta a la conexión viva";
+            }
+            return 0;
+        } );
+        if( !why.empty() ) {
+            return at_fail( step, "ok tardío de una conexión closing: " + why );
+        }
+        // deny() on the wire: the client gets the ack with the code and the
+        // disconnection; no spurious `disconnected` event afterwards.
+        const bool denied = loopl.locked( [&]() {
+            return glt.deny( pid_live, NetReject::unavailable );
+        } );
+        NetHandshakeTicketAck dack;
+        NetHandshakeAck dleg;
+        std::memset( &dack, 0, sizeof( dack ) );
+        const bool got_ack = live.wait_ack( 5000, dack, dleg ) == NetTicketClient::ack_kind::ticket;
+        if( got_ack ) {
+            g_acks.push_back( dack );
+        }
+        uint32_t ddata = 0;
+        const bool got_disc = live.wait_disconnect( 5000, ddata );
+        const bool gone = wait_until( [&]() {
+            return loopl.locked( [&]() {
+                return !srvl.has_client( pid_live );
+            } );
+        }, 5000 );
+        at_sleep_ms( 100 );
+        const bool clean = loopl.locked( [&]() {
+            return glt.client_of_account( acc[9] ) == 0 && glt.registered_count() == 0 &&
+                   count_events( loopl.events, admission_event::kind::denied, pid_live ) == 1 &&
+                   count_events( loopl.events, admission_event::kind::disconnected, pid_live ) == 0;
+        } );
+        loopl.stop();
+        audits.add( glt.stats() );
+        glt.stop();
+        srvl.stop();
+        if( !denied || !got_ack || dack.accepted != 0 || dack.reject_code != NetReject::unavailable || !got_disc ||
+            ddata != static_cast<uint32_t>( NetReject::unavailable ) || !gone || !clean ) {
+            return at_fail( step, std::string( "deny en el cable: devuelto=" ) + ( denied ? "true" : "false" ) + " ack=" +
+                            ( got_ack ? describe_ack( dack ) : std::string( "ninguno" ) ) + " desconexión=" +
+                            ( got_disc ? std::to_string( ddata ) : std::string( "no" ) ) + " limpio=" +
+                            ( clean ? "sí" : "no" ) );
+        }
+    }
+    at_ok( step, "NetServer real: una petición vencida deja la conexión closing y su ok tardío de la misma cuenta se "
+           "descarta (la viva sigue registrada y autenticada, sin admitted ni replaced); deny() en el cable -> el "
+           "cliente recibe el ack unavailable y la desconexión (dato 7), registro vacío, evento denied y ningún "
+           "disconnected" );
+
+    // ---------------------------------------------------------------- 20
+    step = 20;
     watchdog.arm( step, 60 );
     {
         loop.stop();
@@ -2307,7 +2623,7 @@ int run_impl( int &step )
            "(<= 63 bytes, sin DSN/SQL)" );
 
     watchdog.disarm();
-    at_line( "step 19: la limpieza (personajes, cuentas, auditoría) y la verificación de audit_log las hace "
+    at_line( "step 21: la limpieza (personajes, cuentas, auditoría) y la verificación de audit_log las hace "
              "infra/engine-admission.sh" );
     at_line( "AUDIT-EXPECT admission_chr_mismatch=" + std::to_string( audits.mismatch ) + " admission_ok=" +
              std::to_string( audits.ok ) + " admission_rejected=" + std::to_string( audits.rejected ) + " other=0" );
