@@ -3,7 +3,10 @@
 #include "net_server.h"
 #include "server_db.h"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -27,6 +30,7 @@ enum warn_kind : int {
     warn_transient = 2,     // a query failed transiently (DB down, timeout...)
     warn_permanent = 3,     // a query failed permanently (42xxx, 22xxx...)
     warn_reject_db = 4,     // a client rejected `unavailable` because of the DB
+    warn_caps = 5,          // a connection dropped by a slot cap
 };
 
 const char *warn_prefix( int kind )
@@ -162,8 +166,18 @@ const char *event_kind_name( admission_event::kind k )
             return "disconnected";
         case admission_event::kind::timed_out:
             return "timed_out";
+        case admission_event::kind::denied:
+            return "denied";
     }
     return "?";
+}
+
+size_t admission_gate::digest_hash::operator()( const std::array<uint8_t, 32> &d ) const
+{
+    // The key is already a SHA-256: its first bytes are uniformly spread.
+    size_t h = 0;
+    std::memcpy( &h, d.data(), sizeof( h ) );
+    return h;
 }
 
 std::string new_character_name( const std::string &account_id )
@@ -362,7 +376,7 @@ void admission_gate::log( const std::string &line )
 
 void admission_gate::warn_db( int kind, const std::string &line )
 {
-    static_assert( warn_reject_db + 1 == warn_kinds, "one rate-limit slot per warn_kind" );
+    static_assert( warn_caps + 1 == warn_kinds, "one rate-limit slot per warn_kind" );
     if( kind < 0 || kind >= warn_kinds ) {
         log( line );
         return;
@@ -425,7 +439,9 @@ void admission_gate::send_ack( uint32_t client_id, bool accepted, NetReject code
     NetHandshakeTicketAck a;
     std::memset( &a, 0, sizeof( a ) );
     a.header.type = NET_MSG_HANDSHAKE_TICKET_ACK;
-    a.header.sequence = 0;
+    // Echo the client's handshake sequence (0 if it never sent one).
+    auto it = conns_.find( client_id );
+    a.header.sequence = it != conns_.end() ? it->second.sequence : 0;
     a.accepted = accepted ? 1 : 0;
     a.reject_code = code;
     a.player_id = accepted ? client_id : 0;
@@ -453,6 +469,61 @@ void admission_gate::close_conn( uint32_t client_id, NetReject reason )
     if( it != conns_.end() ) {
         it->second.state = conn_state::closing;
     }
+}
+
+void admission_gate::drop_conn( uint32_t client_id, NetReject reason )
+{
+    // NetServer::drop_client removes the client at once and calls
+    // on_disconnect (-> on_net_disconnect, which may already erase the conn:
+    // no iterator is held across this call).
+    server_.drop_client( client_id, static_cast<uint32_t>( reason ) );
+    conns_.erase( client_id );
+}
+
+void admission_gate::purge_used_tickets( int64_t now_unix )
+{
+    for( auto it = used_tickets_.begin(); it != used_tickets_.end(); ) {
+        if( it->second <= now_unix ) {
+            it = used_tickets_.erase( it );
+        } else {
+            ++it;
+        }
+    }
+    std::lock_guard<std::mutex> lk( m_ );
+    st_.used_tickets = used_tickets_.size();
+}
+
+bool admission_gate::deny( uint32_t client_id, NetReject code )
+{
+    auto it = conns_.find( client_id );
+    if( it == conns_.end() || it->second.state != conn_state::admitted ) {
+        return false;
+    }
+    const std::string account = it->second.account;
+    const std::string character = it->second.character_id;
+    auto a = by_account_.find( account );
+    if( a != by_account_.end() && a->second == client_id ) {
+        by_account_.erase( a );
+    }
+    send_ack( client_id, false, code );
+    server_.set_client_authenticated( client_id, false );
+    // closing: its later disconnection produces no `disconnected` event.
+    it->second.state = conn_state::closing;
+    {
+        std::lock_guard<std::mutex> lk( m_ );
+        ++st_.denied;
+    }
+    admission_event e;
+    e.type = admission_event::kind::denied;
+    e.client_id = client_id;
+    e.account = account;
+    e.character_id = character;
+    e.code = code;
+    events_.push_back( std::move( e ) );
+    log( "cliente " + std::to_string( client_id ) + " negado tras admitirlo: " + net_reject_name( code ) +
+         " (cuenta " + account + ")" );
+    close_conn( client_id, code );
+    return true;
 }
 
 void admission_gate::reject( uint32_t client_id, NetReject code, const std::string &detail,
@@ -489,7 +560,37 @@ void admission_gate::on_net_connect( const NetClientInfo &info )
     conn c;
     c.state = conn_state::awaiting;
     c.since = steady::now();
+    c.address = info.address;
     conns_[info.id] = c;
+    // Slot caps (Ruling 18): connections not admitted yet (awaiting or
+    // pending; closing ones are on their way out), in total and per IP. The
+    // NEWEST connection (this one) is dropped at once.
+    size_t total = 0;
+    size_t same_ip = 0;
+    for( const auto &kv : conns_ ) {
+        if( kv.second.state == conn_state::awaiting || kv.second.state == conn_state::pending ) {
+            ++total;
+            same_ip += kv.second.address == info.address ? 1 : 0;
+        }
+    }
+    const bool over_total = total > opt_.max_unadmitted;
+    const bool over_ip = !over_total && same_ip > opt_.max_unadmitted_per_ip;
+    if( !over_total && !over_ip ) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk( m_ );
+        ++( over_total ? st_.capped_unadmitted : st_.capped_per_ip );
+    }
+    admission_event e;
+    e.type = admission_event::kind::rejected;
+    e.client_id = info.id;
+    e.code = NetReject::server_full;
+    events_.push_back( std::move( e ) );
+    warn_db( warn_caps, "conexión " + std::to_string( info.id ) + " de " + info.address + " cerrada: " +
+             ( over_total ? "tope de conexiones sin admitir (" + std::to_string( opt_.max_unadmitted ) + ")" :
+               "tope de conexiones sin admitir por IP (" + std::to_string( opt_.max_unadmitted_per_ip ) + ")" ) );
+    drop_conn( info.id, NetReject::server_full );
 }
 
 void admission_gate::on_net_disconnect( uint32_t client_id )
@@ -553,9 +654,12 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
     }
     auto it = conns_.find( client_id );
     if( it == conns_.end() ) {
-        conn c;
-        c.since = steady::now();
-        it = conns_.emplace( client_id, c ).first;
+        // Not a connection the gate knows (never reported by on_net_connect,
+        // or already dropped/forgotten, e.g. by a slot cap): ignored, so a
+        // dropped client cannot re-create its entry.
+        std::lock_guard<std::mutex> lk( m_ );
+        ++st_.ignored_unauthenticated;
+        return;
     }
     if( it->second.state != conn_state::awaiting ) {
         // No re-admission on the same connection (and nothing while one is
@@ -563,6 +667,12 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
         std::lock_guard<std::mutex> lk( m_ );
         ++st_.ignored_second_handshake;
         return;
+    }
+    {
+        // The caller guarantees len >= sizeof( NetHeader ): echo its sequence.
+        NetHeader h;
+        std::memcpy( &h, data, sizeof( h ) );
+        it->second.sequence = h.sequence;
     }
     if( stopped_ || !worker_alive ) {
         reject( client_id, NetReject::unavailable, "la puerta de admisión está parada", nullptr );
@@ -635,6 +745,15 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
         reject( client_id, NetReject::ticket_expired, skew, nullptr );
         return;
     }
+    // Single-use key: SHA-256 of the exact ticket string (only for a ticket
+    // that verified; the ticket text itself is never kept).
+    std::array<uint8_t, 32> digest{};
+    bool digest_ok = false;
+    if( e == ticket_error::ok ) {
+        unsigned int md_len = 0;
+        digest_ok = EVP_Digest( ticket.data(), ticket.size(), digest.data(), &md_len, EVP_sha256(), nullptr ) == 1 &&
+                    md_len == digest.size();
+    }
     wipe( ticket );
     switch( e ) {
         case ticket_error::ok:
@@ -651,8 +770,29 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
         case ticket_error::expired:
             return;
     }
+    if( !digest_ok ) {
+        reject( client_id, NetReject::unavailable, "no se pudo calcular el SHA-256 del ticket", nullptr );
+        return;
+    }
+    // Ruling 17: a ticket is admitted (handed to the worker) at most once.
+    if( used_tickets_.find( digest ) != used_tickets_.end() ) {
+        {
+            std::lock_guard<std::mutex> lk( m_ );
+            ++st_.replays_rejected;
+        }
+        reject( client_id, NetReject::ticket_signature, "ticket ya usado (repetición)", nullptr );
+        return;
+    }
+    if( used_tickets_.size() >= opt_.max_used_tickets ) {
+        purge_used_tickets( now );
+        if( used_tickets_.size() >= opt_.max_used_tickets ) {
+            reject( client_id, NetReject::server_full, "caché de tickets usados llena", nullptr );
+            return;
+        }
+    }
 
     const int64_t margin = saturating_sub( payload.exp, now );
+    const int64_t ticket_exp = payload.exp;
     if( margin < opt_.skew_warn_s || margin > opt_.future_warn_s ) {
         {
             std::lock_guard<std::mutex> lk( m_ );
@@ -687,6 +827,12 @@ void admission_gate::handle_handshake( uint32_t client_id, const uint8_t *data, 
         return;
     }
     cv_.notify_one();
+    // Remembered once enqueued (a server_full rejection does not burn it).
+    used_tickets_[digest] = ticket_exp;
+    {
+        std::lock_guard<std::mutex> lk( m_ );
+        st_.used_tickets = used_tickets_.size();
+    }
     it->second.state = conn_state::pending;
     it->second.since = steady::now();
 }
@@ -776,6 +922,12 @@ std::vector<admission_event> admission_gate::tick()
     for( admission_result &r : results ) {
         apply_result( r );
     }
+    // Expired entries of the single-use cache, at most once per wall second.
+    const int64_t wall = opt_.clock ? opt_.clock() : wall_clock_now();
+    if( wall != last_purge_s_ && !used_tickets_.empty() ) {
+        last_purge_s_ = wall;
+        purge_used_tickets( wall );
+    }
     const steady::time_point now = steady::now();
     std::vector<uint32_t> idle;
     std::vector<uint32_t> slow;
@@ -797,8 +949,10 @@ std::vector<admission_event> admission_gate::tick()
         e.code = NetReject::none;
         events_.push_back( std::move( e ) );
         log( "cliente " + std::to_string( id ) + ": sin handshake con ticket en " +
-             std::to_string( opt_.handshake_timeout.count() ) + " ms; se desconecta" );
-        close_conn( id, NetReject::none );
+             std::to_string( opt_.handshake_timeout.count() ) + " ms; se cierra al instante" );
+        // Immediate: nothing is queued for it, and a mute peer would hold its
+        // ENet slot until ENet's own timeout with a graceful disconnection.
+        drop_conn( id, NetReject::none );
     }
     for( const uint32_t id : slow ) {
         {
@@ -957,6 +1111,10 @@ admission_result admission_gate::run_request( const admission_request &req, std:
         } else if( !res.audit_ok ) {
             warn_db( warn_permanent, res.log_detail );
         }
+    } catch( const worker_abort_for_test & ) {
+        // TEST HOOK only (fault_injector): kill the worker through the
+        // last-resort path of worker_main().
+        throw;
     } catch( const std::exception &e ) {
         {
             std::lock_guard<std::mutex> lk( m_ );

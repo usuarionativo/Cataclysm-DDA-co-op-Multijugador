@@ -60,8 +60,9 @@ public:
     void on_message( MessageCb cb )       { on_message_    = std::move( cb ); }
 
     // ---- Ticket mode (I3, Task 9; default OFF = legacy behaviour unchanged).
-    // ON: a legacy HANDSHAKE is answered with a legacy-format NetHandshakeAck
-    // (accepted=0, "ticket handshake required") and NEVER authenticates; a
+    // ON: a legacy HANDSHAKE is answered ONCE with a legacy-format
+    // NetHandshakeAck (accepted=0, "ticket handshake required"), NEVER
+    // authenticates, and the connection is closed (disconnect_client); a
     // client is authenticated only through set_client_authenticated() (the
     // admission gate); messages of unauthenticated or closing clients are NOT
     // delivered to on_message, except NET_MSG_HANDSHAKE_TICKET and PING (PING
@@ -78,6 +79,18 @@ public:
     // stays listed (closing = true, authenticated = false) until the
     // disconnect event, which calls on_disconnect as usual. False if unknown.
     bool disconnect_client( uint32_t client_id, uint32_t reason = 0 );
+    // Immediate drop (enet_peer_disconnect_now: one unsequenced DISCONNECT,
+    // the ENet slot is freed at once; nothing queued is delivered). ENet
+    // emits NO disconnect event for it, so the entry is removed here and
+    // on_disconnect is called from inside this call. For mute peers (idle
+    // timeout, slot caps). False if unknown.
+    bool drop_client( uint32_t client_id, uint32_t reason = 0 );
+    // Extra ENet peers beyond max_clients (start() creates the host with
+    // max_clients + reserve), so connections not admitted yet do not take
+    // the players' slots. Call before start(). Default 0 (as before).
+    void set_peer_reserve( int reserve ) { peer_reserve_ = reserve < 0 ? 0 : reserve; }
+    // ENet peers not in the DISCONNECTED state (slots in use); 0 if stopped.
+    int active_peer_count() const;
     const NetTicketModeStats &ticket_mode_stats() const { return ticket_stats_; }
 
 private:
@@ -90,6 +103,7 @@ private:
     std::vector<NetClientInfo>   clients_;
     uint32_t                     next_id_  = 1;
     bool                         ticket_mode_ = false;
+    int                          peer_reserve_ = 0;
     NetTicketModeStats           ticket_stats_;
 
     ConnectCb    on_connect_;

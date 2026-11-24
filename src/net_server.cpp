@@ -34,7 +34,9 @@ bool NetServer::start( uint16_t port, int max_clients, const char *bind_ip ) {
         return false;
     }
 
-    host_ = enet_host_create( &addr, static_cast<size_t>( max_clients ),
+    // peer_reserve_ is 0 unless set_peer_reserve() was called (ticket mode).
+    host_ = enet_host_create( &addr, static_cast<size_t>( max_clients ) +
+                              static_cast<size_t>( peer_reserve_ ),
                                NET_CHANNEL_COUNT, 0, 0 );
     if( !host_ ) {
         fprintf( stderr, "[server] Failed to bind port %u\n", port );
@@ -239,7 +241,10 @@ void NetServer::handle_receive_ticket_mode( uint32_t cid, const uint8_t *data, s
         std::strncpy( ack.reject_reason, "ticket handshake required (protocol 2)",
                       sizeof( ack.reject_reason ) - 1 );
         send_to( cid, &ack, sizeof( ack ), true );
-        printf( "[server] Client %u: legacy handshake refused (ticket mode)\n", cid );
+        // Once per connection: the client is closed (closing = true), so a
+        // second legacy handshake is dropped above without an answer or log.
+        printf( "[server] Client %u: legacy handshake refused (ticket mode); disconnecting\n", cid );
+        disconnect_client( cid, 1 /* NetReject::version */ );
         return;
     }
 
@@ -304,4 +309,39 @@ bool NetServer::disconnect_client( uint32_t client_id, uint32_t reason ) {
         }
     }
     return true;
+}
+
+bool NetServer::drop_client( uint32_t client_id, uint32_t reason ) {
+    auto it = std::find_if( clients_.begin(), clients_.end(),
+    [client_id]( const NetClientInfo &c ) { return c.id == client_id; } );
+    if( it == clients_.end() ) {
+        return false;
+    }
+    ENetPeer *peer = it->peer;
+    // Remove the entry BEFORE any callback (no iterator survives this).
+    clients_.erase( it );
+    if( peer != nullptr ) {
+        // No later ENet event can name this client: the peer is reset now and
+        // its data cleared (a reused slot gets a fresh id on CONNECT).
+        peer->data = nullptr;
+        enet_peer_disconnect_now( peer, reason );
+    }
+    printf( "[server] Client %u dropped\n", client_id );
+    if( on_disconnect_ ) {
+        on_disconnect_( client_id );
+    }
+    return true;
+}
+
+int NetServer::active_peer_count() const {
+    if( host_ == nullptr ) {
+        return 0;
+    }
+    int n = 0;
+    for( size_t i = 0; i < host_->peerCount; ++i ) {
+        if( host_->peers[i].state != ENET_PEER_STATE_DISCONNECTED ) {
+            ++n;
+        }
+    }
+    return n;
 }

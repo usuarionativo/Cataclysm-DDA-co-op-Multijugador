@@ -37,6 +37,7 @@
 #include "server_characters.h"
 #include "server_ticket.h"
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -48,6 +49,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 class NetServer;
@@ -160,14 +162,33 @@ struct gate_options {
     int64_t future_warn_s = 65;
     // Rate limit of the database failure lines (one per kind per interval).
     std::chrono::milliseconds warn_interval{ 10000 };
+    // Connections not admitted yet (awaiting a handshake or pending on the
+    // worker) allowed at the same time, in total and per IP address. A new
+    // connection beyond either cap is dropped at once (the NEWEST one), so
+    // peers without a ticket cannot hold every slot. Closing connections do
+    // not count (the NetServer's peer reserve absorbs them).
+    size_t max_unadmitted = 16;
+    size_t max_unadmitted_per_ip = 4;
+    // Single-use tickets (Ruling 17): SHA-256 of every ticket handed to the
+    // worker is remembered until its exp; a second use is rejected
+    // `ticket_signature` ("ticket ya usado" in the log) without any DB work.
+    // At most this many live entries; with the cache full (after purging the
+    // expired ones) a new ticket gets `server_full`.
+    size_t max_used_tickets = 65536;
     // Wall-clock Unix seconds (default: std::time). Injectable for tests.
     std::function<int64_t()> clock;
     // Log sink (default: stderr with the "[admission] " prefix). Serialized.
     std::function<void( const std::string & )> log;
     // TEST HOOK (empty in production; only --admission-selftest sets it):
     // called on the worker right before the database part of each request;
-    // it may block or throw.
+    // it may block or throw. Throwing worker_abort_for_test kills the worker
+    // (exercises the last-resort path); any other exception is caught per
+    // request.
     std::function<void( const admission_request & )> fault_injector;
+};
+
+// TEST ONLY: see gate_options::fault_injector.
+struct worker_abort_for_test {
 };
 
 struct admission_event {
@@ -179,6 +200,9 @@ struct admission_event {
         disconnected, // an ADMITTED client left (not replaced): Task 10 saves and removes it
         timed_out,    // no valid handshake within handshake_timeout (code none), or the
         // worker did not answer within admission_timeout (code unavailable)
+        denied,       // an admitted client was denied by the caller (deny()): it got
+        // `code`, was unregistered and is being disconnected (no
+        // `disconnected` event follows)
     };
     kind type = kind::rejected;
     uint32_t client_id = 0;
@@ -220,6 +244,11 @@ struct gate_stats {
     uint64_t audit_rejected_rows = 0;
     uint64_t audit_mismatch_rows = 0;
     uint64_t skew_warnings = 0;
+    uint64_t replays_rejected = 0;      // second use of a ticket (single-use cache)
+    uint64_t used_tickets = 0;          // live entries of the single-use cache (now)
+    uint64_t capped_unadmitted = 0;     // connections dropped by max_unadmitted
+    uint64_t capped_per_ip = 0;         // connections dropped by max_unadmitted_per_ip
+    uint64_t denied = 0;                // deny() calls that denied a client
     uint64_t queue_high_water = 0;
     uint64_t queued = 0;                // now
     bool in_flight = false;             // now
@@ -259,7 +288,18 @@ class admission_gate
         // them). Later handshakes get `unavailable`. Idempotent.
         std::vector<admission_event> stop();
 
+        // Denies an ADMITTED client after the fact (Task 10: e.g. a row whose
+        // savegame_version is NULL with data <> '{}', or newer than the
+        // engine): sends it a ticket ack with accepted=0 and `code`, marks it
+        // unauthenticated, unregisters it (if it is still the account's
+        // connection), disconnects it gracefully and emits a `denied` event
+        // (returned by the next tick()). False if the client is not admitted.
+        bool deny( uint32_t client_id, NetReject code );
+
         // ---- Tick thread queries.
+        // NOTE: on_net_message() returns false for a PING of a client that is
+        // NOT admitted (NetServer answers it); the game loop must check
+        // is_admitted() before treating a message as a player's.
         bool is_admitted( uint32_t client_id ) const;
         // 0 if the account has no active connection.
         uint32_t client_of_account( const std::string &account ) const;
@@ -274,8 +314,14 @@ class admission_gate
         struct conn {
             conn_state state = conn_state::awaiting;
             std::chrono::steady_clock::time_point since;
+            std::string address;
             std::string account;
             std::string character_id;
+            // header.sequence of the client's ticket handshake (echoed in acks).
+            uint32_t sequence = 0;
+        };
+        struct digest_hash {
+            size_t operator()( const std::array<uint8_t, 32> &d ) const;
         };
 
         void handle_handshake( uint32_t client_id, const uint8_t *data, size_t len );
@@ -285,6 +331,9 @@ class admission_gate
         // Disconnects (gracefully) and marks closing; a client the NetServer
         // does not know is forgotten at once.
         void close_conn( uint32_t client_id, NetReject reason );
+        // Immediate drop (mute peers, caps): NetServer::drop_client.
+        void drop_conn( uint32_t client_id, NetReject reason );
+        void purge_used_tickets( int64_t now_unix );
         void apply_result( admission_result &r );
         void count_reject_locked( NetReject code );
         void log( const std::string &line );
@@ -301,6 +350,9 @@ class admission_gate
         std::map<uint32_t, conn> conns_;
         std::map<std::string, uint32_t> by_account_;
         std::vector<admission_event> events_;
+        // Single-use cache: SHA-256(ticket) -> exp (tick thread only).
+        std::unordered_map<std::array<uint8_t, 32>, int64_t, digest_hash> used_tickets_;
+        int64_t last_purge_s_ = 0;
         bool started_ = false;
         bool stopped_ = false;
 
@@ -315,10 +367,10 @@ class admission_gate
         bool worker_alive_ = false;
         gate_stats st_;
         // One slot per rate-limited log kind (warn_kind in the .cpp: 5 kinds).
-        static constexpr int warn_kinds = 5;
+        static constexpr int warn_kinds = 6;
         std::chrono::steady_clock::time_point last_warn_[warn_kinds];
-        uint64_t suppressed_[warn_kinds] = { 0, 0, 0, 0, 0 };
-        bool warned_once_[warn_kinds] = { false, false, false, false, false };
+        uint64_t suppressed_[warn_kinds] = { 0, 0, 0, 0, 0, 0 };
+        bool warned_once_[warn_kinds] = { false, false, false, false, false, false };
 
         std::mutex log_m_;
         std::thread worker_;

@@ -69,9 +69,14 @@ class NetTicketClient
         uint32_t disconnect_data() const {
             return disconnect_data_;
         }
-        // Every packet received (raw bytes), in order.
+        // Packets received (raw bytes), in order; at most max_received are
+        // kept (the oldest half is dropped when full).
+        static constexpr size_t max_received = 1024;
         const std::vector<std::vector<uint8_t>> &received() const {
             return received_;
+        }
+        void clear_received() {
+            received_.clear();
         }
 
     private:

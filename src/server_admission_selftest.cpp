@@ -277,6 +277,16 @@ std::string payload_json( const std::string &acc, const std::string &wld,
            ( chr ? "\"" + *chr + "\"" : std::string( "null" ) ) + ",\"exp\":" + std::to_string( exp ) + "}";
 }
 
+// A valid exp that never repeats in this run: the payload has no jti, so two
+// tickets of the same account with the same exp are IDENTICAL and the
+// single-use cache would (correctly) reject the second one.
+int64_t g_last_exp = 0;
+int64_t valid_exp()
+{
+    g_last_exp = std::max( wall_now() + 30, g_last_exp + 1 );
+    return g_last_exp;
+}
+
 std::string make_ticket( const std::string &acc, const std::string &wld,
                          const std::optional<std::string> &chr, int64_t exp )
 {
@@ -658,7 +668,20 @@ struct worker_blocker {
         release = true;
         cv.notify_all();
     }
+    // Blocks the worker again from its next request on.
+    void close() {
+        std::lock_guard<std::mutex> lk( m );
+        release = false;
+    }
 };
+
+// Feeds a fake client's ticket handshake to a gate (no network).
+void fake_submit( admission_gate &g, uint32_t id, const std::string &ticket )
+{
+    g.on_net_connect( fake_info( id ) );
+    const std::vector<uint8_t> f = ticket_frame( ticket );
+    g.on_net_message( id, f.data(), f.size() );
+}
 
 void collect( std::vector<admission_event> &into, std::vector<admission_event> &&from )
 {
@@ -766,11 +789,16 @@ int run_impl( int &step )
     watchdog.arm( step, 40 );
     NetTicketClient c1;
     NetHandshakeTicketAck ack1;
-    if( !wire_admit( c1, port, make_ticket( acc[0], world, std::nullopt, wall_now() + 60 ), ack1, err ) ) {
+    if( !wire_admit( c1, port, make_ticket( acc[0], world, std::nullopt, valid_exp() ), ack1, err ) ) {
         return at_fail( step, "sin respuesta al handshake con ticket válido: " + err );
     }
     if( ack1.accepted != 1 || ack1.reject_code != NetReject::none || ack1.player_id == 0 ) {
         return at_fail( step, "ticket válido de una cuenta sin personaje no admitido: " + describe_ack( ack1 ) );
+    }
+    if( ack1.header.sequence != 1 ) {
+        // NetTicketClient numbers its first message 1: the ack echoes it.
+        return at_fail( step, "el ack no repite header.sequence del handshake (1): " +
+                        std::to_string( ack1.header.sequence ) );
     }
     const uint32_t pid1 = ack1.player_id;
     admission_result r1;
@@ -831,7 +859,7 @@ int run_impl( int &step )
     watchdog.arm( step, 40 );
     NetTicketClient c2;
     NetHandshakeTicketAck ack2;
-    if( !wire_admit( c2, port, make_ticket( acc[0], world, c0, wall_now() + 60 ), ack2, err ) ) {
+    if( !wire_admit( c2, port, make_ticket( acc[0], world, c0, valid_exp() ), ack2, err ) ) {
         return at_fail( step, "sin respuesta al segundo ticket: " + err );
     }
     if( ack2.accepted != 1 || ack2.player_id == 0 || ack2.player_id == pid1 ) {
@@ -926,8 +954,8 @@ int run_impl( int &step )
     {
         const gate_stats before = gate.stats();
         const int64_t now = wall_now();
-        const std::string good = make_ticket( acc[1], world, std::nullopt, now + 60 );
-        std::string tampered = make_ticket( acc[1], world, std::nullopt, now + 60 );
+        const std::string good = make_ticket( acc[1], world, std::nullopt, valid_exp() );
+        std::string tampered = make_ticket( acc[1], world, std::nullopt, valid_exp() );
         const size_t dot = tampered.find( '.' );
         char &sc = tampered[dot + 5];
         sc = sc == 'A' ? 'B' : 'A';
@@ -945,7 +973,7 @@ int run_impl( int &step )
         const std::vector<bad_case> cases = {
             { "expirado", ticket_frame( make_ticket( acc[1], world, std::nullopt, now - 10 ) ), NetReject::ticket_expired },
             { "justo en exp", ticket_frame( make_ticket( acc[1], world, std::nullopt, now ) ), NetReject::ticket_expired },
-            { "otro mundo", ticket_frame( make_ticket( acc[1], random_uuid(), std::nullopt, now + 60 ) ), NetReject::ticket_world },
+            { "otro mundo", ticket_frame( make_ticket( acc[1], random_uuid(), std::nullopt, valid_exp() ) ), NetReject::ticket_world },
             { "firma manipulada", ticket_frame( tampered ), NetReject::ticket_signature },
             { "malformado", ticket_frame( "esto-no-es-un-ticket" ), NetReject::ticket_malformed },
             { "marco de 1035 bytes", oversized, NetReject::ticket_malformed },
@@ -996,7 +1024,7 @@ int run_impl( int &step )
     {
         NetTicketClient cb;
         NetHandshakeTicketAck ab;
-        if( !wire_admit( cb, port, make_ticket( banned, world, std::nullopt, wall_now() + 60 ), ab, err ) ) {
+        if( !wire_admit( cb, port, make_ticket( banned, world, std::nullopt, valid_exp() ), ab, err ) ) {
             return at_fail( step, "cuenta baneada: sin respuesta: " + err );
         }
         if( ab.accepted != 0 || ab.reject_code != NetReject::banned ) {
@@ -1004,7 +1032,7 @@ int run_impl( int &step )
         }
         NetTicketClient cm;
         NetHandshakeTicketAck am;
-        if( !wire_admit( cm, port, make_ticket( missing, world, std::nullopt, wall_now() + 60 ), am, err ) ) {
+        if( !wire_admit( cm, port, make_ticket( missing, world, std::nullopt, valid_exp() ), am, err ) ) {
             return at_fail( step, "cuenta inexistente: sin respuesta: " + err );
         }
         if( am.accepted != 0 || am.reject_code != NetReject::ticket_signature ) {
@@ -1054,7 +1082,7 @@ int run_impl( int &step )
         NetTicketClient cd;
         NetHandshakeTicketAck ad;
         const long long t0 = at_now_ms();
-        if( !wire_admit( cd, port5, make_ticket( acc[1], world, std::nullopt, wall_now() + 60 ), ad, err ) ) {
+        if( !wire_admit( cd, port5, make_ticket( acc[1], world, std::nullopt, valid_exp() ), ad, err ) ) {
             return at_fail( step, "BD caída: sin respuesta en 8 s: " + err );
         }
         const long long answer_ms = at_now_ms() - t0;
@@ -1064,7 +1092,7 @@ int run_impl( int &step )
         const uint64_t attempts1 = gate5.stats().db_connect_attempts;
         NetTicketClient cd2;
         NetHandshakeTicketAck ad2;
-        if( !wire_admit( cd2, port5, make_ticket( acc[1], world, std::nullopt, wall_now() + 60 ), ad2, err ) ||
+        if( !wire_admit( cd2, port5, make_ticket( acc[1], world, std::nullopt, valid_exp() ), ad2, err ) ||
             ad2.reject_code != NetReject::unavailable ) {
             return at_fail( step, "BD caída (segunda petición): " + err + " " + describe_ack( ad2 ) );
         }
@@ -1073,7 +1101,7 @@ int run_impl( int &step )
         const int64_t now = wall_now();
         const std::vector<std::pair<std::vector<uint8_t>, NetReject>> bad = {
             { ticket_frame( make_ticket( acc[1], world, std::nullopt, now - 5 ) ), NetReject::ticket_expired },
-            { ticket_frame( make_ticket( acc[1], random_uuid(), std::nullopt, now + 60 ) ), NetReject::ticket_world },
+            { ticket_frame( make_ticket( acc[1], random_uuid(), std::nullopt, valid_exp() ) ), NetReject::ticket_world },
             { ticket_frame( "x.y.z" ), NetReject::ticket_malformed },
             { ticket_frame( ticket_sign_for_test( "otro-secreto-de-prueba-de-32-bytes-o-mas!!", payload_json( acc[1], world, std::nullopt, now + 60 ) ) ), NetReject::ticket_signature },
         };
@@ -1113,7 +1141,7 @@ int run_impl( int &step )
         std::vector<admission_event> evpw;
         for( uint32_t id = 50001; id <= 50003; ++id ) {
             gpw.on_net_connect( fake_info( id ) );
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[1], world, std::nullopt, wall_now() + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[1], world, std::nullopt, valid_exp() ) );
             gpw.on_net_message( id, f.data(), f.size() );
             if( !wait_until( [&]() {
             collect( evpw, gpw.tick() );
@@ -1202,9 +1230,8 @@ int run_impl( int &step )
     step = 7;
     watchdog.arm( step, 90 );
     {
-        const int64_t now = wall_now();
-        const std::string ta = make_ticket( acc[4], world, std::nullopt, now + 60 );
-        const std::string tb = make_ticket( acc[4], world, std::nullopt, now + 60 );
+        const std::string ta = make_ticket( acc[4], world, std::nullopt, valid_exp() );
+        const std::string tb = make_ticket( acc[4], world, std::nullopt, valid_exp() );
         NetTicketClient ca;
         NetTicketClient cb;
         NetHandshakeTicketAck aa;
@@ -1366,7 +1393,12 @@ int run_impl( int &step )
         }, 3000 ) ) {
             return at_fail( step, "el servidor no vio la conexión" );
         }
+        // Two legacy handshakes and a PLAYER_STATE in a burst: ONE answer,
+        // then the connection is closed; nothing is delivered.
         c8.send_legacy_handshake( "intruso" );
+        c8.send_legacy_handshake( "intruso2" );
+        const std::vector<uint8_t> ps = player_state_frame( pid8 );
+        c8.send_raw( ps.data(), ps.size(), true );
         NetHandshakeTicketAck ta8;
         NetHandshakeAck la8;
         std::memset( &la8, 0, sizeof( la8 ) );
@@ -1378,9 +1410,19 @@ int run_impl( int &step )
             return at_fail( step, "ack legacy inesperado: accepted=" + std::to_string( la8.accepted ) + " reason='" +
                             std::string( la8.reject_reason ) + "'" );
         }
-        const std::vector<uint8_t> ps = player_state_frame( pid8 );
-        c8.send_raw( ps.data(), ps.size(), true );
-        at_sleep_ms( 400 );
+        {
+            uint32_t data = 0;
+            if( !c8.wait_disconnect( 5000, data ) || data != static_cast<uint32_t>( NetReject::version ) ) {
+                return at_fail( step, "tras el handshake legacy la conexión no se cerró (dato " + std::to_string( data ) +
+                                ", se esperaba 1)" );
+            }
+            NetHandshakeTicketAck t2;
+            NetHandshakeAck l2;
+            if( c8.wait_ack( 300, t2, l2 ) != NetTicketClient::ack_kind::none ) {
+                return at_fail( step, "el segundo handshake legacy recibió otra respuesta (se esperaba una sola)" );
+            }
+        }
+        at_sleep_ms( 200 );
         std::string why;
         loop.locked( [&]() {
             const NetTicketModeStats now_st = srv.ticket_mode_stats();
@@ -1390,8 +1432,10 @@ int run_impl( int &step )
             return m.id == pid8;
         } ) ) {
                 why = "un mensaje del cliente no autenticado llegó a on_message";
-            } else if( now_st.legacy_handshakes_rejected != before.legacy_handshakes_rejected + 1 ||
-                       now_st.unauthenticated_dropped < before.unauthenticated_dropped + 1 ) {
+            } else if( now_st.legacy_handshakes_rejected != before.legacy_handshakes_rejected + 1 ) {
+                // (The later packets of the closing peer are dropped either by
+                // NetServer, counted, or by ENet itself before dispatch: not
+                // delivered in both cases, which the check above asserts.)
                 why = "contadores del modo ticket: legacy " + std::to_string( now_st.legacy_handshakes_rejected ) +
                       " descartados " + std::to_string( now_st.unauthenticated_dropped );
             }
@@ -1403,7 +1447,7 @@ int run_impl( int &step )
         c8.disconnect( 1000 );
         // Positive control: an admitted client's PLAYER_STATE is delivered.
         NetHandshakeTicketAck a8;
-        if( !wire_admit( c8ok, port, make_ticket( acc[6], world, std::nullopt, wall_now() + 60 ), a8, err ) ||
+        if( !wire_admit( c8ok, port, make_ticket( acc[6], world, std::nullopt, valid_exp() ), a8, err ) ||
             a8.accepted != 1 ) {
             return at_fail( step, "control positivo: admisión de la cuenta 7: " + err + " " + describe_ack( a8 ) );
         }
@@ -1431,7 +1475,7 @@ int run_impl( int &step )
         NetHandshakeTicketAck al;
         std::string el;
         const bool answered = cl.connect( "127.0.0.1", legacy_srv.bound_port(),
-                                          make_ticket( acc[6], world, std::nullopt, wall_now() + 60 ), 1500, al, el );
+                                          make_ticket( acc[6], world, std::nullopt, valid_exp() ), 1500, al, el );
         if( answered ) {
             return at_fail( step, "un servidor en modo legacy respondió al handshake con ticket: " + describe_ack( al ) );
         }
@@ -1473,7 +1517,7 @@ int run_impl( int &step )
         // first: c8ok is not serviced during the idle-timeout wait below, and
         // the server's ENet peer timeout would drop it.)
         const gate_stats s0 = gate.stats();
-        c8ok.send_ticket( make_ticket( acc[6], world, std::nullopt, wall_now() + 60 ) );
+        c8ok.send_ticket( make_ticket( acc[6], world, std::nullopt, valid_exp() ) );
         NetHandshakeTicketAck again;
         NetHandshakeAck la;
         const NetTicketClient::ack_kind k = c8ok.wait_ack( 800, again, la );
@@ -1584,16 +1628,18 @@ int run_impl( int &step )
         worker_blocker blk;
         gate_options oq = base_options( url, world, cap );
         oq.fault_injector = blk.hook();
+        // 70 fake connections from one "address": above the slot caps.
+        oq.max_unadmitted = 200;
+        oq.max_unadmitted_per_ip = 200;
         admission_gate gq( dummy, oq );
         if( !gq.start( err ) ) {
             return at_fail( step, "gq.start: " + err );
         }
         std::vector<admission_event> evq;
-        const int64_t now = wall_now();
         const uint32_t first_id = 60001;
         gq.on_net_connect( fake_info( first_id ) );
         {
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[7], world, std::nullopt, now + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[7], world, std::nullopt, valid_exp() ) );
             gq.on_net_message( first_id, f.data(), f.size() );
         }
         if( !blk.wait_entries( 1, 10000 ) ) {
@@ -1601,7 +1647,7 @@ int run_impl( int &step )
         }
         for( uint32_t id = first_id + 1; id <= first_id + 69; ++id ) {
             gq.on_net_connect( fake_info( id ) );
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[7], world, std::nullopt, now + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[7], world, std::nullopt, valid_exp() ) );
             gq.on_net_message( id, f.data(), f.size() );
         }
         collect( evq, gq.tick() );
@@ -1743,7 +1789,7 @@ int run_impl( int &step )
         std::vector<admission_event> eve;
         for( uint32_t id = 80001; id <= 80002; ++id ) {
             ge.on_net_connect( fake_info( id ) );
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, wall_now() + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, valid_exp() ) );
             ge.on_net_message( id, f.data(), f.size() );
             if( !wait_until( [&]() {
             collect( eve, ge.tick() );
@@ -1776,7 +1822,7 @@ int run_impl( int &step )
         }
         for( uint32_t id = 81001; id <= 81004; ++id ) {
             gx.on_net_connect( fake_info( id ) );
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, wall_now() + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, valid_exp() ) );
             gx.on_net_message( id, f.data(), f.size() );
             if( id == 81001 && !blk.wait_entries( 1, 10000 ) ) {
                 return at_fail( step, "el hilo no tomó la primera petición" );
@@ -1792,7 +1838,7 @@ int run_impl( int &step )
         std::vector<admission_event> late;
         gx.on_net_connect( fake_info( 81005 ) );
         {
-            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, wall_now() + 60 ) );
+            const std::vector<uint8_t> f = ticket_frame( make_ticket( acc[9], world, std::nullopt, valid_exp() ) );
             gx.on_net_message( 81005, f.data(), f.size() );
         }
         collect( late, gx.tick() );
@@ -1819,7 +1865,402 @@ int run_impl( int &step )
            "termina y un handshake posterior -> unavailable" );
 
     // ---------------------------------------------------------------- 13
+    // Single-use tickets (Ruling 17).
     step = 13;
+    watchdog.arm( step, 60 );
+    {
+        NetServer dummy;
+        std::atomic<int64_t> clk{ wall_now() };
+        gate_options orp = base_options( url, world, cap );
+        orp.clock = [&clk]() {
+            return clk.load();
+        };
+        admission_gate gr( dummy, orp );
+        if( !gr.start( err ) ) {
+            return at_fail( step, "gr.start: " + err );
+        }
+        std::vector<admission_event> evr;
+        auto answered = [&]( uint32_t id ) {
+            return wait_until( [&]() {
+                collect( evr, gr.tick() );
+                return count_events( evr, admission_event::kind::admitted, id ) +
+                       count_events( evr, admission_event::kind::rejected, id ) == 1;
+            }, 15000 );
+        };
+        const int64_t t0 = clk.load();
+        const std::string t1 = make_ticket( acc[2], world, std::nullopt, t0 + 60 );
+        fake_submit( gr, 91001, t1 );
+        if( !answered( 91001 ) || count_events( evr, admission_event::kind::admitted, 91001 ) != 1 ) {
+            return at_fail( step, "primer uso del ticket: no admitido" );
+        }
+        const gate_stats s0 = gr.stats();
+        const size_t log_from = cap.size();
+        fake_submit( gr, 91002, t1 );
+        collect( evr, gr.tick() );
+        const admission_event *rep = find_event( evr, admission_event::kind::rejected, 91002 );
+        const gate_stats s1 = gr.stats();
+        if( rep == nullptr || rep->code != NetReject::ticket_signature ) {
+            return at_fail( step, std::string( "segundo uso del MISMO ticket: " ) +
+                            ( rep != nullptr ? net_reject_name( rep->code ) : "sin rechazo inmediato" ) +
+                            " (se esperaba ticket_signature)" );
+        }
+        if( s1.enqueued != s0.enqueued || s1.db_parts_run != s0.db_parts_run || s1.repo_calls != s0.repo_calls ||
+            s1.db_connect_attempts != s0.db_connect_attempts || s1.replays_rejected != s0.replays_rejected + 1 ||
+            cap.count_from( log_from, "ticket ya usado" ) != 1 || s1.used_tickets != 1 ) {
+            return at_fail( step, "repetición: encolados +" + std::to_string( s1.enqueued - s0.enqueued ) + ", partes de BD +" +
+                            std::to_string( s1.db_parts_run - s0.db_parts_run ) + ", llamadas +" +
+                            std::to_string( s1.repo_calls - s0.repo_calls ) + ", repeticiones +" +
+                            std::to_string( s1.replays_rejected - s0.replays_rejected ) + ", líneas 'ticket ya usado'=" +
+                            std::to_string( cap.count_from( log_from, "ticket ya usado" ) ) + ", en caché=" +
+                            std::to_string( s1.used_tickets ) + " (se esperaban 0, 0, 0, 1, 1, 1)" );
+        }
+        fake_submit( gr, 91003, make_ticket( acc[2], world, std::nullopt, t0 + 61 ) );
+        if( !answered( 91003 ) || count_events( evr, admission_event::kind::admitted, 91003 ) != 1 ||
+            count_events( evr, admission_event::kind::replaced, 91001 ) != 1 || gr.stats().used_tickets != 2 ) {
+            return at_fail( step, "un ticket DISTINTO de la misma cuenta debía admitirse (y reemplazar al primero), 2 en caché" );
+        }
+        clk.store( t0 + 62 );
+        collect( evr, gr.tick() );
+        if( gr.stats().used_tickets != 0 ) {
+            return at_fail( step, "tras pasar exp la caché no se purgó: " + std::to_string( gr.stats().used_tickets ) );
+        }
+        fake_submit( gr, 91004, t1 );
+        collect( evr, gr.tick() );
+        const admission_event *late = find_event( evr, admission_event::kind::rejected, 91004 );
+        if( late == nullptr || late->code != NetReject::ticket_expired ) {
+            return at_fail( step, "el ticket purgado debía seguir rechazándose (ticket_expired) al reutilizarlo" );
+        }
+        audits.add( gr.stats() );
+        gr.stop();
+    }
+    at_ok( step, "mismo ticket dos veces -> la segunda ticket_signature al instante, 0 peticiones/llamadas/conexiones a "
+           "la BD y una línea 'ticket ya usado'; otro ticket de la misma cuenta -> admitido; con el reloj inyectado "
+           "pasado exp la caché queda vacía y el ticket viejo -> ticket_expired" );
+
+    // ---------------------------------------------------------------- 14
+    // Connection slot caps and immediate drop of mute peers (Ruling 18).
+    step = 14;
+    watchdog.arm( step, 90 );
+    {
+        NetServer srvc;
+        srvc.set_peer_reserve( 8 );
+        if( !srvc.start( 0, 2, "127.0.0.1" ) ) {
+            return at_fail( step, "NetServer del paso 14 no arranca" );
+        }
+        gate_options oc = base_options( url, world, cap );
+        oc.max_unadmitted = 4;
+        oc.max_unadmitted_per_ip = 100;
+        oc.handshake_timeout = std::chrono::milliseconds( 1500 );
+        admission_gate gc( srvc, oc );
+        if( !gc.start( err ) ) {
+            return at_fail( step, "gc.start: " + err );
+        }
+        tick_loop loopc( srvc, &gc );
+        loopc.start();
+        const uint16_t portc = srvc.bound_port();
+        std::vector<std::unique_ptr<NetTicketClient>> idle;
+        const long long t_open = at_now_ms();
+        for( size_t i = 0; i < 6; ++i ) {
+            idle.push_back( std::make_unique<NetTicketClient>() );
+            if( !idle.back()->open( "127.0.0.1", portc, 3000, err ) ) {
+                return at_fail( step, "conexión ociosa " + std::to_string( i ) + ": " + err );
+            }
+            if( !wait_until( [&]() {
+            return loopc.locked( [&]() {
+                    return loopc.connects.size() == i + 1;
+                } );
+            }, 3000 ) ) {
+                return at_fail( step, "el servidor no vio la conexión ociosa " + std::to_string( i ) );
+            }
+        }
+        for( auto &c : idle ) {
+            c->pump( 200 );
+        }
+        std::string dropped;
+        for( size_t i = 0; i < idle.size(); ++i ) {
+            if( idle[i]->disconnected_by_server() ) {
+                dropped += std::to_string( i ) + "(dato " + std::to_string( idle[i]->disconnect_data() ) + ") ";
+            }
+        }
+        const bool caps_ok = loopc.locked( [&]() {
+            return srvc.client_count() == 4 && srvc.active_peer_count() == 4;
+        } );
+        if( dropped != "4(dato 8) 5(dato 8) " || !caps_ok || gc.stats().capped_unadmitted != 2 ) {
+            return at_fail( step, "tope de no admitidas (4): cerradas '" + dropped + "' (se esperaban las dos más nuevas, "
+                            "4 y 5, con dato 8), clientes/pares = " +
+                            loopc.locked( [&]() {
+                                return std::to_string( srvc.client_count() ) + "/" + std::to_string( srvc.active_peer_count() );
+                            } ) + " (4/4), capped_unadmitted=" + std::to_string( gc.stats().capped_unadmitted ) );
+        }
+        idle[0]->disconnect( 1000 );
+        if( !wait_until( [&]() {
+        return loopc.locked( [&]() {
+                return srvc.client_count() == 3;
+            } );
+        }, 3000 ) ) {
+            return at_fail( step, "la desconexión voluntaria no liberó la plaza" );
+        }
+        NetTicketClient legit;
+        NetHandshakeTicketAck al;
+        if( !wire_admit( legit, portc, make_ticket( acc[3], world, std::nullopt, valid_exp() ), al, err ) ||
+            al.accepted != 1 ) {
+            return at_fail( step, "un cliente legítimo con ticket no entró con 3 ociosas: " + err + " " + describe_ack( al ) );
+        }
+        const uint32_t pid_legit = al.player_id;
+        // The 3 idle ones time out (1500 ms) and are dropped AT ONCE (not
+        // after ENet's ~30 s disconnect timeout).
+        if( !wait_until( [&]() {
+        return loopc.locked( [&]() {
+                size_t n = 0;
+                for( const admission_event &e : loopc.events ) {
+                    n += e.type == admission_event::kind::timed_out ? 1 : 0;
+                }
+                return n == 3 && srvc.client_count() == 1 && srvc.active_peer_count() == 1 &&
+                       srvc.is_client_authenticated( pid_legit );
+            } );
+        }, 5000 ) ) {
+            return at_fail( step, "las ociosas no se cerraron de verdad al vencer: clientes/pares = " +
+                            loopc.locked( [&]() {
+                                return std::to_string( srvc.client_count() ) + "/" + std::to_string( srvc.active_peer_count() );
+                            } ) + " (se esperaba 1/1, el legítimo)" );
+        }
+        const long long freed_ms = at_now_ms() - t_open;
+        legit.disconnect( 1000 );
+        loopc.stop();
+        audits.add( gc.stats() );
+        gc.stop();
+        srvc.stop();
+
+        // Per-IP cap.
+        NetServer srvp;
+        if( !srvp.start( 0, 8, "127.0.0.1" ) ) {
+            return at_fail( step, "NetServer del tope por IP no arranca" );
+        }
+        gate_options op = base_options( url, world, cap );
+        op.max_unadmitted = 100;
+        op.max_unadmitted_per_ip = 2;
+        admission_gate gp( srvp, op );
+        if( !gp.start( err ) ) {
+            return at_fail( step, "gp.start: " + err );
+        }
+        tick_loop loopp( srvp, &gp );
+        loopp.start();
+        std::vector<std::unique_ptr<NetTicketClient>> same_ip;
+        for( size_t i = 0; i < 3; ++i ) {
+            same_ip.push_back( std::make_unique<NetTicketClient>() );
+            if( !same_ip.back()->open( "127.0.0.1", srvp.bound_port(), 3000, err ) ) {
+                return at_fail( step, "tope por IP, conexión " + std::to_string( i ) + ": " + err );
+            }
+            if( !wait_until( [&]() {
+            return loopp.locked( [&]() {
+                    return loopp.connects.size() == i + 1;
+                } );
+            }, 3000 ) ) {
+                return at_fail( step, "tope por IP: el servidor no vio la conexión " + std::to_string( i ) );
+            }
+        }
+        for( auto &c : same_ip ) {
+            c->pump( 200 );
+        }
+        const bool ip_ok = !same_ip[0]->disconnected_by_server() && !same_ip[1]->disconnected_by_server() &&
+                           same_ip[2]->disconnected_by_server() && gp.stats().capped_per_ip == 1 &&
+        loopp.locked( [&]() {
+            return srvp.client_count() == 2;
+        } );
+        loopp.stop();
+        audits.add( gp.stats() );
+        gp.stop();
+        srvp.stop();
+        if( !ip_ok ) {
+            return at_fail( step, "tope por IP (2): se esperaba cerrar SOLO la tercera conexión de 127.0.0.1 (capped_per_ip=" +
+                            std::to_string( gp.stats().capped_per_ip ) + ")" );
+        }
+        at_ok( step, "tope de 4 no admitidas: 6 conexiones sin ticket -> las 2 más nuevas cerradas al instante (dato 8), "
+               "quedan 4 clientes y 4 pares ENet; tras liberar una, un cliente con ticket entra; las 3 ociosas vencen "
+               "(1500 ms) y se cierran de verdad (1 cliente y 1 par ENet, a los " + std::to_string( freed_ms ) +
+               " ms de abrir); tope por IP 2 -> solo la tercera cerrada" );
+    }
+
+    // ---------------------------------------------------------------- 15
+    // Late result of a client that left while pending; admission_timeout.
+    step = 15;
+    watchdog.arm( step, 60 );
+    {
+        NetServer dummy;
+        worker_blocker blk;
+        blk.open();
+        gate_options ol = base_options( url, world, cap );
+        ol.fault_injector = blk.hook();
+        admission_gate gl( dummy, ol );
+        if( !gl.start( err ) ) {
+            return at_fail( step, "gl.start: " + err );
+        }
+        std::vector<admission_event> evl;
+        fake_submit( gl, 92001, make_ticket( acc[4], world, std::nullopt, valid_exp() ) );
+        if( !wait_until( [&]() {
+        collect( evl, gl.tick() );
+            return count_events( evl, admission_event::kind::admitted, 92001 ) == 1;
+        }, 15000 ) ) {
+            return at_fail( step, "la conexión viva de la cuenta no se admitió" );
+        }
+        blk.close();
+        fake_submit( gl, 92002, make_ticket( acc[4], world, std::nullopt, valid_exp() ) );
+        if( !blk.wait_entries( 2, 10000 ) ) {
+            return at_fail( step, "el hilo no tomó la petición del cliente que se irá" );
+        }
+        gl.on_net_disconnect( 92002 );
+        const gate_stats sl0 = gl.stats();
+        blk.open();
+        const bool discarded = wait_until( [&]() {
+            collect( evl, gl.tick() );
+            return gl.stats().results_discarded == sl0.results_discarded + 1;
+        }, 10000 );
+        const size_t replaced_any = static_cast<size_t>( std::count_if( evl.begin(), evl.end(), []( const admission_event & e ) {
+            return e.type == admission_event::kind::replaced;
+        } ) );
+        if( !discarded || count_events( evl, admission_event::kind::admitted, 92002 ) != 0 || replaced_any != 0 ||
+            gl.client_of_account( acc[4] ) != 92001 || !gl.is_admitted( 92001 ) ) {
+            return at_fail( step, std::string( "resultado tardío de un cliente ido: descartado=" ) + ( discarded ? "sí" : "no" ) +
+                            ", admitted del ido=" + std::to_string( count_events( evl, admission_event::kind::admitted, 92002 ) ) +
+                            ", replaced=" + std::to_string( replaced_any ) + ", la cuenta apunta a " +
+                            std::to_string( gl.client_of_account( acc[4] ) ) + " (se esperaba 92001, intacta)" );
+        }
+        audits.add( gl.stats() );
+        gl.stop();
+
+        NetServer dummy2;
+        worker_blocker blk2;
+        gate_options ot = base_options( url, world, cap );
+        ot.fault_injector = blk2.hook();
+        ot.admission_timeout = std::chrono::milliseconds( 300 );
+        admission_gate gt( dummy2, ot );
+        if( !gt.start( err ) ) {
+            return at_fail( step, "gt.start: " + err );
+        }
+        std::vector<admission_event> evt;
+        fake_submit( gt, 92101, make_ticket( acc[4], world, std::nullopt, valid_exp() ) );
+        if( !blk2.wait_entries( 1, 10000 ) ) {
+            return at_fail( step, "el hilo no tomó la petición del caso de plazo" );
+        }
+        at_sleep_ms( 450 );
+        collect( evt, gt.tick() );
+        const admission_event *to = find_event( evt, admission_event::kind::timed_out, 92101 );
+        const bool timed = to != nullptr && to->code == NetReject::unavailable && gt.stats().admission_timeouts == 1;
+        blk2.open();
+        const bool late_dropped = wait_until( [&]() {
+            collect( evt, gt.tick() );
+            return gt.stats().results_discarded == 1;
+        }, 10000 );
+        audits.add( gt.stats() );
+        gt.stop();
+        if( !timed || !late_dropped || count_events( evt, admission_event::kind::admitted, 92101 ) != 0 ) {
+            return at_fail( step, std::string( "admission_timeout de 300 ms: vencida=" ) + ( timed ? "sí" : "no" ) +
+                            ", resultado tardío descartado=" + ( late_dropped ? "sí" : "no" ) );
+        }
+    }
+    at_ok( step, "un cliente que se va estando pendiente: su resultado tardío se descarta (results_discarded +1), sin "
+           "admitted ni replaced y la conexión viva de la cuenta sigue registrada; admission_timeout 300 ms -> "
+           "timed_out unavailable y el resultado tardío se descarta" );
+
+    // ---------------------------------------------------------------- 16
+    // Non-canonical uuids in admit_db_part; worker death.
+    step = 16;
+    watchdog.arm( step, 60 );
+    {
+        const int64_t now = wall_now();
+        uint64_t calls1 = 0;
+        uint64_t calls2 = 0;
+        const admission_result rc1 = direct_admit( *dbt, payload_of( missing + "x", world, std::nullopt, now + 60 ), world,
+                                     now, 9301, &calls1 );
+        const admission_result rc2 = direct_admit( *dbt, payload_of( acc[1], world, std::string( "NO-ES-UN-UUID" ),
+                                     now + 60 ), world, now, 9302, &calls2 );
+        if( rc1.ok || rc1.code != NetReject::ticket_malformed || calls1 != 0 || rc1.audit_rejected_rows != 0 ||
+            rc2.ok || rc2.code != NetReject::ticket_malformed || calls2 != 0 || rc2.audit_ok_rows != 0 ) {
+            return at_fail( step, "uuid no canónico en admit_db_part: " + describe_result( rc1 ) + " llamadas=" +
+                            std::to_string( calls1 ) + " / " + describe_result( rc2 ) + " llamadas=" + std::to_string( calls2 ) +
+                            " (se esperaba ticket_malformed sin consultas ni auditoría)" );
+        }
+        NetServer dummy;
+        std::atomic<bool> abort_worker{ true };
+        gate_options od = base_options( url, world, cap );
+        od.admission_timeout = std::chrono::milliseconds( 300 );
+        od.fault_injector = [&abort_worker]( const admission_request & ) {
+            if( abort_worker.load() ) {
+                throw server_admission::worker_abort_for_test();
+            }
+        };
+        admission_gate gd( dummy, od );
+        if( !gd.start( err ) ) {
+            return at_fail( step, "gd.start: " + err );
+        }
+        std::vector<admission_event> evd;
+        fake_submit( gd, 93001, make_ticket( acc[1], world, std::nullopt, valid_exp() ) );
+        if( !wait_until( [&]() {
+        return !gd.stats().worker_alive;
+        }, 5000 ) ) {
+            return at_fail( step, "el hilo de admisión no murió con el aborto inyectado" );
+        }
+        const gate_stats sd0 = gd.stats();
+        fake_submit( gd, 93002, make_ticket( acc[1], world, std::nullopt, valid_exp() ) );
+        collect( evd, gd.tick() );
+        const admission_event *dead = find_event( evd, admission_event::kind::rejected, 93002 );
+        const bool lost_timed = wait_until( [&]() {
+            collect( evd, gd.tick() );
+            return find_event( evd, admission_event::kind::timed_out, 93001 ) != nullptr;
+        }, 3000 );
+        const gate_stats sd1 = gd.stats();
+        audits.add( sd1 );
+        gd.stop();
+        if( dead == nullptr || dead->code != NetReject::unavailable || sd1.enqueued != sd0.enqueued || !lost_timed ) {
+            return at_fail( step, std::string( "hilo muerto: handshake posterior -> " ) +
+                            ( dead != nullptr ? net_reject_name( dead->code ) : "sin rechazo inmediato" ) +
+                            ", encolados +" + std::to_string( sd1.enqueued - sd0.enqueued ) +
+                            ", petición perdida vencida=" + ( lost_timed ? "sí" : "no" ) );
+        }
+    }
+    at_ok( step, "admit_db_part con cuenta o chr no canónicos -> ticket_malformed sin consultas ni auditoría; hilo de "
+           "admisión muerto -> el siguiente handshake recibe unavailable al instante sin encolar y la petición "
+           "perdida vence por admission_timeout" );
+
+    // ---------------------------------------------------------------- 17
+    // deny() of an admitted client (for Task 10).
+    step = 17;
+    watchdog.arm( step, 60 );
+    {
+        NetServer dummy;
+        admission_gate gn( dummy, base_options( url, world, cap ) );
+        if( !gn.start( err ) ) {
+            return at_fail( step, "gn.start: " + err );
+        }
+        std::vector<admission_event> evn;
+        fake_submit( gn, 94001, make_ticket( acc[5], world, std::nullopt, valid_exp() ) );
+        if( !wait_until( [&]() {
+        collect( evn, gn.tick() );
+            return count_events( evn, admission_event::kind::admitted, 94001 ) == 1;
+        }, 15000 ) ) {
+            return at_fail( step, "no se admitió al cliente que se va a negar" );
+        }
+        const bool denied = gn.deny( 94001, NetReject::unavailable );
+        collect( evn, gn.tick() );
+        const admission_event *de = find_event( evn, admission_event::kind::denied, 94001 );
+        const bool again = gn.deny( 94001, NetReject::unavailable ) || gn.deny( 123456, NetReject::unavailable );
+        const gate_stats sn = gn.stats();
+        const bool unregistered = gn.client_of_account( acc[5] ) == 0 && !gn.is_admitted( 94001 ) &&
+                                  gn.registered_count() == 0;
+        audits.add( sn );
+        gn.stop();
+        if( !denied || de == nullptr || de->code != NetReject::unavailable || de->account != acc[5] || again ||
+            !unregistered || sn.denied != 1 ) {
+            return at_fail( step, std::string( "deny: devuelto=" ) + ( denied ? "true" : "false" ) + ", evento=" +
+                            ( de != nullptr ? net_reject_name( de->code ) : "ninguno" ) + ", segunda/inexistente=" +
+                            ( again ? "true" : "false" ) + ", desregistrado=" + ( unregistered ? "sí" : "no" ) );
+        }
+    }
+    at_ok( step, "deny() de un admitido -> true, evento denied (código y cuenta), desregistrado y no admitido; deny "
+           "repetido o de un cliente desconocido -> false" );
+
+    // ---------------------------------------------------------------- 18
+    step = 18;
     watchdog.arm( step, 60 );
     {
         loop.stop();
@@ -1866,7 +2307,7 @@ int run_impl( int &step )
            "(<= 63 bytes, sin DSN/SQL)" );
 
     watchdog.disarm();
-    at_line( "step 14: la limpieza (personajes, cuentas, auditoría) y la verificación de audit_log las hace "
+    at_line( "step 19: la limpieza (personajes, cuentas, auditoría) y la verificación de audit_log las hace "
              "infra/engine-admission.sh" );
     at_line( "AUDIT-EXPECT admission_chr_mismatch=" + std::to_string( audits.mismatch ) + " admission_ok=" +
              std::to_string( audits.ok ) + " admission_rejected=" + std::to_string( audits.rejected ) + " other=0" );

@@ -168,6 +168,10 @@ void NetTicketClient::pump( uint32_t timeout_ms )
             case ENET_EVENT_TYPE_RECEIVE: {
                 const uint8_t *d = ev.packet->data;
                 const size_t len = ev.packet->dataLength;
+                if( received_.size() >= max_received ) {
+                    // Bounded: keep the newest half.
+                    received_.erase( received_.begin(), received_.begin() + max_received / 2 );
+                }
                 received_.emplace_back( d, d + len );
                 if( len >= sizeof( NetHeader ) ) {
                     NetHeader hdr;

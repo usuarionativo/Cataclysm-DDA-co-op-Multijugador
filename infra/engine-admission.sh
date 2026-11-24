@@ -98,14 +98,14 @@ LOG=""
 CLEANED=0
 
 cleanup() {
-  local rc=$? left_c left_a left_l clock_now
+  local rc=$? left_c left_a left_l left_e clock_now
   [ "$CLEANED" = "1" ] && return
   CLEANED=1
   trap - EXIT INT TERM
   say "limpieza: personajes, auditoria y cuentas ${PREFIX}* (y la cuenta inexistente) en $DB; world_clock"
   psql_owner "begin;
 delete from characters where account_id in (select id from accounts where starts_with(username, :'p'));
-delete from audit_log where actor in (select id::text from accounts where starts_with(username, :'p')) or actor = :'m';
+delete from audit_log where actor in (select id::text from accounts where starts_with(username, :'p')) or starts_with(actor, :'m');
 delete from accounts where starts_with(username, :'p');
 commit;" "p=$PREFIX" "m=$MISSING" >/dev/null
   clock_now="$CLOCK0"
@@ -120,12 +120,15 @@ commit;" "p=$PREFIX" "m=$MISSING" >/dev/null
   fi
   left_c="$(psql_owner "select count(*) from characters c join accounts a on a.id = c.account_id where starts_with(a.username, :'p');" "p=$PREFIX")"
   left_a="$(psql_owner "select count(*) from accounts where starts_with(username, :'p');" "p=$PREFIX")"
-  left_l="$(psql_owner "select count(*) from audit_log where actor = :'m' or actor in (select id::text from accounts where starts_with(username, :'p'));" "m=$MISSING" "p=$PREFIX")"
+  left_l="$(psql_owner "select count(*) from audit_log where starts_with(actor, :'m') or actor in (select id::text from accounts where starts_with(username, :'p'));" "m=$MISSING" "p=$PREFIX")"
+  # Filas de auditoria con actor vacio (solo podria dejarlas un llamador que se salte la guarda de
+  # uuid canonico): se informan, no se borran en bloque (seria demasiado ancho).
+  left_e="$(psql_owner "select count(*) from audit_log where actor = '';")"
   [ -n "$LOG" ] && rm -f -- "$LOG"
-  if [ "$left_c" = "0" ] && [ "$left_a" = "0" ] && [ "$left_l" = "0" ] && [ "$clock_now" = "$CLOCK0" ]; then
-    say "limpieza OK: characters=0 accounts=0 audit_log=0 de ${PREFIX}*/$MISSING; world_clock=$clock_now (sin cambios)"
+  if [ "$left_c" = "0" ] && [ "$left_a" = "0" ] && [ "$left_l" = "0" ] && [ "$left_e" = "0" ] && [ "$clock_now" = "$CLOCK0" ]; then
+    say "limpieza OK: characters=0 accounts=0 audit_log=0 de ${PREFIX}*/$MISSING*, actor vacio=0; world_clock=$clock_now (sin cambios)"
   else
-    say "LIMPIEZA FALLIDA: characters=$left_c accounts=$left_a audit_log=$left_l world_clock=$clock_now (esperado $CLOCK0)"
+    say "LIMPIEZA FALLIDA: characters=$left_c accounts=$left_a audit_log=$left_l actor_vacio=$left_e world_clock=$clock_now (esperado $CLOCK0)"
     rc=1
   fi
   exit "$rc"
@@ -183,11 +186,11 @@ if [ "$rc" = "0" ]; then
  || ' admission_ok=' || count(*) filter (where event_type = 'admission_ok')
  || ' admission_rejected=' || count(*) filter (where event_type = 'admission_rejected')
  || ' other=' || count(*) filter (where event_type not in ('admission_ok','admission_rejected','admission_chr_mismatch'))
- from audit_log where actor = :'m' or actor in (select id::text from accounts where starts_with(username, :'p'));" "m=$MISSING" "p=$PREFIX")"
+ from audit_log where starts_with(actor, :'m') or actor in (select id::text from accounts where starts_with(username, :'p'));" "m=$MISSING" "p=$PREFIX")"
   bad_keys="$(psql_owner "select count(*) from audit_log l, jsonb_object_keys(l.payload) k
- where (l.actor = :'m' or l.actor in (select id::text from accounts where starts_with(username, :'p')))
+ where (starts_with(l.actor, :'m') or l.actor in (select id::text from accounts where starts_with(username, :'p')))
  and k not in ('character','created','client','margin_s','chr_mismatch','reason','ticket_chr');" "m=$MISSING" "p=$PREFIX")"
-  wrong_world="$(psql_owner "select count(*) from audit_log where (actor = :'m' or actor in (select id::text from accounts where starts_with(username, :'p'))) and world_id is distinct from :'w'::uuid;" "m=$MISSING" "p=$PREFIX" "w=$WLD")"
+  wrong_world="$(psql_owner "select count(*) from audit_log where (starts_with(actor, :'m') or actor in (select id::text from accounts where starts_with(username, :'p'))) and world_id is distinct from :'w'::uuid;" "m=$MISSING" "p=$PREFIX" "w=$WLD")"
   if [ -n "$want" ] && [ "$got" = "$want" ] && [ "$bad_keys" = "0" ] && [ "$wrong_world" = "0" ]; then
     say "OK auditoria: $got (igual que AUDIT-EXPECT), payload solo con claves permitidas, mundo correcto"
     say "RESULT: PASS (autotest + verificacion de audit_log)"
