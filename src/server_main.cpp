@@ -7,6 +7,9 @@
 #if defined(CATA_SERVER_DB)
 #include "server_admission.h"
 #include "server_characters.h"
+#include "server_persistence.h"
+#include "server_ticket.h"
+#include <memory>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -36,6 +39,7 @@ enum stop_reason : int {
     stop_console_close,
     stop_logoff,
     stop_system_shutdown,
+    stop_test_hook,
 };
 
 // Lock-free atomics are async-signal-safe (C++17), and also visible to the
@@ -89,6 +93,8 @@ static const char *stop_reason_name( int reason ) {
             return "user logoff";
         case stop_system_shutdown:
             return "system shutdown";
+        case stop_test_hook:
+            return "test hook stop (--persistence-test-hooks)";
         default:
             return "unknown";
     }
@@ -188,6 +194,16 @@ static void print_usage( const char *prog ) {
             "                      (ephemeral UDP port), test clients, cdda_test with the engine\n"
             "                      role (DATABASE_URL), TICKET_SECRET and the ADMTEST_* fixtures\n"
             "                      of infra/engine-admission.sh, and exits\n" );
+    printf( "  --db --world-slug SLUG [--save-interval-sec N]\n"
+            "                      Co-op server with PostgreSQL (DB=ON build): ticket admission\n"
+            "                      and persistent characters. DATABASE_URL (engine role) and\n"
+            "                      TICKET_SECRET come from the ENVIRONMENT only (never the command\n"
+            "                      line); SLUG = worlds.slug; batch save every N turns (default 30)\n" );
+    printf( "  --persistence-selftest\n"
+            "                      Persistence gate (DB=ON build): launches this server twice as a\n"
+            "                      child (--db, boots the engine), drives it over ENet against\n"
+            "                      cdda_test (PERSTEST_* fixtures of infra/engine-persistence.sh)\n"
+            "                      and exits. Use a new --user-dir\n" );
 #endif
     printf( "\nExample:\n  %s --world Coop --create-world --port 7777 --players 4\n", prog );
 }
@@ -262,6 +278,11 @@ int main( int argc, char *argv[] ) {
     std::string spike_sabotage;
     bool characters_selftest = false;
     bool admission_selftest = false;
+    bool use_db = false;
+    std::string world_slug;
+    int save_interval_s = 30;
+    bool persistence_selftest = false;
+    bool persistence_test_hooks = false;
 #endif
     int expect_turn = 0;
     std::string expect_marker;
@@ -325,6 +346,27 @@ int main( int argc, char *argv[] ) {
             characters_selftest = true;
         } else if( std::strcmp( argv[i], "--admission-selftest" ) == 0 ) {
             admission_selftest = true;
+        } else if( std::strcmp( argv[i], "--db" ) == 0 ) {
+            use_db = true;
+        } else if( std::strcmp( argv[i], "--world-slug" ) == 0 && i + 1 < argc ) {
+            world_slug = argv[++i];
+        } else if( std::strcmp( argv[i], "--save-interval-sec" ) == 0 && i + 1 < argc ) {
+            const char *value = argv[++i];
+            char *end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol( value, &end, 10 );
+            if( end == value || *end != '\0' || errno == ERANGE || parsed < 1 || parsed > 86400 ) {
+                std::fprintf( stderr, "Invalid --save-interval-sec value: '%s' (expected a whole "
+                              "number of seconds between 1 and 86400)\n\n", value );
+                print_usage( argv[0] );
+                return 2;
+            }
+            save_interval_s = static_cast<int>( parsed );
+        } else if( std::strcmp( argv[i], "--persistence-selftest" ) == 0 ) {
+            persistence_selftest = true;
+        } else if( std::strcmp( argv[i], "--persistence-test-hooks" ) == 0 ) {
+            // Internal: launched by --persistence-selftest itself.
+            persistence_test_hooks = true;
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -391,6 +433,12 @@ int main( int argc, char *argv[] ) {
         std::fflush( nullptr );
         std::_Exit( rc );
     }
+    if( persistence_selftest ) {
+        // No engine boot in this process: it launches the server as children.
+        const int rc = server_persistence::run_persistence_selftest( user_dir, argv[0] );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
 #endif
 
     if( headless_selftest || selftest_phase2 || world_selftest || zones_selftest || zones_phase2 ||
@@ -448,6 +496,65 @@ int main( int argc, char *argv[] ) {
         return 1;
     }
 
+#if defined(CATA_SERVER_DB)
+    // --db: configuration from the environment ONLY (read once, before any
+    // thread exists) and a fail-fast database check before the engine boots.
+    server_persistence::options persist_opt;
+    server_persistence::boot_info persist_info;
+    if( persistence_test_hooks ) {
+        const char *allow = std::getenv( "PERSTEST_ALLOW_HOOKS" );
+        if( !use_db || allow == nullptr || std::strcmp( allow, "1" ) != 0 ) {
+            std::fprintf( stderr, "--persistence-test-hooks is internal to --persistence-selftest "
+                          "(needs --db and PERSTEST_ALLOW_HOOKS=1)\n" );
+            return 2;
+        }
+    }
+    if( use_db ) {
+        if( world_slug.empty() ) {
+            std::fprintf( stderr, "--db requires --world-slug SLUG (worlds.slug in the database)\n\n" );
+            print_usage( argv[0] );
+            return 2;
+        }
+        if( max_players < 1 ) {
+            std::fprintf( stderr, "--db requires --players >= 1\n" );
+            return 2;
+        }
+        const char *url = std::getenv( "DATABASE_URL" );
+        if( url == nullptr || *url == '\0' ) {
+            std::fprintf( stderr, "[server] --db: DATABASE_URL is not set in the environment "
+                          "(engine role connection string; never on the command line)\n" );
+            return 1;
+        }
+        std::string secret_err;
+        const std::string secret = read_ticket_secret_from_env( &secret_err );
+        if( secret.empty() ) {
+            std::fprintf( stderr, "[server] --db: %s\n", secret_err.c_str() );
+            return 1;
+        }
+        persist_opt.conninfo = url;
+        persist_opt.secret = secret;
+        persist_opt.world_slug = world_slug;
+        persist_opt.save_interval_s = save_interval_s;
+        persist_opt.max_players = max_players;
+        persist_opt.test_hooks = persistence_test_hooks;
+        persist_opt.request_stop = []() {
+            request_stop( stop_test_hook );
+        };
+        log_line( "[server] --db: checking PostgreSQL and world '" + world_slug + "'..." );
+        std::string perr;
+        if( !server_persistence::preflight( persist_opt, persist_info, perr ) ) {
+            std::fprintf( stderr, "[server] --db: %s\n", perr.c_str() );
+            std::fflush( stderr );
+            return 1;
+        }
+        log_line( "[server] --db: world '" + world_slug + "' = " + persist_info.world_id +
+                  ", highest stored character id " + std::to_string( persist_info.max_character_id ) );
+    } else if( !world_slug.empty() ) {
+        std::fprintf( stderr, "--world-slug requires --db\n" );
+        return 2;
+    }
+#endif
+
 #if defined(_WIN32)
     // A process started in a new process group (CREATE_NEW_PROCESS_GROUP, as
     // MSYS2/Cygwin shells and some launchers do) inherits "ignore Ctrl+C", so
@@ -500,14 +607,44 @@ int main( int argc, char *argv[] ) {
     }
 
     NetServer server;
-    server.on_connect( []( const NetClientInfo & c ) {
+#if defined(CATA_SERVER_DB)
+    // Persistence (admission gate + db writer) before NetServer::start: the
+    // gate puts the server in ticket mode and sets its peer reserve.
+    std::unique_ptr<server_persistence::runtime> persist;
+    if( use_db ) {
+        persist = std::make_unique<server_persistence::runtime>( server );
+        std::string perr;
+        if( !persist->start( persist_opt, persist_info, perr ) ) {
+            std::fprintf( stderr, "[server] --db: %s\n", perr.c_str() );
+            persist.reset();
+            finish( 1, false, nullptr );
+        }
+    }
+#endif
+    server.on_connect( [&]( const NetClientInfo & c ) {
         log_line( "[event] New player slot " + std::to_string( c.id ) + " from " + c.address +
                   "  (total: waiting for handshake)" );
+#if defined(CATA_SERVER_DB)
+        if( persist ) {
+            persist->on_connect( c );
+        }
+#endif
     } );
-    server.on_disconnect( []( uint32_t id ) {
+    server.on_disconnect( [&]( uint32_t id ) {
         log_line( "[event] Player " + std::to_string( id ) + " left the game" );
+#if defined(CATA_SERVER_DB)
+        if( persist ) {
+            persist->on_disconnect( id );
+        }
+#endif
     } );
-    server.on_message( [&server]( uint32_t id, const uint8_t *data, size_t len ) {
+    server.on_message( [&]( uint32_t id, const uint8_t *data, size_t len ) {
+#if defined(CATA_SERVER_DB)
+        // Admission traffic, unadmitted clients and test hooks stop here.
+        if( persist && persist->on_message( id, data, len ) ) {
+            return;
+        }
+#endif
         if( len < sizeof( NetHeader ) ) {
             return;
         }
@@ -521,6 +658,11 @@ int main( int argc, char *argv[] ) {
     if( !server.start( port, max_players ) ) {
         std::fprintf( stderr, "[server] failed to start network server. Is port %u already in use?\n",
                       port );
+#if defined(CATA_SERVER_DB)
+        if( persist ) {
+            persist->shutdown();
+        }
+#endif
         finish( 1, true, nullptr );
     }
 
@@ -551,12 +693,23 @@ int main( int argc, char *argv[] ) {
 
     while( g_running.load() ) {
         server.poll( 0 );
+#if defined(CATA_SERVER_DB)
+        if( persist ) {
+            // Admission results (avatars built/loaded/removed), writer events.
+            persist->pump();
+        }
+#endif
 
         wall_clock::time_point now = wall_clock::now();
         if( clock.due( now ) ) {
             const wall_clock::time_point step_start = wall_clock::now();
             bool ok = false;
             std::string step_err;
+#if defined(CATA_SERVER_DB)
+            if( persist ) {
+                persist->before_step();
+            }
+#endif
             try {
                 if( !server_world::step() ) {
                     log_line( "[server] the engine reported game over; shutting down" );
@@ -570,6 +723,12 @@ int main( int argc, char *argv[] ) {
             }
             const double step_ms = std::chrono::duration<double, std::milli>(
                                        wall_clock::now() - step_start ).count();
+#if defined(CATA_SERVER_DB)
+            if( persist ) {
+                // Also after a step that threw (deaths, periodic batch save).
+                persist->after_step();
+            }
+#endif
             if( ok ) {
                 consecutive_step_errors = 0;
                 window_step_ms_sum += step_ms;
@@ -633,6 +792,11 @@ int main( int argc, char *argv[] ) {
                            window_steps > 0 ? window_step_ms_sum / window_steps : 0.0,
                            window_step_ms_max, save_age_s );
             log_line( line );
+#if defined(CATA_SERVER_DB)
+            if( persist ) {
+                log_line( persist->heartbeat() );
+            }
+#endif
             window_step_ms_sum = 0.0;
             window_step_ms_max = 0.0;
             window_steps = 0;
@@ -649,5 +813,12 @@ int main( int argc, char *argv[] ) {
         log_stop_request();
     }
     log_line( "[server] shutting down..." );
+#if defined(CATA_SERVER_DB)
+    if( persist ) {
+        // Final saves of every connected character, stop admitting, drain
+        // the writer (bounded) and log what was lost; then the single exit.
+        persist->shutdown();
+    }
+#endif
     finish( rc, save_on_exit, &server );
 }

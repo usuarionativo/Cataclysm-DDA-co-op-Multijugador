@@ -281,3 +281,5 @@ infra/backups/
 infra/.test-backups-*/
 # --user-dir de usar y tirar de infra/engine-spike.sh (lo borra al salir)
 /.spike-user-*/
+# --user-dir de usar y tirar de infra/engine-persistence.sh (lo borra al salir)
+/.perstest-user-*/

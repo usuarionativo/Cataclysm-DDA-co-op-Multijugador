@@ -622,6 +622,109 @@ bash infra/engine-admission.sh --sweep-only   # solo el barrido de obsoletas
 - La auditoría de una admisión puede duplicarse si la conexión cae justo tras el INSERT (sin idempotencia, como en el escritor).
 - Editar `net_server.cpp` recompila ese objeto de la biblioteca del motor: el ejecutable del juego (`cataclysm`) se volverá a enlazar la próxima vez que se compile.
 
+### Persistencia en el servidor dedicado: `--db` (Task 10)
+
+Módulo nuevo `src/server_persistence.h/.cpp` (+ `src/server_persistence_selftest.cpp`), en `SERVER_DB_SOURCES` (fuera del GLOB del motor, solo `cataclysm-server` con `DB=ON`): **ningún objeto de la biblioteca del motor se recompila** y ninguna cabecera del motor cambia (`server_headless.h`, `server_world_step.*`, `net_server.*`, `net_protocol*.h` intactos). El único archivo existente tocado del servidor es `src/server_main.cpp` (banderas y llamadas, todo bajo `#if defined(CATA_SERVER_DB)`). Sin `--db` el servidor se comporta **exactamente** como antes (handshake legacy, sin persistencia).
+
+#### Banderas y entorno
+
+```sh
+bash infra/engine-env.sh --db cdda -- build-client/src/cataclysm-server.exe \
+  --world Coop --create-world --db --world-slug valle-muerto --save-interval-sec 30 --players 4
+```
+
+- `--db`: activa la admisión por ticket y los personajes persistentes. Exige `--world-slug SLUG` (`worlds.slug`, gramática `^[a-z0-9-]{1,64}$`); `--world-slug` sin `--db` es un error de argumentos.
+- `--save-interval-sec N` (1-86400, por defecto 30): turnos del mundo entre dos guardados por lotes (un turno por segundo real: es un contador de pasos, no un temporizador de pared).
+- `--players N`: además del tope de siempre, la puerta admite como mucho N a la vez (`max_admitted`); la reserva de pares ENet es `max_unadmitted` (16) + N (cubre las conexiones no admitidas y las admitidas que se están cerrando tras `replaced`/negación).
+- `DATABASE_URL` (rol `cdda_engine`) y `TICKET_SECRET` (≥ 32 bytes) **solo por entorno**, leídos una vez al arrancar antes de crear hilos; si falta alguno con `--db` el servidor sale con código 1 y un mensaje claro que nombra la variable sin su valor.
+- **Arranque con fallo rápido** (decisión): antes de tomar el cerrojo del mundo y de arrancar el motor, el servidor se conecta (bloqueante, ≤ 5 s por dirección), resuelve el slug (`world_id_by_slug`) y lee el id máximo de personaje guardado del mundo; con la BD inalcanzable, el slug inválido o el mundo inexistente **no arranca** (código 1). Una BD que cae **después** ya no para nada (ver «BD caída»).
+- `--persistence-test-hooks` es interno de `--persistence-selftest` y además exige `PERSTEST_ALLOW_HOOKS=1` en el entorno; sin ambos el servidor no arranca con ella y el canal de prueba (mensaje 200) se ignora.
+
+#### Secuencia de arranque
+
+1. Argumentos → entorno (`DATABASE_URL`, `TICKET_SECRET`) → `preflight` (BD, mundo, id máximo: `max((data->>'id')::int)` solo de filas cuyo `id` es un entero; una fila rara no impide arrancar).
+2. Cerrojo del mundo → `server_headless::boot()`.
+3. `runtime::start`: sube los contadores de ids del motor por encima del id máximo guardado (`server_zone::raise_ids`), arranca el `db_writer` (hilo propio), el lector de filas (hilo propio, para conflictos) y la puerta de admisión (`max_admitted = --players`, modo ticket) y fija la reserva de pares.
+4. `NetServer::start` → bucle.
+
+#### Hilos
+
+El **tick** (hilo principal: `NetServer::poll`, `server_world::step`) es el único que toca el estado del motor: construye, carga, serializa y quita avatares. La E/S de BD va a otros hilos: la parte de BD de la admisión al hilo de la puerta (Task 9), los guardados/muertes/auditoría/reloj al hilo del `db_writer` (Task 8b) y la relectura de filas tras un conflicto a un hilo lector propio. El tick solo **encola y sondea** (`gate.tick()`, `writer.poll_events()`, `reader.poll()`), cada vuelta del bucle (≈ 10 ms). Solo `preflight` (arranque) y `shutdown` (salida) bloquean.
+
+#### Admisión → avatar (y qué ve el cliente)
+
+En cada vuelta, `runtime::pump()` procesa los eventos de `gate.tick()` en **dos pasadas**: primero las salidas (`replaced` del cliente **viejo**, `disconnected`), luego las admisiones (`admitted`). Así, cuando la misma cuenta llega como `replaced` (viejo) y `admitted` (nuevo) en el mismo lote, el avatar viejo se guarda y se retira **antes** de construir el nuevo.
+
+Para cada `admitted` (fila autoritativa `result.character`):
+
+1. Muerte pendiente de escribir para ese personaje → negar (`death_pending`). Ya hay un avatar de ese personaje → negar (`already_in_game`).
+2. **Estado en memoria reciente** (*handoff*): si el personaje salió hace poco de este proceso y el escritor aún lo tiene registrado, se continúa desde el JSON que se serializó al salir (es al menos tan nuevo como lo encolado o escrito: la fila que leyó la puerta puede ser anterior al guardado final). No se vuelve a registrar en el escritor (la versión sigue su curso).
+3. Si no, reglas de `savegame_version` (Ruling 12/Task 7): NULL + `data = '{}'` = personaje **nuevo**; NULL + datos → negar (`null_version_with_data`); mayor que la del motor (`savegame_version` = 39) → negar (`newer_version`); versión con `data = '{}'` → negar (`version_without_data`).
+4. Nuevo: `server_headless::add_extra_avatar(nombre de la fila)` (`create(NOW)`, id nuevo de la secuencia del juego, casilla libre más cercana al avatar primario, que está en el centro de la burbuja: el mismo punto que `pick_start_tile`) y **guardado inmediato** (`character_created`).
+5. Cargado: **validación** antes de tocar el motor (≤ 16 MiB; objeto con `id` entero > 0, `name` no vacío, `location` = 3 enteros, `body` objeto no vacío, `skills` objeto) → `avatar::deserialize` en un avatar **nuevo**, dentro de `swap_avatar` y con `savegame_loading_version` **fijado** al sello de la fila y restaurado después (también si lanza) → invariantes (id cargado = `data.id`, nombre, `hp_max > 0` en todas las partes, no muerto) → **colisión de id** con un avatar o NPC vivo → negar (`id_collision`) → **ids reservados**: `raise_ids(next_npc_id = id + 1, next_item_uid = uid máximo de sus objetos + 1)`; se **conserva** el id guardado (lo referencian `item_location`, misiones y seguidores) → **posición**: la guardada si está dentro de la burbuja (o la casilla libre más cercana); fuera de la burbuja (una sola burbuja centrada en el primario) → junto al primario, con aviso en el log → `game::add_avatar` (`character_loaded`, con `source` = `row` o `handoff`).
+6. `register_character(id, version de la fila)` salvo en el caso *handoff*.
+
+Cualquier fallo (forma inválida, excepción del cargador, invariante, colisión, sin casilla) → `gate.deny(cliente, unavailable)`, auditoría `character_load_denied` con el motivo, **la fila no se toca** y el servidor sigue.
+
+**Orden respecto al cliente**: la puerta envía el ack `accepted=1` al aplicar el resultado, dentro de `gate.tick()`; el avatar se construye en la **misma** vuelta del tick, inmediatamente después y antes de volver a sondear la red, así que ningún mensaje del cliente se procesa sin avatar. Si la construcción falla, el cliente recibe **un segundo ack** `accepted=0` con `unavailable` y se desconecta (el `NetTicketClient`/probe debe tratar «aceptado y luego rechazado» como rechazo).
+
+#### Ciclo de vida, salida y reconexión
+
+- **Desconexión o reemplazo**: se serializa en el tick, se encola el guardado final con la versión que lleva el escritor, auditoría `character_disconnect`/`character_replaced`, se guarda el JSON como *handoff* y se quita el avatar del juego.
+- **Despawn inmediato (desviación consciente)**: la decisión del usuario era «el jugador desconectado desaparece a los 60 s»; la API de avatares no tiene periodo de gracia y un avatar sin conexión en el mundo (vulnerable, sin control) complicaría la muerte y el guardado. Se hace **despawn inmediato** al desconectar; la reconexión dentro de la ventana de retención (`handoff_retention_s` = 600 s) continúa desde el estado en memoria y nunca pierde nada aunque el guardado final aún no haya llegado a la BD. Si se quiere la presencia de 60 s en el mundo, es un cambio posterior (temporizador por sesión antes de `depart`).
+- El escritor **olvida** al personaje (`forget_character`) solo al purgar el *handoff* (tras la retención y sin trabajos pendientes): así nunca se re-registra con una versión vieja.
+
+#### Muerte
+
+Tras cada paso (y antes del siguiente) se mira `is_dead_state()` de cada avatar de jugador. Muerte → `enqueue_mark_dead` (`status='dead'`, `died_at`, `death_cause`), auditoría `character_death`, mensaje `NET_MSG_CHARACTER_DIED` (20, `NetCharacterDied` con el id del personaje, definido en `server_persistence.h`) + ack `accepted=0` con código `none` + desconexión, avatar retirado, **ningún guardado posterior** (el escritor rechaza guardados tras `mark_dead`). La siguiente admisión no encuentra fila viva y crea un personaje **nuevo**. Mientras la muerte no esté escrita (BD caída), una admisión que leyera la fila vieja se niega (`death_pending`) para no resucitar al personaje (se recuerda 60 s después de olvidarlo).
+
+**Curación provisional (importante)**: `server_world_step.cpp` cura cada turno a todo avatar extra («uncontrolled», TEMPORAL hasta que los avatares tengan entrada) y eso borraría el daño persistente y haría casi imposible morir. Sin tocar la biblioteca del motor, con `--db` la persistencia **revierte** esa curación para los avatares de jugador: antes del paso guarda los HP por parte y después aplica `hp = clamp(antes + (después − máximo), 0, máximo)` (conserva el daño recibido durante el paso y anula la curación). Efecto secundario: sin entrada, los jugadores **no regeneran** HP hasta la etapa con control real (que debe quitar ambos: la curación provisional y esta compensación).
+
+#### Conflictos de versión
+
+Ante cada evento `conflict`/`skipped` del escritor se **relee la fila** en el hilo lector (nunca en el tick) y se decide: con una muerte pendiente y la fila viva → se registra con la versión leída y se **reencola** `mark_dead`; en otro caso alguien más escribió la fila: el avatar en memoria deja de mandar, el cliente se cierra con `unavailable` **sin guardar** (auditoría `character_conflict`) y su próxima admisión carga la fila. Nunca se sobrescribe la fila ajena.
+
+#### Guardado periódico, hash y reloj
+
+Cada `--save-interval-sec` pasos: para cada avatar se serializa (`avatar::serialize`, el mismo texto del spike), se calcula FNV-1a 64 y **solo** si cambió respecto al último guardado encolado se encola `save_character` (coalescido por el escritor si aún hay uno pendiente); además `update_clock(world, calendar::turn)` en cada lote (el reloj nunca retrocede). `store()` resultó **determinista** (dos serializaciones seguidas idénticas, comprobado por el autotest), aunque en la práctica casi todo avatar cambia cada turno (necesidades, temperatura), así que el ahorro real del hash se da con avatares quietos entre lotes forzados.
+
+#### BD caída
+
+El tick no espera nunca: los guardados se acumulan en la cola del escritor (coalescidos por personaje, tope 1000 trabajos; auditorías y relojes se descartan los primeros), se reintentan con espera exponencial y se escriben al volver la base; un aviso limitado cada 10 s. La admisión falla cerrada (`unavailable`, Task 9). El latido del servidor añade una línea `[persistence] jugadores=… cola=… escritos=… reintentos=… conflictos=… muertes=… negadas=… bd=ok|caida`.
+
+#### Apagado y cota de pérdida
+
+SIGTERM/SIGINT (o el gancho de prueba `stop`) → el bucle termina → `runtime::shutdown()`: guardados finales de todos los conectados (`character_shutdown_save`) y del reloj → `gate.stop()` (deja de admitir; espera la admisión en curso, ≤ ≈ 16 s) → `db_writer::stop(true, 10 s)` (+ ≈ 16 s del trabajo en curso en el peor caso) → línea `escritor detenido: lost=N elapsed_ms=…` → `finish()` (guardado del mundo, `NetServer::stop`, cerrojo, `_Exit`). Con la BD caída al apagar, lo pendiente se pierde y se cuenta en `lost`. **Cerrar la ventana de consola** en Windows solo concede ≈ 5 s antes de matar el proceso: con la BD lenta puede no bastar (usar Ctrl+C/SIGTERM). Un **`kill -9`** pierde como mucho lo posterior al último lote (≤ `--save-interval-sec`) más lo que estuviera en la cola sin escribir; nunca deja una fila a medias (cada guardado es un UPDATE versionado en su propia transacción).
+
+#### `--persistence-selftest` y `make engine-persistence`
+
+```sh
+export PATH=$PATH:/c/msys64/usr/bin              # make de MSYS2 al final del PATH
+make -C infra engine-persistence                 # 2 arranques del motor, ~5-10 min
+bash infra/engine-persistence.sh --sweep-only    # solo el barrido de obsoletas
+```
+
+- Necesita `build-client/src/cataclysm-server.exe` (`DB=ON`), la pila arriba y `cdda_test` en versión 4. El envoltorio, como propietario, barre `perstest\_%` (cuentas, personajes, auditoría; LIKE con `_` escapado) y los `--user-dir` `.perstest-user-*` obsoletos, crea 8 cuentas desechables, genera un **secreto de ticket de prueba nuevo por ejecución** (64 hex de `/dev/urandom`, solo por entorno; nunca el real) y un `--user-dir` nuevo, y exporta **solo al hijo** `PERSTEST_ACCOUNT_IDS`, `PERSTEST_WORLD_ID`, `PERSTEST_WORLD_SLUG` y `PERSTEST_TOKEN`. Con `RESULT: PASS` verifica en `audit_log` los recuentos **mínimos** de la línea `AUDIT-EXPECT-MIN`, que los payload solo tengan claves permitidas y el mundo correcto. Al salir (también Ctrl+C) borra personajes, auditoría y cuentas, restaura `world_clock`, borra el `--user-dir` y comprueba que no queda nada.
+- El autotest (el propio ejecutable, sin arrancar el motor) lanza el servidor como **proceso hijo** dos veces (`--world PersistTest --db --world-slug valle-muerto --persistence-test-hooks`, salida en `<user-dir>persist-child-N.log`) y lo maneja por ENet con `NetTicketClient` y el canal de prueba (mensaje 200: `status`, `mutate`, `move`, `save_batch`, `hash_check`, `save_world`, `spawn_npc`, `kill`, `activity`, `db_down 0|1`, `purge_handoff`, `stop`).
+- Pasos: (1) hijo 1 con mundo nuevo; (2) D admitido sin personaje → creado y guardado al crear (`savegame_version` puesto); (3) mundo guardado en disco con solo D (su contador de ids no conoce a A); (4) A creado, mutado (posición, brazo izquierdo −7, mochila con 9mm ×23, supervivencia 3/1234) y guardado por lote; (5) A movido **sin** guardar y el proceso **terminado** (`TerminateProcess`, equivalente a `kill -9`): la fila conserva el último lote, guardado hace ≤ 30 s; (6) el cerrojo obsoleto existe (prueba del cierre sucio) y se retira como haría un operador; se insertan 4 filas defectuosas; (7) hijo 2 carga el mismo mundo; (8) A restaurado con id, posición del lote (no la no guardada), HP, objeto y habilidad; (9) un NPC creado después recibe un id mayor que todos los guardados y `next_item_uid` supera el uid máximo de A; (10) colisión de id, versión nueva, NULL con datos y forma inválida → negadas con `unavailable`, filas intactas (huella completa), el servidor sigue; (11) guardar al desconectar; (12) reconexión (continúa del estado en memoria) y reemplazo (el viejo recibe `replaced`, el nuevo sigue con el mismo personaje, un solo avatar, 0 conflictos); (13) guardado periódico sin forzar, `store()` determinista, lote repetido sin cambios no encola nada, reloj encolado; (14) otro escritor sube la versión de K → conflicto → relectura → K expulsado sin guardar y la fila ajena intacta; (15) BD caída (inyección de fallo transitorio en el escritor): el tick sigue y nada se escribe; al volver se escribe lo encolado; además `pg_terminate_backend` de la sesión del escritor → reconecta y guarda; (16) avatar guardado con una actividad cuyo objetivo está dentro de un contenedor → recargado **desde la fila** sin error (informa si la actividad y su objetivo sobreviven); (17) muerte → aviso + cierre, fila `dead` sin escrituras posteriores, la siguiente admisión crea un personaje nuevo; (18) parada ordenada → D guardado con su última posición, `lost=0`, código 0.
+
+#### Riesgos conocidos y desviaciones (Task 10)
+
+- **Despawn inmediato** en lugar de 60 s de presencia (ver arriba).
+- **Compensación de la curación provisional** (ver «Muerte»): los jugadores no regeneran HP hasta que haya entrada real.
+- **Una sola burbuja**: un personaje guardado fuera de la burbuja actual (centrada en el avatar primario) aparece junto al primario.
+- **Datos fuera de `avatar::store`** (Task 7): `kill_tracker`, `stats_tracker`, logros, mensajes, misiones del maestro y memoria del mapa no se persisten por personaje.
+- **`item_location` «en una persona»** de un avatar extra no se resuelve (`game::critter_by_id` solo conoce al primario y a los NPC): una actividad con objetivo en el propio inventario pierde el objetivo al recargar (el paso 16 lo informa).
+- El código de rechazo de una negación tras admitir es `unavailable` (no hay un código específico de «personaje corrupto» sin tocar `net_protocol_ticket.h`); el detalle va al log y a la auditoría.
+- `server_headless::save_world()` no guarda los avatares extra (no estaban en los archivos del mundo): su única copia es la BD.
+- **Gancho de prueba en el binario de producción**: el canal 200 solo existe con `--persistence-test-hooks` + `PERSTEST_ALLOW_HOOKS=1`.
+
+#### Para la Task 11 (probe y `e2e-engine`) y la I4
+
+- El probe debe tratar «ack aceptado y después ack `accepted=0`» como rechazo y reconocer `NET_MSG_CHARACTER_DIED` (20); tras `unavailable` pedir un ticket nuevo.
+- `e2e-engine`: arrancar con `--db --world-slug valle-muerto` vía `infra/engine-env.sh` (antepone `ucrt64/bin` al PATH por las DLL); SIGTERM real desde el script (aquí se usa el gancho `stop`, que entra por el mismo camino que la señal); parar el contenedor de PostgreSQL durante el juego (aquí la caída se simula con inyección de fallos y `pg_terminate_backend`) y medir la ventana real de keepalive.
+- I4: contenedor Linux (`fork/exec` y `SIGKILL` ya implementados en el autotest), `stop_grace_period` ≥ 10 s + ≈ 16 s del apagado del escritor + guardado del mundo.
+
 ## Mundo por defecto
 
 La migración `000002_default_world` crea el mundo `valle-muerto` (nombre "Valle Muerto", `engine_address` `127.0.0.1:7777`, `pvp` false, `max_players` 8, `status` `active`) y su fila en `world_clock` con `current_turn` 0. El `up` usa `on conflict ... do nothing`: ejecutarlo varias veces (incluso directamente con `psql`, sin `migrate`) no duplica filas ni falla.

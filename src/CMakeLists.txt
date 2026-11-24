@@ -56,6 +56,8 @@ set(SERVER_DB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/server_db_writer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/server_admission.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/server_admission_selftest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_persistence.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/server_persistence_selftest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/net_ticket_client.cpp)
 
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP})
