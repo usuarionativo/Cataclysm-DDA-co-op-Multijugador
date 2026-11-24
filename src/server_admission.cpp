@@ -467,9 +467,11 @@ void admission_gate::close_conn( uint32_t client_id, NetReject reason )
         return;
     }
     if( it != conns_.end() ) {
-        // `since` = start of the closing grace (tick() drops it after).
+        // `since` = start of the closing grace (tick() drops it after, with
+        // this same code as the disconnect data).
         it->second.state = conn_state::closing;
         it->second.since = steady::now();
+        it->second.reject_code = reason;
     }
 }
 
@@ -564,9 +566,10 @@ void admission_gate::on_net_connect( const NetClientInfo &info )
     c.since = steady::now();
     c.address = info.address;
     conns_[info.id] = c;
-    // Slot caps (Ruling 18): connections not admitted yet (awaiting or
-    // pending; closing ones are on their way out), in total and per IP. The
-    // NEWEST connection (this one) is dropped at once.
+    // Slot caps (Ruling 18): connections not admitted yet (awaiting,
+    // pending, or rejected and still closing within closing_grace: they hold
+    // an ENet peer), in total and per IP. The NEWEST connection (this one)
+    // is dropped at once. Admitted connections being closed do not count.
     size_t total = 0;
     size_t same_ip = 0;
     for( const auto &kv : conns_ ) {
@@ -974,13 +977,17 @@ std::vector<admission_event> admission_gate::tick()
     // A closing peer that did not finish its graceful disconnection within
     // its grace (the ack/notice was queued and flushed long ago) is dropped
     // at once: a mute peer must not keep its ENet slot (R1). Silent: it was
-    // already reported (rejected / replaced / denied / timed_out).
+    // already reported (rejected / replaced / denied / timed_out). The peer
+    // gets the ORIGINAL code as the disconnect data (it may never have
+    // processed the ack).
     for( const uint32_t id : stale_closing ) {
         {
             std::lock_guard<std::mutex> lk( m_ );
             ++st_.closing_dropped;
         }
-        drop_conn( id, NetReject::none );
+        auto c = conns_.find( id );
+        const NetReject code = c != conns_.end() ? c->second.reject_code : NetReject::none;
+        drop_conn( id, code );
     }
     for( const uint32_t id : idle ) {
         {
@@ -996,6 +1003,8 @@ std::vector<admission_event> admission_gate::tick()
              std::to_string( opt_.handshake_timeout.count() ) + " ms; se cierra al instante" );
         // Immediate: nothing is queued for it, and a mute peer would hold its
         // ENet slot until ENet's own timeout with a graceful disconnection.
+        // Disconnect data 0 (none): it never sent a handshake, so there is no
+        // reject code to report (documented).
         drop_conn( id, NetReject::none );
     }
     for( const uint32_t id : slow ) {

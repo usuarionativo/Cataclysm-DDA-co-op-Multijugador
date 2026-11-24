@@ -162,19 +162,25 @@ struct gate_options {
     int64_t future_warn_s = 65;
     // Rate limit of the database failure lines (one per kind per interval).
     std::chrono::milliseconds warn_interval{ 10000 };
-    // Connections not admitted yet (awaiting a handshake or pending on the
-    // worker) allowed at the same time, in total and per IP address. A new
-    // connection beyond either cap is dropped at once (the NEWEST one), so
-    // peers without a ticket cannot hold every slot. Closing connections do
-    // not count (the NetServer's peer reserve absorbs them).
+    // Connections not admitted yet allowed at the same time, in total and
+    // per IP address: awaiting a handshake, pending on the worker, AND
+    // never-admitted ones still closing after a rejection (they hold an ENet
+    // peer until closing_grace drops them). A new connection beyond either
+    // cap is dropped at once (the NEWEST one), so peers without a valid
+    // ticket cannot hold every slot. Admitted connections being closed
+    // (replaced, denied) count in no cap: the NetServer's peer reserve must
+    // cover them (up to admitted_close_grace).
     size_t max_unadmitted = 16;
     size_t max_unadmitted_per_ip = 4;
     // A connection never admitted that is being closed (rejected after its
-    // handshake: the ack was already queued and flushed) is dropped at once
-    // (NetServer::drop_client) after this grace, so a mute peer cannot keep
-    // its ENet slot until ENet's own timeout. Such connections also COUNT in
-    // both caps above while they last.
-    std::chrono::milliseconds closing_grace{ 1000 };
+    // handshake: the ack was queued and flushed with the graceful
+    // disconnection) is dropped at once (NetServer::drop_client, carrying
+    // the ORIGINAL reject code as the disconnect data) after this grace, so a
+    // mute peer cannot keep its ENet slot until ENet's own timeout. 3 s: on a
+    // real link (RTT ~300 ms, ENet retransmission timeout ~0.5-1 s) a lost
+    // first ack datagram still gets one or two retransmissions within it;
+    // after it the peer only gets the code through the disconnect.
+    std::chrono::milliseconds closing_grace{ 3000 };
     // Same bound for a connection that WAS admitted and is being closed
     // gracefully (replaced, denied): the notice must arrive, but a mute peer
     // is dropped after this.
@@ -341,6 +347,9 @@ class admission_gate
             // It was admitted at some point (a closing one was replaced or
             // denied, not rejected).
             bool was_admitted = false;
+            // Code it was closed with (close_conn); re-sent as the ENet
+            // disconnect data if its grace expires and it is dropped.
+            NetReject reject_code = NetReject::none;
         };
         struct digest_hash {
             size_t operator()( const std::array<uint8_t, 32> &d ) const;

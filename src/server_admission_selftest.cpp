@@ -2441,6 +2441,19 @@ int run_impl( int &step )
                             } ) + " (se esperaba 0/0 en < 3,5 s; sin la gracia ENet los retiene >= 5 s)" );
         }
         const long long freed_ms = at_now_ms() - t_last;
+        // Only now are the mute clients serviced: the grace drop must carry
+        // the ORIGINAL reject code (2 = ticket_malformed) for the three
+        // rejected ones, and 8 (server_full) for the one dropped by the cap.
+        std::string codes;
+        for( auto &c : mute ) {
+            uint32_t data = 0;
+            codes += c->wait_disconnect( 2000, data ) ? std::to_string( data ) : std::string( "-" );
+            codes += " ";
+        }
+        if( codes != "2 2 2 8 " ) {
+            return at_fail( step, "código de desconexión visto por los clientes mudos: '" + codes +
+                            "' (se esperaba '2 2 2 8 ': el código original del rechazo, también en el cierre por gracia)" );
+        }
         NetTicketClient legit;
         NetHandshakeTicketAck al;
         if( !wire_admit( legit, portr, make_ticket( acc[8], world, std::nullopt, valid_exp() ), al, err ) ||
@@ -2455,8 +2468,8 @@ int run_impl( int &step )
         srvr.stop();
         at_ok( step, "una IP repite 'conectar + saludo de 100 bytes + silencio' 4 veces con tope 3: las closing cuentan "
                "(la cuarta se cierra por el tope), y a los " + std::to_string( freed_ms ) + " ms las plazas quedan libres "
-               "(0 clientes, 0 pares ENet; closing_dropped=" + std::to_string( sr2.closing_dropped ) + "); un cliente "
-               "con ticket entra" );
+               "(0 clientes, 0 pares ENet; closing_dropped=" + std::to_string( sr2.closing_dropped ) + "); los clientes "
+               "mudos ven el código original al procesar ('" + codes + "'); un cliente con ticket entra" );
     }
 
     // ---------------------------------------------------------------- 19
