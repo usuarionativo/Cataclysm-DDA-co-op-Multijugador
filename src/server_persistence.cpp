@@ -14,6 +14,7 @@
 #include "character_id.h"
 #include "coordinates.h"
 #include "current_avatar.h"
+#include "enums.h"
 #include "game.h"
 #include "item.h"
 #include "item_location.h"
@@ -23,6 +24,7 @@
 #include "map.h"
 #include "map_scale_constants.h"
 #include "memory_fast.h"
+#include "mission.h"
 #include "net_protocol_ticket.h"
 #include "net_server.h"
 #include "npc.h"
@@ -50,6 +52,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -71,10 +74,18 @@ const itype_id itype_9mm( "9mm" );
 const itype_id itype_rock( "rock" );
 const skill_id skill_survival( "survival" );
 const activity_id ACT_REPAIR_ITEM( "ACT_REPAIR_ITEM" );
+const efftype_id effect_riding( "riding" );
 
-// Largest characters.data the server accepts to load (a fresh avatar is
-// ~45-55 KB; jsonb allows ~255 MB).
-constexpr size_t max_data_bytes = 16u * 1024u * 1024u;
+// Largest characters.data the server accepts to load: a fresh avatar is
+// ~45-55 KB, so 2 MiB leaves ~40x room for a long game while bounding the
+// parse/deserialize work a hostile or corrupt row can cost the tick thread.
+constexpr size_t max_data_bytes = 2u * 1024u * 1024u;
+// Same bound as the preflight query (^[0-9]{1,9}$): larger stored ids are
+// refused (they would push next_npc_id towards INT_MAX).
+constexpr int max_stored_character_id = 999999999;
+// next_item_uid is raised to (max uid + 1): a stored uid at/above this is
+// refused (no signed overflow, and the counter keeps a huge margin).
+constexpr int64_t max_stored_item_uid = static_cast<int64_t>( 1 ) << 62;
 // A death stays remembered this long after the writer forgot the character,
 // so an admission read just before mark_dead landed cannot resurrect it.
 constexpr int recent_death_s = 60;
@@ -163,8 +174,9 @@ bool validate_stored( const std::string &json, int &id, std::string &err )
         }
         JsonObject jo = jv.get_object();
         jo.allow_omitted_members();
-        if( !jo.has_int( "id" ) || jo.get_int( "id" ) <= 0 ) {
-            err = "data.id ausente o no es un entero > 0";
+        if( !jo.has_int( "id" ) || jo.get_int( "id" ) <= 0 ||
+            jo.get_int( "id" ) > max_stored_character_id ) {
+            err = "data.id ausente o fuera de 1.." + std::to_string( max_stored_character_id );
             return false;
         }
         id = jo.get_int( "id" );
@@ -424,6 +436,12 @@ struct runtime::impl {
     std::map<std::string, handoff> handoffs;
     std::map<std::string, death> deaths;
     std::map<std::string, steady::time_point> awaiting_reads;
+    // Re-reads deferred until the writer drained a character's old jobs.
+    std::map<std::string, steady::time_point> retry_reads;
+    // Characters to forget in the writer once their jobs are gone (kicked
+    // after a conflict or a permanent save failure).
+    std::set<std::string> to_forget;
+    uint64_t saves_failed = 0;
     std::shared_ptr<std::atomic<bool>> db_down = std::make_shared<std::atomic<bool>>( false );
     int steps_since_batch = 0;
     steady::time_point last_purge = steady::now();
@@ -602,9 +620,15 @@ struct runtime::impl {
         }
         // Counters above the restored ids: NPCs, missions and items created
         // later never reuse them.
+        const int64_t top_uid = max_item_uid( *fresh );
+        if( top_uid < 0 || top_uid >= max_stored_item_uid ) {
+            reason = "uid_out_of_range";
+            err = "uid de objeto " + std::to_string( top_uid ) + " fuera de rango";
+            return nullptr;
+        }
         server_zone::id_counters want;
         want.next_npc_id = id + 1;
-        want.next_item_uid = max_item_uid( *fresh ) + 1;
+        want.next_item_uid = top_uid + 1;
         server_zone::raise_ids( want );
 
         map &here = get_map();
@@ -625,7 +649,44 @@ struct runtime::impl {
             return nullptr;
         }
         fresh->setpos( here, *spot );
+        sanitize_loaded( *fresh );
         return &g->add_avatar( std::move( fresh ) );
+    }
+
+    // References that only make sense in the session that saved them are
+    // dropped (the vehicle, mount and target of then are not there now):
+    // riding/mount, vehicle presence and control, grab, last target. An
+    // activity with any target that does not resolve is cancelled (targets
+    // inside containers or on an extra avatar never resolve after a load:
+    // Task 7); the activity backlog and the destination activity are always
+    // cleared (they chain from the dropped context). Missions: ids the
+    // world does not know are already dropped by the loader
+    // (mission::to_ptr_vector); missions assigned to another character are
+    // removed from this one.
+    void sanitize_loaded( avatar &a ) {
+        swap_avatar as_a( a );
+        a.remove_effect( effect_riding );
+        a.mounted_creature = nullptr;
+        a.mounted_creature_id = 0;
+        a.in_vehicle = false;
+        a.controlling_vehicle = false;
+        a.grab( object_type::NONE );
+        a.last_target.reset();
+        a.last_target_pos = std::nullopt;
+        bool unresolved = false;
+        for( const item_location &t : a.activity.targets ) {
+            unresolved = unresolved || !t || t.get_item() == nullptr;
+        }
+        if( a.activity && unresolved ) {
+            a.cancel_activity();
+        }
+        a.backlog.clear();
+        a.clear_destination_activity();
+        for( mission *m : a.get_active_missions() ) {
+            if( m != nullptr && m->get_assigned_player_id() != a.getID() ) {
+                a.remove_active_mission( *m );
+            }
+        }
     }
 
     void admit( const admission_event &e ) {
@@ -644,6 +705,12 @@ struct runtime::impl {
         std::string source;
         int loading_version = savegame_version;
         bool is_new = false;
+        if( awaiting_reads.count( row.id ) != 0 ) {
+            // A conflict of this character is being resolved: neither its
+            // in-memory state nor the row can be trusted until the re-read.
+            deny( cid, account, row.id, "conflict_pending", "relectura tras un conflicto en curso" );
+            return;
+        }
         auto h = handoffs.find( row.id );
         if( h != handoffs.end() && writer.expected_version( row.id ).has_value() ) {
             // Departed recently and still registered in the writer: its
@@ -655,6 +722,16 @@ struct runtime::impl {
         } else {
             if( h != handoffs.end() ) {
                 handoffs.erase( h );
+            }
+            // The row path re-registers the character with the row's version:
+            // only on a CLEAN writer entry. With jobs of an earlier session
+            // still pending (or in flight) a re-registration would re-enable
+            // them against the new version and an old save could land on the
+            // newer row: refuse until the writer drained them.
+            if( writer.expected_version( row.id ).has_value() && !writer.forget_character( row.id ) ) {
+                deny( cid, account, row.id, "writer_busy",
+                      "el escritor aún tiene trabajos de una sesión anterior" );
+                return;
             }
             if( !row.savegame_version.has_value() ) {
                 if( row.data != "{}" ) {
@@ -704,6 +781,7 @@ struct runtime::impl {
             // the version comes from the row the gate just read.
             writer.register_character( row.id, row.version );
         }
+        to_forget.erase( row.id );
         session s;
         s.client_id = cid;
         s.account = account;
@@ -772,9 +850,12 @@ struct runtime::impl {
 
     // A version conflict (or a job skipped after one): never overwrite;
     // re-read the row and decide (on_read).
-    void on_conflict( const std::string &id, const std::string &job ) {
-        ++conflicts;
-        plog( "CONFLICTO de versión en '" + job + "' de " + id + ": se relee la fila" );
+    void on_conflict( const std::string &id, const std::string &job, bool real_conflict = true ) {
+        if( real_conflict ) {
+            ++conflicts;
+        }
+        plog( std::string( real_conflict ? "CONFLICTO de versión" : "trabajo saltado tras un conflicto" ) +
+              " en '" + job + "' de " + id + ": se relee la fila" );
         request_read( id );
     }
 
@@ -784,7 +865,15 @@ struct runtime::impl {
         const bool alive = r.found && r.status == "alive";
         if( d != deaths.end() ) {
             if( alive ) {
-                // The death was skipped: enqueue it again with the row's version.
+                // The death was skipped: enqueue it again with the row's
+                // version, on a CLEAN writer entry only (older saves of the
+                // character still pending would otherwise be re-enabled
+                // against the new version). Busy: read again a bit later.
+                if( writer.expected_version( r.id ).has_value() && !writer.forget_character( r.id ) ) {
+                    retry_reads[r.id] = steady::now() + std::chrono::seconds( 1 );
+                    plog( "muerte de " + r.id + ": el escritor aún tiene trabajos viejos; se relee luego" );
+                    return;
+                }
                 writer.register_character( r.id, r.version );
                 writer.enqueue_mark_dead( r.id, d->second.cause );
                 plog( "muerte de " + r.id + " reencolada tras el conflicto (version " +
@@ -813,6 +902,36 @@ struct runtime::impl {
             drop_session( it );
             break;
         }
+        // The writer entry stays blocked until its jobs are gone; it is
+        // forgotten then (purge), so the next admission registers cleanly.
+        to_forget.insert( r.id );
+    }
+
+    // A save that failed PERMANENTLY (e.g. 22P05/22021: the avatar JSON
+    // cannot be stored): playing on would be playing without persistence,
+    // so the player is closed (unavailable) without another save; the row
+    // keeps the last good save. A departed character keeps its in-memory
+    // state (handoff) until the retention purge.
+    void on_save_failed( const std::string &id, const std::string &sqlstate ) {
+        for( auto it = sessions.begin(); it != sessions.end(); ++it ) {
+            if( it->second.character_id != id ) {
+                continue;
+            }
+            const uint32_t cid = it->first;
+            ++saves_failed;
+            audit( it->second.account, "character_save_failed", "{\"character\":" + jstr( id ) +
+                   ",\"reason\":" + jstr( sqlstate.empty() ? "permanent" : sqlstate ) + "}" );
+            gate->deny( cid, NetReject::unavailable );
+            plog( "guardado fallido de forma permanente: cliente " + std::to_string( cid ) + " personaje " + id +
+                  " motivo save_failed (SQLSTATE " + sqlstate + "): expulsado sin guardar; la fila conserva el "
+                  "último guardado bueno" );
+            drop_session( it );
+            to_forget.insert( id );
+            return;
+        }
+        ++saves_failed;
+        plog( "AVISO: guardado de " + id + " (sin sesión) falló de forma permanente (SQLSTATE " + sqlstate +
+              "); su estado solo sigue en memoria hasta la purga" );
     }
 
     void handle_writer_events() {
@@ -821,7 +940,7 @@ struct runtime::impl {
                 case db_event_kind::conflict:
                 case db_event_kind::skipped:
                     if( !e.character_id.empty() ) {
-                        on_conflict( e.character_id, e.job );
+                        on_conflict( e.character_id, e.job, e.kind == db_event_kind::conflict );
                     }
                     break;
                 case db_event_kind::permanent_failure:
@@ -830,6 +949,9 @@ struct runtime::impl {
                         if( d != deaths.end() && ++d->second.retries <= 3 ) {
                             writer.enqueue_mark_dead( e.character_id, d->second.cause );
                         }
+                    }
+                    if( e.job == "save" && !e.character_id.empty() ) {
+                        on_save_failed( e.character_id, e.sqlstate );
                     }
                     plog( "ERROR permanente del escritor en '" + e.job + "' " + e.character_id + " " +
                           e.sqlstate + ": " + e.message );
@@ -847,6 +969,23 @@ struct runtime::impl {
     // Frees what is no longer needed (writer entries, handoffs, deaths).
     void purge( bool force_handoffs ) {
         const steady::time_point now = steady::now();
+        for( auto it = to_forget.begin(); it != to_forget.end(); ) {
+            if( session_of_character( *it ) != nullptr ) {
+                it = to_forget.erase( it ); // admitted again meanwhile
+            } else if( writer.forget_character( *it ) || !writer.expected_version( *it ) ) {
+                it = to_forget.erase( it );
+            } else {
+                ++it;
+            }
+        }
+        for( auto it = retry_reads.begin(); it != retry_reads.end(); ) {
+            if( now >= it->second ) {
+                request_read( it->first );
+                it = retry_reads.erase( it );
+            } else {
+                ++it;
+            }
+        }
         for( auto it = handoffs.begin(); it != handoffs.end(); ) {
             const bool old = now - it->second.departed >= std::chrono::seconds( opt.handoff_retention_s );
             if( ( old || force_handoffs ) && writer.forget_character( it->first ) ) {
@@ -915,7 +1054,14 @@ struct runtime::impl {
             }
         }
         const std::optional<int> wv = writer.expected_version( s.character_id );
-        return "ok uuid=" + s.character_id + " id=" + std::to_string( a.getID().get_value() ) + " x=" +
+        const std::string dangling = std::string( " in_vehicle=" ) + ( a.in_vehicle ? "1" : "0" ) +
+                                     " controlling=" + ( a.controlling_vehicle ? "1" : "0" ) + " grab=" +
+                                     ( a.grab_point == tripoint_rel_ms::zero ? "0" : "1" ) + " riding=" +
+                                     ( a.has_effect( effect_riding ) ? "1" : "0" ) + " mounted=" +
+                                     ( a.mounted_creature ? "1" : "0" ) + " last_target=" +
+                                     ( a.last_target.lock() ? "1" : "0" ) + " backlog=" + std::to_string( a.backlog.size() ) +
+                                     " destination=" + ( a.has_destination_activity() ? "1" : "0" );
+        return "ok" + dangling + " uuid=" + s.character_id + " id=" + std::to_string( a.getID().get_value() ) + " x=" +
                std::to_string( p.x() ) + " y=" + std::to_string( p.y() ) + " z=" + std::to_string( p.z() ) +
                " hp_arm_l=" + std::to_string( a.get_part_hp_cur( arm_l ) ) + " hpmax_arm_l=" + std::to_string(
                    a.get_part_hp_max( arm_l ) ) + " ammo=" + std::to_string( ammo ) + " skill=" + std::to_string(
@@ -955,6 +1101,11 @@ struct runtime::impl {
         if( cmd == "purge_handoff" ) {
             purge( true );
             return "ok remaining_for=" + std::to_string( handoffs.size() );
+        }
+        if( cmd == "force_conflict" ) {
+            // As if the writer had reported a version conflict for `arg`.
+            on_conflict( arg, "save(test)" );
+            return "ok";
         }
         auto it = sessions.find( cid );
         if( it == sessions.end() ) {
@@ -1021,6 +1172,40 @@ struct runtime::impl {
             return "ok npc_id=" + std::to_string( n->getID().get_value() ) + " next_npc_id=" +
                    std::to_string( ids.next_npc_id ) + " next_item_uid=" + std::to_string( ids.next_item_uid ) +
                    " max_uid=" + std::to_string( max_item_uid( a ) );
+        }
+        if( cmd == "dangle" ) {
+            // References that only make sense in the session that saved them.
+            a.in_vehicle = true;
+            a.controlling_vehicle = true;
+            a.grab_point = tripoint_rel_ms( 1, 0, 0 );
+            {
+                swap_avatar as_a( a );
+                a.add_effect( effect_riding, 1_turns, true );
+            }
+            return status_of( s );
+        }
+        if( cmd == "poison_name" ) {
+            // An embedded NUL: JsonOut writes \u0000, jsonb rejects it (22P05,
+            // a permanent failure of the save).
+            a.name = std::string( "perstest\0poison", 15 );
+            return "ok";
+        }
+        if( cmd == "goto" ) {
+            // Puts this avatar on the tile x,y,z (absolute) even if another
+            // avatar's saved position is there (placement test).
+            std::istringstream ps( text );
+            std::string c0;
+            int x = 0;
+            int y = 0;
+            int z = 0;
+            ps >> c0 >> x >> y >> z;
+            map &here = get_map();
+            const tripoint_abs_ms p( x, y, z );
+            if( !here.inbounds( p ) || !here.passable( here.get_bub( p ) ) ) {
+                return "err casilla no válida";
+            }
+            a.setpos( here, here.get_bub( p ) );
+            return status_of( s );
         }
         if( cmd == "kill" ) {
             for( const bodypart_id &bp : a.get_all_body_parts() ) {
@@ -1290,6 +1475,7 @@ std::string runtime::heartbeat() const
            std::to_string( p.saves_enqueued ) + " sin_cambios=" + std::to_string( p.saves_skipped ) +
            " reintentos=" + std::to_string( ws.retries ) + " conflictos=" + std::to_string( p.conflicts ) +
            " muertes=" + std::to_string( p.deaths_count ) + " negadas=" + std::to_string( p.denials ) +
+           " fallos_guardado=" + std::to_string( p.saves_failed ) +
            " bd=" + ( ws.connected ? "ok" : "caida" );
 }
 

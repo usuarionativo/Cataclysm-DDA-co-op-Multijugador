@@ -430,6 +430,7 @@ struct db_row {
     std::string data;
     std::string status;
     long long saved_age_s = -1;
+    double saved_epoch = 0.0; // saved_at as Unix seconds (server clock)
     std::string died_at;
 };
 
@@ -592,7 +593,8 @@ class ctx
             const db_result q = db->query(
                                     "select id::text, version, savegame_version, coalesce((data->'location')::text, ''), "
                                     "data::text, status, coalesce(extract(epoch from now() - saved_at)::bigint, -1), "
-                                    "coalesce(died_at::text, '') from characters where " + where +
+                                    "coalesce(died_at::text, ''), coalesce(extract(epoch from saved_at)::float8, 0) "
+                                    "from characters where " + where +
                                     " order by created_at desc limit 1", { key, world_id } );
             if( !q.ok || q.rows.empty() ) {
                 return r;
@@ -606,6 +608,7 @@ class ctx
             r.status = q.value( 0, 5 );
             r.saved_age_s = std::strtoll( q.value( 0, 6 ).c_str(), nullptr, 10 );
             r.died_at = q.value( 0, 7 );
+            r.saved_epoch = std::strtod( q.value( 0, 8 ).c_str(), nullptr );
             return r;
         }
 
@@ -623,6 +626,22 @@ class ctx
                 }
                 pump_all( 250 );
             }
+        }
+
+        // The child logged "personaje <id> motivo <reason>" (denials, kicks).
+        bool child_logged_reason( const std::string &character, const std::string &reason ) const {
+            return child && child->log_text().find( "personaje " + character + " motivo " + reason ) !=
+                   std::string::npos;
+        }
+
+        // Highest stored data.id of the world (same filter as the server's
+        // preflight).
+        long long max_stored_id() {
+            const db_result q = db->query(
+                                    "select coalesce(max(case when jsonb_typeof(data->'id') = 'number' and "
+                                    "(data->>'id') ~ '^[0-9]{1,9}$' then (data->>'id')::int end), 0) "
+                                    "from characters where world_id = $1::uuid", { world_id } );
+            return q.ok ? std::strtoll( q.value( 0, 0 ).c_str(), nullptr, 10 ) : -1;
         }
 
         bool start_child( int n, bool create, int save_interval, std::string &err ) {
@@ -721,8 +740,8 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         return ps_fail( c, 0, "faltan DATABASE_URL, TICKET_SECRET (>= 32), PERSTEST_WORLD_ID, "
                         "PERSTEST_WORLD_SLUG o PERSTEST_TOKEN (usar infra/engine-persistence.sh)" );
     }
-    if( c.accounts.size() < 8 ) {
-        return ps_fail( c, 0, "PERSTEST_ACCOUNT_IDS debe traer 8 cuentas" );
+    if( c.accounts.size() < 12 ) {
+        return ps_fail( c, 0, "PERSTEST_ACCOUNT_IDS debe traer 12 cuentas" );
     }
     for( const std::string &a : c.accounts ) {
         if( !server_characters::is_canonical_uuid( a ) ) {
@@ -754,7 +773,7 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
 #endif
     std::error_code ec;
     std::filesystem::create_directories( c.user_dir, ec );
-    ps_ok( 0, "cdda_test como cdda_engine (no superusuario), 8 cuentas, mundo " + c.world_slug +
+    ps_ok( 0, "cdda_test como cdda_engine (no superusuario), 12 cuentas, mundo " + c.world_slug +
            ", puerto UDP " + std::to_string( c.port ) + ", user-dir " + c.user_dir );
 
     const std::string &acc_a = c.accounts[0];
@@ -764,6 +783,11 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
     const std::string &acc_g = c.accounts[4];
     const std::string &acc_h = c.accounts[5];
     const std::string &acc_k = c.accounts[6];
+    const std::string &acc_p = c.accounts[7];
+    const std::string &acc_i = c.accounts[8];
+    const std::string &acc_j = c.accounts[9];
+    const std::string &acc_u = c.accounts[10];
+    const std::string &acc_q = c.accounts[11];
 
     // ================= PHASE A =================
     // ---- Step 1: child 1 boots a NEW world with --db.
@@ -847,11 +871,31 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
            ", 9mm x23 en mochila, supervivencia 3) y guardado por lote (version " +
            std::to_string( ra.version ) + ")" );
 
-    // ---- Step 5: mutate again WITHOUT saving and kill -9 the server.
-    watchdog.arm( 5, 60 );
+    // ---- Step 5: move WITHOUT forcing a save, wait for the PERIODIC batch
+    // (it must come within save-interval = 30 steps of the forced one), move
+    // again and kill -9 right away: the loss is only what followed the last
+    // periodic batch.
+    watchdog.arm( 5, 120 );
     reply f2;
     if( !c.command( ca, "move", f2 ) || !f2.ok || pos_of( f2 ) == pos_f1 ) {
         return ps_fail( c, 5, "move: " + f2.raw );
+    }
+    const std::string pos_f2 = pos_of( f2 );
+    const double forced_epoch = ra.saved_epoch;
+    db_row periodic;
+    if( !c.wait_row( acc_a, 50000, [&]( const db_row & r ) {
+    return loc_text( r.location ) == pos_f2;
+    }, periodic ) ) {
+        return ps_fail( c, 5, "ningún guardado periódico (no forzado) en 50 s tras el lote forzado" );
+    }
+    const double gap_s = periodic.saved_epoch - forced_epoch;
+    if( gap_s <= 0.0 || gap_s > 30.0 + 5.0 ) {
+        return ps_fail( c, 5, "hueco entre el lote forzado y el periódico = " + std::to_string( gap_s ) +
+                        " s (esperado <= 30 + 5)" );
+    }
+    reply f3;
+    if( !c.command( ca, "move", f3 ) || !f3.ok || pos_of( f3 ) == pos_f2 ) {
+        return ps_fail( c, 5, "move: " + f3.raw );
     }
     c.child->kill_hard();
     const long long kill_ms = ps_now_ms();
@@ -859,17 +903,18 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
     ca.net.reset();
     {
         const db_row after = c.alive_row( acc_a );
-        if( loc_text( after.location ) != pos_f1 ) {
-            return ps_fail( c, 5, "tras matar el proceso la fila no es la del último lote: " + loc_text(
-                                after.location ) );
+        if( loc_text( after.location ) != pos_f2 ) {
+            return ps_fail( c, 5, "tras matar el proceso la fila no es la del último lote periódico: " +
+                            loc_text( after.location ) );
         }
         if( after.saved_age_s < 0 || after.saved_age_s > 30 + 5 ) {
             return ps_fail( c, 5, "el último guardado tiene " + std::to_string( after.saved_age_s ) +
                             " s: la pérdida supera save-interval (30 s)" );
         }
-        ps_ok( 5, "movido a " + pos_of( f2 ) + " SIN guardar y proceso TERMINADO (kill -9); la fila "
-               "conserva el último lote (" + pos_f1 + ", guardado hace " + std::to_string( after.saved_age_s ) +
-               " s <= 30 s)" );
+        ps_ok( 5, "movido a " + pos_f2 + " sin forzar: el lote PERIÓDICO lo guardó " + std::to_string(
+                   static_cast<int>( gap_s ) ) + " s después del forzado (<= 30 pasos + 5 s); movido a " +
+               pos_of( f3 ) + " y proceso TERMINADO (kill -9): la fila conserva el último lote (" + pos_f2 +
+               ", guardado hace " + std::to_string( after.saved_age_s ) + " s)" );
     }
 
     // ---- Step 6: stale lock (crash evidence) removed; fixture rows written.
@@ -882,29 +927,52 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
     if( ec ) {
         return ps_fail( c, 6, "no se pudo quitar el cerrojo obsoleto: " + ec.message() );
     }
-    const std::string data_a = ra.data;
+    const std::string data_a = periodic.data;
     const int sv_engine = std::atoi( engine_sv.c_str() );
+    // Every fixture but the collision one gets its OWN data.id (it must be
+    // denied for its own reason, not by id_collision); `reason` is what the
+    // server must log for it.
     struct fixture {
         std::string account;
-        std::string data;
+        std::string expr;  // SQL over $3 = A's data, $5 = this fixture's id
+        long long data_id;
         std::optional<std::string> sv;
         std::string what;
+        std::string reason;
         std::string id;
         std::string fp;
     };
+    const std::string with_id = "jsonb_set($3::jsonb, '{id}', to_jsonb($5::int))";
     std::vector<fixture> fixtures = {
-        { acc_e, data_a, std::to_string( sv_engine ), "id repetido de un avatar vivo (colisión)", "", "" },
-        { acc_f, data_a, std::to_string( sv_engine + 1000 ), "savegame_version más nueva que el motor", "", "" },
-        { acc_g, data_a, std::nullopt, "savegame_version NULL con datos", "", "" },
+        { acc_e, with_id, id_a, std::to_string( sv_engine ), "id repetido de un avatar vivo (colisión)", "id_collision", "", "" },
+        { acc_f, with_id, id_a + 600, std::to_string( sv_engine + 1000 ), "savegame_version más nueva que el motor", "newer_version", "", "" },
+        { acc_g, with_id, id_a + 700, std::nullopt, "savegame_version NULL con datos", "null_version_with_data", "", "" },
         {
-            acc_h, "{\"id\": " + std::to_string( id_a + 500 ) + ", \"name\": \"perstest-h\"}",
-            std::to_string( sv_engine ), "forma inválida (sin location/body/skills)", "", ""
+            // ($3 is referenced, then removed, so every statement types it.)
+            acc_h, "(jsonb_build_object('id', $5::int, 'name', 'perstest-h') || "
+            "(jsonb_build_object('x', $3::jsonb) - 'x'))", id_a + 500,
+            std::to_string( sv_engine ), "forma inválida (sin location/body/skills)", "invalid_data", "", ""
+        },
+        {
+            // (skills.survival = "x" is NOT enough: the skills loader uses
+            // member.read(), which swallows type errors; avatar::load calls
+            // get_array( "points_of_interest" ), which throws on a string.)
+            acc_i, "jsonb_set(" + with_id + ", '{points_of_interest}', '\"x\"'::jsonb)", id_a + 800,
+            std::to_string( sv_engine ), "tipo erróneo que el cargador rechaza (points_of_interest = \"x\")",
+            "load_exception", "", ""
+        },
+        { acc_j, with_id, 1000000000LL, std::to_string( sv_engine ), "data.id 1000000000 (> 999999999)", "invalid_data", "", "" },
+        {
+            acc_u, "regexp_replace(" + with_id + "::text, '\"uid\": [0-9]+', '\"uid\": 9223372036854775807', 'g')::jsonb",
+            id_a + 900, std::to_string( sv_engine ), "uid de objeto INT64_MAX (hostil)", "uid_out_of_range", "", ""
         },
     };
     for( fixture &f : fixtures ) {
         const db_result q = c.db->query( "insert into characters (account_id, world_id, name, data, "
-                                         "savegame_version) values ($1::uuid, $2::uuid, 'perstest-fixture', $3::jsonb, $4::int) "
-                                         "returning id::text", { f.account, c.world_id, f.data, f.sv } );
+                                         "savegame_version) values ($1::uuid, $2::uuid, 'perstest-fixture', " + f.expr +
+                                         ", $4::int) returning id::text", { f.account, c.world_id, data_a, f.sv,
+                                                 std::to_string( f.data_id )
+                                                                           } );
         if( !q.ok || q.rows.size() != 1 ) {
             return ps_fail( c, 6, "no se pudo insertar la fila de prueba (" + f.what + "): " + q.sqlstate + " " +
                             q.error );
@@ -912,8 +980,9 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         f.id = q.value( 0, 0 );
         f.fp = row_fingerprint( c.row_by_id( f.id ) );
     }
-    ps_ok( 6, "cerrojo obsoleto del mundo retirado (prueba del cierre sucio); 4 filas defectuosas "
-           "insertadas (colisión, versión nueva, NULL con datos, forma inválida)" );
+    ps_ok( 6, "cerrojo obsoleto del mundo retirado (prueba del cierre sucio); " + std::to_string(
+               fixtures.size() ) + " filas defectuosas insertadas (colisión, versión nueva, NULL con datos, "
+           "forma inválida, excepción del cargador, id > 999999999, uid INT64_MAX)" );
 
     // ================= PHASE B =================
     // ---- Step 7: child 2 loads the same world.
@@ -922,6 +991,31 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         return ps_fail( c, 7, "arranque del hijo 2: " + err );
     }
     ps_ok( 7, "servidor hijo 2 (mismo mundo cargado de disco, --save-interval-sec 5) listo" );
+
+    // ---- Step 7b (I4): the BOOT-time reservation alone. Before A is
+    // admitted, D (id below A's) is loaded and creates an NPC: only the
+    // reservation made at startup (max stored data.id) keeps that NPC off
+    // the stored ids (D's own admission only raises above D).
+    watchdog.arm( 7, 90 );
+    {
+        const long long max_id = c.max_stored_id();
+        if( !c.connect( cd, acc_d, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 7, "admisión de D en la fase B: " + err );
+        }
+        reply r7;
+        if( !c.command( cd, "spawn_npc", r7 ) || !r7.ok ) {
+            return ps_fail( c, 7, "spawn_npc de D: " + r7.raw );
+        }
+        if( r7.num( "npc_id" ) <= max_id ) {
+            return ps_fail( c, 7, "con solo D cargado el NPC recibió el id " + r7.get( "npc_id" ) +
+                            " <= id máximo almacenado " + std::to_string( max_id ) +
+                            " (sin reserva al arrancar)" );
+        }
+        c.disconnect( cd );
+        ps_ok( 7, "reserva al arrancar: con solo D cargado (id " + std::to_string( id_d ) +
+               "), un NPC nuevo recibe id " + r7.get( "npc_id" ) + " > id máximo almacenado " +
+               std::to_string( max_id ) );
+    }
 
     // ---- Step 8: A restored from the row as it was at the last batch save.
     watchdog.arm( 8, 90 );
@@ -940,8 +1034,11 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         if( r8.num( "id" ) != id_a ) {
             bad.push_back( "id " + r8.get( "id" ) + " != " + std::to_string( id_a ) );
         }
-        if( pos_of( r8 ) != pos_f1 ) {
-            bad.push_back( "posición " + pos_of( r8 ) + " != " + pos_f1 );
+        if( pos_of( r8 ) != pos_f2 ) {
+            bad.push_back( "posición " + pos_of( r8 ) + " != " + pos_f2 );
+        }
+        if( r8.get( "source" ) != "row" ) {
+            bad.push_back( "origen " + r8.get( "source" ) + " != row" );
         }
         if( r8.get( "hp_arm_l" ) != f1.get( "hp_arm_l" ) ) {
             bad.push_back( "brazo izq. " + r8.get( "hp_arm_l" ) + " != " + f1.get( "hp_arm_l" ) );
@@ -960,8 +1057,8 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             return ps_fail( c, 8, "estado restaurado distinto del último lote: " + all );
         }
     }
-    ps_ok( 8, "A restaurado tras el kill -9: id " + std::to_string( id_a ) + ", posición " + pos_f1 +
-           " (no la no guardada " + pos_of( f2 ) + "), brazo izq. " + r8.get( "hp_arm_l" ) +
+    ps_ok( 8, "A restaurado tras el kill -9: id " + std::to_string( id_a ) + ", posición " + pos_f2 +
+           " del lote periódico (no la no guardada " + pos_of( f3 ) + "), brazo izq. " + r8.get( "hp_arm_l" ) +
            ", 9mm x23, supervivencia " + r8.get( "skill" ) + "/" + r8.get( "exercise" ) +
            "; pérdida = solo lo posterior al último lote (" + std::to_string( ( ps_now_ms() - kill_ms ) / 1000 ) +
            " s desde el kill)" );
@@ -1009,7 +1106,10 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         if( fp != f.fp ) {
             return ps_fail( c, 10, f.what + ": la fila CAMBIÓ tras la negación" );
         }
-        ps_ok( 10, f.what + " -> negada (unavailable), fila intacta" );
+        if( !c.child_logged_reason( f.id, f.reason ) ) {
+            return ps_fail( c, 10, f.what + ": negada pero NO por el motivo esperado '" + f.reason + "'" );
+        }
+        ps_ok( 10, f.what + " -> negada (unavailable) con motivo " + f.reason + ", fila intacta" );
     }
     if( !c.command( ca, "status", st ) || !st.ok ) {
         return ps_fail( c, 10, "el servidor no responde tras las negaciones: " + st.raw );
@@ -1039,8 +1139,10 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         return ps_fail( c, 12, "reconexión de A: " + err );
     }
     reply r12;
-    if( !c.command( c1, "status", r12 ) || !r12.ok || pos_of( r12 ) != pos_m ) {
-        return ps_fail( c, 12, "A reconectado no continúa en " + pos_m + ": " + r12.raw );
+    if( !c.command( c1, "status", r12 ) || !r12.ok || pos_of( r12 ) != pos_m ||
+        r12.get( "source" ) != "handoff" ) {
+        return ps_fail( c, 12, "A reconectado no continúa del estado en memoria en " + pos_m + ": " +
+                        r12.raw );
     }
     client c2;
     if( !c.connect( c2, acc_a, ack, err ) || ack.accepted != 1 ) {
@@ -1066,12 +1168,90 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         return ps_fail( c, 12, "status de la conexión nueva: " + r12b.raw );
     }
     if( pos_of( r12b ) != pos_m || r12b.num( "avatars" ) != 2 || r12b.num( "conflicts" ) != 0 ||
-        r12b.get( "uuid" ) != uuid_a ) {
+        r12b.get( "uuid" ) != uuid_a || r12b.get( "source" ) != "handoff" ) {
         return ps_fail( c, 12, "tras el reemplazo: " + r12b.raw + " (esperado pos " + pos_m +
-                        ", avatars=2, conflicts=0)" );
+                        ", avatars=2, conflicts=0, source=handoff)" );
     }
-    ps_ok( 12, "reconexión continúa en " + pos_m + "; segunda conexión: la vieja recibe 'replaced', la "
-           "nueva sigue con el MISMO personaje, un único avatar del jugador, 0 conflictos de versión" );
+    ps_ok( 12, "reconexión continúa en " + pos_m + " desde el estado en memoria (source=handoff); "
+           "segunda conexión: la vieja recibe 'replaced', la nueva sigue con el MISMO personaje "
+           "(source=handoff), un único avatar del jugador, 0 conflictos de versión" );
+
+    // ---- Step 12b (I7): reconnect while the final save is still QUEUED
+    // (database down): the unsaved position comes back from memory.
+    watchdog.arm( 12, 120 );
+    {
+        reply mv;
+        reply s0;
+        if( !c.command( c2, "move", mv ) || !mv.ok ) {
+            return ps_fail( c, 12, "move: " + mv.raw );
+        }
+        const std::string pos_n = pos_of( mv );
+        if( !c.command( c2, "db_down 1", s0 ) || !s0.ok ) {
+            return ps_fail( c, 12, "db_down 1: " + s0.raw );
+        }
+        // A job already in flight when the outage starts may still land:
+        // let it finish before taking the baseline (5-step batches here).
+        c.pump_all( 2500 );
+        const db_row before = c.alive_row( acc_a );
+        c.disconnect( c2 );
+        c.pump_all( 1500 );
+        if( !c.connect( c2, acc_a, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 12, "reconexión con el guardado final en cola: " + ( err.empty() ?
+                            std::string( net_reject_name( ack.reject_code ) ) : err ) );
+        }
+        bool denied = false;
+        c.wait_denied( c2, 1500, denied );
+        reply r;
+        if( denied || !c.command( c2, "status", r ) || !r.ok ) {
+            return ps_fail( c, 12, "reconexión con el guardado final en cola NEGADA: " + r.raw );
+        }
+        const db_row during = c.alive_row( acc_a );
+        c.command( c2, "db_down 0", s0 );
+        if( pos_of( r ) != pos_n || r.get( "source" ) != "handoff" || during.version != before.version ) {
+            return ps_fail( c, 12, "con la base caída la reconexión no reanudó la posición NO guardada " +
+                            pos_n + ": " + r.raw + " (version fila " + std::to_string( before.version ) + " -> " +
+                            std::to_string( during.version ) + ")" );
+        }
+        ps_ok( 12, "base caída + desconexión (guardado final en cola) + reconexión: reanuda la posición NO "
+               "guardada " + pos_n + " desde memoria (source=handoff; la fila sigue en version " +
+               std::to_string( before.version ) + ")" );
+    }
+
+    // ---- Step 12c: placement: the saved tile is occupied -> nearest free tile.
+    watchdog.arm( 12, 120 );
+    {
+        reply r0;
+        if( !c.command( c2, "status", r0 ) || !r0.ok ) {
+            return ps_fail( c, 12, "status: " + r0.raw );
+        }
+        const std::vector<long long> p0 = ints_in( pos_of( r0 ) );
+        c.disconnect( c2 );
+        c.pump_all( 1500 );
+        if( !c.connect( cd, acc_d, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 12, "admisión de D: " + err );
+        }
+        reply g;
+        if( !c.command( cd, "goto " + std::to_string( p0[0] ) + " " + std::to_string( p0[1] ) + " " +
+                        std::to_string( p0[2] ), g ) || !g.ok || pos_of( g ) != pos_of( r0 ) ) {
+            return ps_fail( c, 12, "goto de D a la casilla de A: " + g.raw );
+        }
+        if( !c.connect( c2, acc_a, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 12, "readmisión de A con su casilla ocupada: " + err );
+        }
+        reply r;
+        if( !c.command( c2, "status", r ) || !r.ok ) {
+            return ps_fail( c, 12, "status: " + r.raw );
+        }
+        const std::vector<long long> p1 = ints_in( pos_of( r ) );
+        const long long cheb = std::max( std::llabs( p1[0] - p0[0] ), std::llabs( p1[1] - p0[1] ) );
+        if( pos_of( r ) == pos_of( r0 ) || p1[2] != p0[2] || cheb < 1 || cheb > 2 ) {
+            return ps_fail( c, 12, "colocación con la casilla ocupada: A en " + pos_of( r ) + ", D en " +
+                            pos_of( r0 ) );
+        }
+        c.disconnect( cd );
+        ps_ok( 12, "colocación: con D sobre la casilla guardada " + pos_of( r0 ) + ", A aparece en la libre "
+               "más cercana " + pos_of( r ) + " (distancia " + std::to_string( cheb ) + ")" );
+    }
 
     // ---- Step 13: periodic batch save, hash skip, world clock.
     watchdog.arm( 13, 90 );
@@ -1084,6 +1264,19 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             return ps_fail( c, 13, "ningún guardado periódico en 25 s (version " + std::to_string(
                                 before.version ) + ")" );
         }
+        // Two CONSECUTIVE periodic saves (nothing forced in between): their
+        // gap measures the real batch period (5 steps here).
+        db_row next;
+        if( !c.wait_row( acc_a, 5 * 3 * 1000 + 10000, [&]( const db_row & r ) {
+        return r.version > after.version;
+    }, next ) ) {
+            return ps_fail( c, 13, "no llegó un segundo guardado periódico" );
+        }
+        const double period_s = next.saved_epoch - after.saved_epoch;
+        if( period_s <= 0.0 || period_s > 5.0 + 3.0 ) {
+            return ps_fail( c, 13, "hueco entre dos guardados periódicos = " + std::to_string( period_s ) +
+                            " s (esperado <= 5 pasos + 3 s)" );
+        }
         reply h;
         if( !c.command( c2, "hash_check", h ) || !h.ok ) {
             return ps_fail( c, 13, "hash_check: " + h.raw );
@@ -1093,7 +1286,9 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             return ps_fail( c, 13, "hash/reloj: " + h.raw );
         }
         ps_ok( 13, "guardado periódico sin forzar (version " + std::to_string( before.version ) + " -> " +
-               std::to_string( after.version ) + "); store() determinista y un lote repetido sin cambios "
+               std::to_string( after.version ) + " -> " + std::to_string( next.version ) +
+               ", hueco medido entre dos lotes periódicos " + std::to_string( period_s ).substr( 0, 4 ) +
+               " s <= 5 pasos + 3 s); store() determinista y un lote repetido sin cambios "
                "no encola nada (" + h.get( "second_skipped" ) + " omitidos por hash); reloj del mundo "
                "encolado en cada lote (" + h.get( "clock_enqueued" ) + ")" );
     }
@@ -1139,6 +1334,127 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
                std::to_string( v_ext ) + ")" );
     }
 
+    // ---- Step 14b (C1): a readmission while the writer still holds OLD jobs
+    // of that character must not re-register it: the old save would land on
+    // the newer row.
+    watchdog.arm( 14, 180 );
+    {
+        client cq;
+        if( !c.connect( cq, acc_q, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 14, "admisión de Q: " + err );
+        }
+        db_row rq;
+        if( !c.wait_row( acc_q, 20000, []( const db_row & r ) {
+        return r.found && r.version >= 1 && !r.savegame_version.empty();
+        }, rq ) ) {
+            return ps_fail( c, 14, "Q sin guardado de creación" );
+        }
+        reply s0;
+        if( !c.command( c2, "db_down 1", s0 ) || !s0.ok ) {
+            return ps_fail( c, 14, "db_down 1: " + s0.raw );
+        }
+        c.command( cq, "move", s0 );
+        c.command( cq, "save_batch", s0 ); // stays queued (database "down")
+        const db_result q = c.db->query( "update characters set version = version + 1, data = "
+                                         "jsonb_set(data, '{name}', to_jsonb('perstest-newer-row'::text)) where id = $1::uuid "
+                                         "returning version", { rq.id } );
+        if( !q.ok || q.rows.size() != 1 ) {
+            return ps_fail( c, 14, "no se pudo escribir la fila más nueva de Q: " + q.sqlstate );
+        }
+        const long long v_new = std::strtoll( q.value( 0, 0 ).c_str(), nullptr, 10 );
+        c.command( c2, "force_conflict " + rq.id, s0 );
+        bool got = false;
+        NetReject code = c.wait_denied( cq, 20000, got );
+        if( !got || code != NetReject::unavailable ) {
+            c.command( c2, "db_down 0", s0 );
+            return ps_fail( c, 14, "Q no fue expulsado tras el conflicto (" + std::string( got ?
+                            net_reject_name( code ) : "nada" ) + ")" );
+        }
+        c.disconnect( cq );
+        // Readmission with Q's old save still queued: must be refused.
+        client cq2;
+        if( !c.connect( cq2, acc_q, ack, err ) ) {
+            c.command( c2, "db_down 0", s0 );
+            return ps_fail( c, 14, "readmisión de Q sin respuesta: " + err );
+        }
+        code = ack.reject_code;
+        got = ack.accepted == 0;
+        if( ack.accepted == 1 ) {
+            code = c.wait_denied( cq2, 10000, got );
+        }
+        c.disconnect( cq2 );
+        c.command( c2, "db_down 0", s0 );
+        if( !got || code != NetReject::unavailable || !c.child_logged_reason( rq.id, "writer_busy" ) ) {
+            return ps_fail( c, 14, "readmisión de Q con trabajos viejos en cola ADMITIDA (o sin motivo "
+                            "writer_busy): " + std::string( got ? net_reject_name( code ) : "admitida" ) );
+        }
+        c.pump_all( 15000 );
+        const db_row after = c.row_by_id( rq.id );
+        if( after.version != v_new || after.data.find( "perstest-newer-row" ) == std::string::npos ) {
+            return ps_fail( c, 14, "el guardado viejo de Q aterrizó sobre la fila más nueva (version " +
+                            std::to_string( after.version ) + ", esperado " + std::to_string( v_new ) + ")" );
+        }
+        // Once the old job is gone the character is admitted from the row.
+        const long long end = ps_now_ms() + 40000;
+        reply r;
+        for( ;; ) {
+            client cq3;
+            if( c.connect( cq3, acc_q, ack, err ) && ack.accepted == 1 ) {
+                bool denied = false;
+                c.wait_denied( cq3, 1500, denied );
+                if( !denied && c.command( cq3, "status", r ) && r.ok ) {
+                    c.disconnect( cq3 );
+                    break;
+                }
+            }
+            c.disconnect( cq3 );
+            if( ps_now_ms() > end ) {
+                return ps_fail( c, 14, "Q no se pudo readmitir tras drenar el escritor" );
+            }
+            c.pump_all( 2000 );
+        }
+        if( r.get( "source" ) != "row" ) {
+            return ps_fail( c, 14, "Q readmitido sin cargar la fila: " + r.raw );
+        }
+        ps_ok( 14, "conflicto con un guardado viejo de Q en cola: la readmisión se niega (writer_busy) hasta "
+               "que el escritor lo descarta; la fila más nueva queda intacta (version " + std::to_string(
+                   v_new ) + ") y después Q entra cargado de la fila" );
+    }
+
+    // ---- Step 14c (I6): a permanent save failure kicks the player (no play
+    // without persistence) and leaves the row as it was.
+    watchdog.arm( 14, 120 );
+    {
+        client cp;
+        if( !c.connect( cp, acc_p, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 14, "admisión de P: " + err );
+        }
+        db_row rp;
+        if( !c.wait_row( acc_p, 20000, []( const db_row & r ) {
+        return r.found && r.version >= 1 && !r.savegame_version.empty();
+        }, rp ) ) {
+            return ps_fail( c, 14, "P sin guardado de creación" );
+        }
+        reply s0;
+        c.command( cp, "poison_name", s0 );
+        c.command( cp, "save_batch", s0 );
+        bool got = false;
+        const NetReject code = c.wait_denied( cp, 20000, got );
+        c.disconnect( cp );
+        if( !got || code != NetReject::unavailable || !c.child_logged_reason( rp.id, "save_failed" ) ) {
+            return ps_fail( c, 14, "tras un fallo permanente de guardado P no fue expulsado con "
+                            "'unavailable' y motivo save_failed (" + std::string( got ? net_reject_name( code ) : "nada" ) +
+                            ")" );
+        }
+        const db_row after = c.row_by_id( rp.id );
+        if( after.version != rp.version || after.data.find( "poison" ) != std::string::npos ) {
+            return ps_fail( c, 14, "la fila de P cambió tras el fallo permanente" );
+        }
+        ps_ok( 14, "fallo permanente de guardado (\\u0000 en el nombre -> 22P05): P expulsado (unavailable, "
+               "save_failed) y la fila conserva el último guardado bueno (version " + std::to_string( rp.version ) +
+               ")" );
+    }
+
     // ---- Step 15: database outage during play.
     watchdog.arm( 15, 150 );
     {
@@ -1146,6 +1462,7 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         if( !c.command( c2, "db_down 1", s0 ) || !s0.ok ) {
             return ps_fail( c, 15, "db_down 1: " + s0.raw );
         }
+        c.pump_all( 2500 ); // a job in flight when the outage starts may still land
         const db_row before = c.alive_row( acc_a );
         reply mv;
         c.command( c2, "move", mv );
@@ -1200,13 +1517,20 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         if( !c.command( c2, "activity", ra16 ) || !ra16.ok ) {
             return ps_fail( c, 16, "activity: " + ra16.raw );
         }
+        // I1: references that only make sense in the saving session.
+        reply rdg;
+        if( !c.command( c2, "dangle", rdg ) || !rdg.ok || rdg.get( "in_vehicle" ) != "1" ||
+            rdg.get( "riding" ) != "1" || rdg.get( "grab" ) != "1" ) {
+            return ps_fail( c, 16, "dangle: " + rdg.raw );
+        }
         const db_row before = c.alive_row( acc_a );
         c.command( c2, "save_batch", st );
         db_row saved;
         if( !c.wait_row( acc_a, 20000, [&]( const db_row & r ) {
-        return r.version > before.version && r.data.find( "\"activity\"" ) != std::string::npos;
+        return r.version > before.version && r.data.find( "\"activity\"" ) != std::string::npos &&
+               r.data.find( "\"in_vehicle\": true" ) != std::string::npos;
         }, saved ) ) {
-            return ps_fail( c, 16, "el guardado con actividad no llegó" );
+            return ps_fail( c, 16, "el guardado con actividad y referencias colgantes no llegó" );
         }
         c.disconnect( c2 );
         if( !c.connect( cd, acc_d, ack, err ) || ack.accepted != 1 ) {
@@ -1224,6 +1548,15 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
             }
             c.pump_all( 500 );
         }
+        // A mount and a target that do not exist in this session.
+        {
+            const db_result q = c.db->query( "update characters set version = version + 1, data = data || "
+                                             "'{\"mounted_creature\": 987654, \"last_target\": 424242, \"last_target_type\": 1}'::jsonb "
+                                             "where id = $1::uuid returning version", { saved.id } );
+            if( !q.ok || q.rows.size() != 1 ) {
+                return ps_fail( c, 16, "no se pudo añadir montura/objetivo colgantes: " + q.sqlstate );
+            }
+        }
         client c3;
         if( !c.connect( c3, acc_a, ack, err ) || ack.accepted != 1 ) {
             return ps_fail( c, 16, "readmisión de A con actividad guardada: " + ( err.empty() ?
@@ -1233,10 +1566,34 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         if( !c.command( c3, "status", r16 ) || !r16.ok || r16.get( "source" ) != "row" ) {
             return ps_fail( c, 16, "A no se cargó de la fila: " + r16.raw );
         }
+        {
+            std::string dirty;
+            for( const char *k : {
+                     "in_vehicle", "controlling", "grab", "riding", "mounted", "last_target", "backlog", "destination"
+                 } ) {
+                if( r16.num( k, 1 ) != 0 ) {
+                    dirty += std::string( " " ) + k + "=" + r16.get( k );
+                }
+            }
+            if( r16.get( "activity" ) != "none" ) {
+                dirty += " activity=" + r16.get( "activity" ) + " (objetivo no resoluble y no cancelada)";
+            }
+            if( !dirty.empty() ) {
+                return ps_fail( c, 16, "tras cargar quedan referencias colgantes:" + dirty );
+            }
+            reply t0;
+            reply t1;
+            c.command( c3, "status", t0 );
+            c.pump_all( 4000 );
+            if( !c.command( c3, "status", t1 ) || !t1.ok || t1.num( "turn" ) - t0.num( "turn" ) < 3 ||
+                t1.get( "uuid" ) != t0.get( "uuid" ) ) {
+                return ps_fail( c, 16, "el avatar saneado no sigue varios turnos: " + t1.raw );
+            }
+        }
         ps_ok( 16, "A guardado durante una actividad (" + ra16.get( "activity" ) + ", objetivo dentro de un "
-               "contenedor) y recargado DESDE LA FILA sin error: actividad tras recargar=" +
-               r16.get( "activity" ) + " objetivo_resuelto=" + r16.get( "target_ok" ) +
-               " (informativo: hallazgo de la Task 7)" );
+               "contenedor) con vehículo/control/agarre/montura/objetivo colgantes, recargado DESDE LA FILA "
+               "sin error y saneado: actividad cancelada (objetivo no resoluble), in_vehicle, controlling, "
+               "grab, riding, mounted, last_target, backlog y destination a 0; sigue varios turnos" );
 
         // ---- Step 17: death is persistent; the next admission creates a new character.
         watchdog.arm( 17, 120 );
@@ -1323,11 +1680,12 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
     }
 
     watchdog.disarm();
-    // Minimums: created D, A, K, A-after-death; loaded A (steps 8, 12 twice,
-    // 16) and D (16); disconnects D (3), A (11, 16).
-    ps_line( "AUDIT-EXPECT-MIN character_created=4 character_loaded=5 character_disconnect=3 "
-             "character_replaced=1 character_load_denied=4 character_conflict=1 character_death=1 "
-             "character_shutdown_save=1" );
+    // Minimums: created D, A, K, Q, P, A-after-death; loaded A (8, 12 x2,
+    // 12b, 12c, 16, Q readmission) and D (7b, 12c, 16); 7 fixtures + the Q
+    // writer_busy denial; conflicts K and Q; P save_failed.
+    ps_line( "AUDIT-EXPECT-MIN character_created=6 character_loaded=9 character_disconnect=3 "
+             "character_replaced=1 character_load_denied=8 character_conflict=2 character_death=1 "
+             "character_save_failed=1 character_shutdown_save=1" );
     std::printf( "RESULT: PASS\n" );
     std::fflush( stdout );
     return 0;

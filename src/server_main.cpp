@@ -281,6 +281,7 @@ int main( int argc, char *argv[] ) {
     bool use_db = false;
     std::string world_slug;
     int save_interval_s = 30;
+    bool save_interval_given = false;
     bool persistence_selftest = false;
     bool persistence_test_hooks = false;
 #endif
@@ -362,11 +363,20 @@ int main( int argc, char *argv[] ) {
                 return 2;
             }
             save_interval_s = static_cast<int>( parsed );
+            save_interval_given = true;
         } else if( std::strcmp( argv[i], "--persistence-selftest" ) == 0 ) {
             persistence_selftest = true;
         } else if( std::strcmp( argv[i], "--persistence-test-hooks" ) == 0 ) {
             // Internal: launched by --persistence-selftest itself.
             persistence_test_hooks = true;
+#else
+        } else if( std::strcmp( argv[i], "--db" ) == 0 ||
+                   std::strcmp( argv[i], "--world-slug" ) == 0 ||
+                   std::strcmp( argv[i], "--save-interval-sec" ) == 0 ||
+                   std::strcmp( argv[i], "--persistence-selftest" ) == 0 ) {
+            std::fprintf( stderr, "%s: this binary was built without database support "
+                          "(rebuild cataclysm-server with -DDB=ON)\n", argv[i] );
+            return 2;
 #endif
         } else if( std::strcmp( argv[i], "--headless-mode-selftest-legacy-boot" ) == 0 ) {
             // Internal: launched by --headless-mode-selftest itself (step 6).
@@ -549,8 +559,9 @@ int main( int argc, char *argv[] ) {
         }
         log_line( "[server] --db: world '" + world_slug + "' = " + persist_info.world_id +
                   ", highest stored character id " + std::to_string( persist_info.max_character_id ) );
-    } else if( !world_slug.empty() ) {
-        std::fprintf( stderr, "--world-slug requires --db\n" );
+    } else if( !world_slug.empty() || save_interval_given ) {
+        std::fprintf( stderr, "%s requires --db\n", !world_slug.empty() ? "--world-slug" :
+                      "--save-interval-sec" );
         return 2;
     }
 #endif
