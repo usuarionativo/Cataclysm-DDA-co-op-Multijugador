@@ -75,7 +75,11 @@ make -C infra migrate-test   # crea la base de pruebas cdda_test si falta y la m
 Aunque venga `CONFIRM=yes`, `make migrate-down` pasa antes por `infra/db/guard_migrate_down.sh`, que **no modifica nada** y solo decide:
 
 - Si la tabla `characters` tiene **alguna fila**, se niega (código distinto de 0, mensaje en español con el número de personajes, «No se ha tocado nada»), **sea cual sea la migración** que se revertiría: el `down` de `000001` hace `DROP TABLE characters` (un `on delete restrict` no frena un `DROP`), el de `000003` borra la columna `characters.saved_at` y el de `000004` la columna `characters.savegame_version`. No se intenta adivinar qué `down` es «seguro».
-- Solo se permite con personajes si además se pasa `FORCE_WITH_BACKUP=yes` (exacto y en la **línea de comandos** de make, como `CONFIRM`) **y** existe un volcado reciente: un archivo `infra/backups/cdda-*.dump` que **empiece por la cabecera `PGDMP`** de `pg_dump` en formato personalizado (`-Fc`, el que produce `make backup`) y cuya fecha de modificación tenga **menos de 1 hora**. No cuentan: archivos sin esa cabecera (un archivo de 1 byte, texto cualquiera, una cabecera cortada), vacíos, más viejos, con fecha futura (más de 60 s), con otro nombre (`*.sql`, `x-cdda.dump`) ni un directorio inexistente. La guarda no comprueba que el volcado sea de esa misma base ni que se pueda restaurar: es responsabilidad de quien fuerza.
+- Solo se permite con personajes si además se pasa `FORCE_WITH_BACKUP=yes` (exacto y en la **línea de comandos** de make, como `CONFIRM`) **y** existe un volcado reciente **y verificado** (Task 4b):
+  - un archivo `infra/backups/cdda-*.dump` que **empiece por la cabecera `PGDMP`** de `pg_dump` en formato personalizado (`-Fc`, el que produce `make backup`) y cuya fecha de modificación tenga **menos de 1 hora**;
+  - su **manifiesto** `cdda-<ts>.manifest` (cabecera `# cdda-backup-manifest v1`, línea `dump cdda-<ts>.dump`, línea final `end`);
+  - su **verificación** `cdda-<ts>.dump.verified`, que **solo escribe un `make restore-test` terminado en `RESTORE OK`**, con el sha256 del volcado y del manifiesto. La guarda **recalcula ambos sha256 en el anfitrión** (`sha256sum`, o `openssl dgst -sha256` si falta; no necesita Docker ni la base para esta parte) y los compara.
+  No cuentan: archivos sin esa cabecera (un archivo de 1 byte, texto cualquiera, una cabecera cortada), vacíos, más viejos, con fecha futura (más de 60 s), con otro nombre (`*.sql`, `x-cdda.dump`), un directorio inexistente, un volcado **sin manifiesto**, **sin `.verified`**, con un `.verified` **de otro volcado** o con un contenido que no coincide, un volcado **cambiado o truncado después** de su `RESTORE OK` o un manifiesto cambiado después. La negativa dice el motivo de cada candidato reciente. Se prueban del más nuevo al más viejo. Así, lo que antes era un consejo («`make backup` y `make restore-test` antes de forzar») ahora lo exige la guarda. Sigue sin comprobar que el volcado sea de esa misma base: eso es responsabilidad de quien fuerza.
 - `BACKUP_DIR=ruta` (solo en la línea de comandos, como `CONFIRM`; exportado en el entorno se ignora) cambia el directorio donde se buscan los volcados. Debe ser una ruta **relativa a `infra/`** con letras, dígitos, `.`, `_`, `-` y `/`, sin componentes `..` (una ruta absoluta o con `..` se niega). Por defecto, `backups`. Lo usan las pruebas para no escribir nunca en el `infra/backups/` real.
 - La guarda y el `down 1` van en **una sola línea** de la receta unidas por `&&`: `make -i`, `make -k` o una `i` en `MAKEFLAGS` no pueden saltarse una negativa de la guarda.
 - Sin personajes (o sin tabla `characters`, p. ej. una base vacía), sigue.
@@ -83,7 +87,8 @@ Aunque venga `CONFIRM=yes`, `make migrate-down` pasa antes por `infra/db/guard_m
 
 ```sh
 make -C infra migrate-down CONFIRM=yes                        # se niega si hay personajes
-make -C infra migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes  # solo con infra/backups/cdda-*.dump (pg_dump -Fc) de < 1 h
+make -C infra backup && make -C infra restore-test              # RESTORE OK escribe cdda-<ts>.dump.verified
+make -C infra migrate-down CONFIRM=yes FORCE_WITH_BACKUP=yes  # solo con un volcado de < 1 h, su manifiesto y su .verified
 ```
 
 `infra/backups/` y los directorios de prueba `infra/.test-backups-*/` están en `.gitignore` (los volcados llevan hashes de contraseñas).
@@ -237,7 +242,15 @@ Los ayudantes (`realDB` en `internal/api/register_test.go`, `testStore`/`fixture
 
 ## Copias de seguridad y restauración (I3)
 
-Una copia que no se puede restaurar no vale nada: por eso `make backup` va acompañado de `make restore-test`, que restaura de verdad el volcado y lo compara con la base.
+Una copia que no se puede restaurar no vale nada: por eso `make backup` va acompañado de `make restore-test`, que restaura de verdad el volcado y lo compara con el **manifiesto** que `make backup` calculó en la **misma instantánea** que el volcado (Task 4b). Así la comparación es válida aunque el gateway o el motor escriban en `cdda` mientras tanto.
+
+Cada copia son hasta tres archivos con la misma marca UTC:
+
+| Archivo | Lo escribe | Contenido |
+|---|---|---|
+| `cdda-<ts>.dump` | `make backup` | `pg_dump -Fc --snapshot=<id>` |
+| `cdda-<ts>.manifest` | `make backup` | recuentos y hashes por tabla, hashes del catálogo, valores de las secuencias y sha256 del volcado (ver «Formato del manifiesto») |
+| `cdda-<ts>.dump.verified` | `make restore-test`, **solo** con `RESTORE OK` | `<sha256 del volcado>  cdda-<ts>.dump` y `<sha256 del manifiesto>  cdda-<ts>.manifest` (formato de `sha256sum`); lo exige la guarda de `migrate-down` |
 
 ```sh
 make -C infra backup                          # volcado de cdda + rotación (conserva 7)
@@ -251,28 +264,69 @@ make -C infra test-backup                     # prueba automática (contra cdda_
 
 - **Qué**: `pg_dump -Fc` (formato personalizado de PostgreSQL, comprimido) de la base de desarrollo `cdda`: esquema, datos, la versión de `schema_migrations` y los `GRANT` a `cdda_gateway` y `cdda_engine`. No incluye los roles ni sus contraseñas (son globales del clúster: los recrea `make roles` desde `infra/.env`), ni Redis (solo caché y límites), ni el mundo del motor (ver abajo).
 - **Dónde**: `infra/backups/cdda-<AAAAMMDDTHHMMSSZ>.dump`, marca de tiempo en **UTC** (p. ej. `cdda-20261122T101500Z.dump`). `infra/backups/` está en `.gitignore`: los volcados contienen los hashes de las contraseñas de las cuentas y nunca se suben al repositorio.
-- **Cómo**: `pg_dump` corre **dentro del contenedor** `postgres` como el **propietario** (`POSTGRES_USER`) por el socket local; ninguna contraseña pasa por la línea de comandos ni se imprime. Nunca se usan los roles restringidos (no pueden leerlo todo). La salida llega por stdout a un temporal oculto **en el mismo directorio** (`.cdda-<ts>.dump.tmp-<pid>`) y solo se renombra al nombre final si `pg_dump` terminó con código 0 **y** el archivo no está vacío **y** empieza por la cabecera `PGDMP`; si no, se borra (también con Ctrl+C) y el comando sale con código 1 («pg_dump falló …: no se ha creado ningún volcado»). Un volcado a medias nunca tiene el nombre `cdda-*.dump` (ni abre la guarda de `migrate-down` ni lo elige `restore-test`).
-- **Permisos**: el script crea el archivo con `umask 077` y `chmod 600` (solo el usuario). En Linux o en un sistema de archivos con modos POSIX se aplica tal cual y `test-backup` exige `600`. **En Git Bash sobre NTFS (montaje `noacl`) `chmod` no tiene efecto** y `stat` muestra `644`: la protección real allí es la ACL heredada del directorio del proyecto, que en esta máquina solo da acceso al usuario, a `SYSTEM` y a `Administradores`. `test-backup` lo detecta con una sonda (`INFO backup_mode_600_not_enforceable`) y entonces solo comprueba que el script pide `umask 077` y `chmod 600`.
-- **Rotación**: tras cada volcado correcto se conservan los **7 más recientes** (por la marca UTC del nombre) y se borran los demás. Solo cuentan archivos regulares con el nombre **exacto** `cdda-AAAAMMDDTHHMMSSZ.dump`: cualquier otro archivo del directorio (`notas.txt`, `cdda-keep.dump.bak`, `cdda-viejo.dump`, `aaa.dump`, temporales) **nunca** se borra. `BACKUP_KEEP=N` (entero de 1 a 365) cambia cuántos se conservan.
-- Dos volcados en el mismo segundo: el segundo se niega (no sobrescribe al primero).
+- **Cómo (instantánea)**: el script abre **una sola sesión `psql`** como el **propietario** (`POSTGRES_USER`) por el socket local del contenedor: un coproceso de bash sobre un único `docker compose exec -T postgres sh -c 'psql …'`, sin credenciales en la línea de comandos (`application_name = cdda_backup`). En ella hace `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` y `SELECT pg_export_snapshot()`, calcula el manifiesto **dentro de esa transacción** y, **con la sesión todavía abierta**, ejecuta `pg_dump -Fc --snapshot=<id>` (otro `docker compose exec`, también como propietario). Volcado y manifiesto describen así **el mismo estado**. Después relee las secuencias, hace `COMMIT` y cierra la sesión. Cada consulta se sigue de un `\echo` de un centinela para saber dónde acaba su respuesta; el stderr de `psql` va unido a su salida dentro del contenedor, así un error se muestra. Nada de `$$` en el SQL ni sustituciones de procesos en el camino de la sesión (probado en Git Bash/MSYS2).
+- **Escritura atómica**: el volcado va a un temporal oculto **en el mismo directorio** (`.cdda-<ts>.dump.tmp-<pid>`) y el manifiesto a `.cdda-<ts>.manifest.tmp-<pid>`. Solo se publican si `pg_dump` terminó con código 0, el archivo no está vacío y empieza por la cabecera `PGDMP` y el manifiesto está completo. Se publican con `mv -n` (nunca pisa nada) y se comprueba después que el temporal ya no está. Primero se publica el manifiesto y luego el volcado: **el volcado es el punto de confirmación**. Si algo falla (también con Ctrl+C o `kill`), el `trap` borra los temporales y un manifiesto ya publicado cuyo volcado no llegó a publicarse. El comando sale entonces con código 1 («…: no se ha creado ningún volcado»). Un volcado a medias nunca tiene el nombre `cdda-*.dump`: ni abre la guarda de `migrate-down` ni lo elige `restore-test`.
+- **Temporales huérfanos** (un `SIGKILL` no pasa por el `trap`): al empezar, `make backup` busca en el directorio los nombres **exactos** `.cdda-<ts>.{dump,manifest,dump.verified}.tmp-<pid>`. Los de **más de 60 min** los borra con un `AVISO`; los recientes solo los avisa (puede haber otra copia en curso). Cualquier otro nombre parecido no se toca. Para medir la edad se usan un glob de bash y `date -r` en lugar de `find`: bajo el `make` de MSYS2 el `find.exe` de Windows puede ir delante en el `PATH`.
+- **Permisos**: el script hace `umask 077` **antes** de crear el directorio (`700` en Linux) y los archivos, y `chmod 600` sobre el volcado, el manifiesto y el `.verified` (solo el usuario). En Linux o en un sistema de archivos con modos POSIX se aplica tal cual y `test-backup` exige `600`. **En Git Bash sobre NTFS (montaje `noacl`) `chmod` no tiene efecto** y `stat` muestra `644`: la protección real allí es la ACL heredada del directorio del proyecto, que en esta máquina solo da acceso al usuario, a `SYSTEM` y a `Administradores`. `test-backup` lo detecta con una sonda (`INFO backup_mode_600_not_enforceable`) y entonces solo comprueba que el script pide `umask 077` y `chmod 600`.
+- **Rotación**: tras cada volcado correcto se conservan los **7 más recientes** (por la marca UTC del nombre) y se borran los demás. Solo cuentan archivos regulares con el nombre **exacto** `cdda-AAAAMMDDTHHMMSSZ.dump`: cualquier otro archivo del directorio (`notas.txt`, `cdda-keep.dump.bak`, `cdda-viejo.dump`, `aaa.dump`, temporales) **nunca** se borra. `BACKUP_KEEP=N` (entero de 1 a 365) cambia cuántos se conservan. Además:
+  - la **copia recién creada nunca se borra**, aunque otras tengan marcas posteriores (reloj atrasado o copias traídas de otro equipo). Ocupa una de las `N` plazas y las otras `N-1` son las más recientes de las demás;
+  - cada volcado borrado se lleva sus **compañeros** `cdda-<ts>.manifest` y `cdda-<ts>.dump.verified`;
+  - los compañeros **huérfanos** con nombre exacto (sin su volcado, p. ej. si alguien borró el volcado a mano) se borran si tienen más de 2 min. Los más recientes solo se avisan: el manifiesto de otra copia en curso se publica unos microsegundos antes que su volcado.
+- Dos volcados en el mismo segundo: el segundo se niega (no sobrescribe al primero). Si los dos pasan la comprobación inicial a la vez, `mv -n` y la comprobación posterior hacen que el segundo falle sin pisar nada.
 - Variables (todas **solo en la línea de comandos de make**; exportadas en el entorno se ignoran, como `CONFIRM`): `BACKUP_DIR` (ruta **relativa a `infra/`**, letras, dígitos, `.`, `_`, `-`, `/`, sin `..` ni ruta absoluta; por defecto `backups`; la misma regla y el mismo directorio que usa la guarda de `migrate-down`), `BACKUP_KEEP` (1-365, por defecto 7), `BACKUP_FILE` (solo `restore-test`; ruta relativa a `infra/` terminada en `.dump`, mismas reglas). Un valor no válido se rechaza con código 2 y «No se ha tocado nada». `make backup` y `make restore-test` tienen el prerrequisito `env-passwords` (compose exige `GATEWAY_DB_PASSWORD` en `infra/.env`).
 - Directamente: `bash infra/db/backup.sh backup [base] [dir] [keep]`, `rotate [dir] [keep]`, `restore-test [base] [dir] [archivo]` (base por defecto `cdda`, validada con `^[a-z][a-z0-9_]{0,62}$`).
 
 ### `make restore-test`
 
-Restaura el volcado más reciente de `BACKUP_DIR` (o `BACKUP_FILE`) en una base **temporal** `cdda_restore_check_<hex>` y la compara con la base de origen (`cdda`). La base temporal se crea sin acceso para `PUBLIC` y se **borra siempre** al terminar (`trap` de salida: también si la restauración o la comparación fallan o con Ctrl+C); si no se pudiera borrar, el comando falla y dice cómo borrarla a mano. Nunca escribe en `cdda` ni en `cdda_test`.
+Restaura el volcado más reciente de `BACKUP_DIR` (o `BACKUP_FILE`) en una base **temporal** `cdda_restore_check_<hex>` y la compara con **el manifiesto del volcado**, no con la base viva. La base temporal se crea sin acceso para `PUBLIC` y se **borra siempre** al terminar (`trap` de salida: también si la restauración o la comparación fallan o con Ctrl+C); si no se pudiera borrar, el comando falla y dice cómo borrarla a mano. Nunca escribe en `cdda` ni en `cdda_test` (ni siquiera los lee: todo lo que compara viene del manifiesto).
 
 1. El archivo debe existir, no estar vacío y empezar por `PGDMP` (si no, se niega sin crear la base).
-2. `pg_restore --exit-on-error --single-transaction` como propietario: un volcado truncado o corrupto hace fallar la restauración (código ≠ 0, «pg_restore falló … NO se puede restaurar»).
-3. Compara con la base de origen:
+2. Debe existir su manifiesto `<nombre>.manifest` (para `x.dump`, `x.manifest`), con cabecera, línea final `end`, `dump <nombre del volcado>` igual al volcado y `database` igual a la base indicada (por defecto `cdda`). **Un volcado anterior a la Task 4b, sin manifiesto, falla con un mensaje claro** («falta el manifiesto …: haga make backup de nuevo»). No hay vuelta a la comparación con la base viva: con escrituras concurrentes daría diferencias falsas.
+3. Se **anula** un `.verified` anterior del mismo volcado: solo cuenta el resultado de esta ejecución.
+4. El sha256 del volcado (calculado en el anfitrión) debe ser igual al `dump_sha256` del manifiesto. Si no, el volcado cambió o se truncó después de la copia (o el manifiesto es de otro volcado), y se niega **sin restaurar**.
+5. `pg_restore --exit-on-error --single-transaction` como propietario: un volcado truncado o corrupto hace fallar la restauración (código ≠ 0, «pg_restore falló … NO se puede restaurar»).
+6. Calcula sobre la copia restaurada lo mismo que el manifiesto, con **el mismo SQL**, y compara:
    - el **mismo conjunto de tablas** de `public` (y que estén las 7 del esquema: `accounts`, `sessions`, `worlds`, `world_clock`, `characters`, `audit_log`, `schema_migrations`);
-   - de **cada tabla**: número de filas y un **hash del contenido** (`md5` de todas las filas como texto, ordenadas por bytes): una fila cambiada con el mismo número de filas se detecta («filas iguales, contenido distinto»);
-   - la versión de `schema_migrations` (`3/false` hoy);
-   - restricciones (número de `CHECK`, incluidas las 4 de `000003`, y hash de las definiciones de todas las restricciones), índices (número y hash de las definiciones) y columnas (nombres, tipos, nulabilidad, valores por defecto);
-   - si los roles existen en el clúster: las ACL efectivas de tablas, columnas y esquema `public` iguales a las del origen, y `has_table_privilege`/`has_column_privilege` (`cdda_gateway` lee pero no inserta personajes, `cdda_engine` actualiza `characters.data` pero no `characters.account_id` y no lee `password_hash`) igual en la copia.
-4. Imprime `RESTORE OK` solo si todo coincide; si no, `DIFERENCIA …` por cada discrepancia y sale con código 1.
+   - de **cada tabla**: número de filas y un **hash del contenido**: `md5` de cada fila como texto (`(t.*)::text`) y `md5` de esa lista ordenada por bytes. Sin un único valor gigante, así no topa con el límite de 1 GB por valor en tablas grandes. Una fila cambiada con el mismo número de filas se detecta («filas iguales, contenido distinto»);
+   - la versión de `schema_migrations`;
+   - restricciones (número de `CHECK` y hash de las definiciones de todas las restricciones), índices (número y hash de las definiciones) y columnas (nombres, tipos, nulabilidad, valores por defecto);
+   - si los roles existen en los dos clústeres: las ACL efectivas de tablas, columnas y esquema `public`, y `has_table_privilege`/`has_column_privilege` (`cdda_gateway` lee pero no inserta personajes, `cdda_engine` actualiza `characters.data` pero no `characters.account_id` y no lee `password_hash`);
+   - **secuencias** (`last_value`, `is_called` de cada secuencia de `public`, hoy `audit_log_id_seq`): el valor restaurado debe caer dentro del intervalo `[antes, después]` del manifiesto (ver abajo). Un volcado que perdiera `SEQUENCE SET` restauraría las mismas filas, pero la secuencia volvería a empezar y los siguientes `INSERT` colisionarían: da «DIFERENCIA secuencia …».
+7. Imprime `RESTORE OK` solo si todo coincide, y entonces escribe `cdda-<ts>.dump.verified` (temporal + `mv`, modo 600) con el sha256 del volcado (recalculado: si cambió durante la prueba, falla) y del manifiesto. Si algo no coincide, imprime `DIFERENCIA …` por cada discrepancia, sale con código 1 y **no** escribe `.verified`.
 
-Qué **no** prueba: que el volcado sea el de **otro momento** (compara con la base **actual**: si `cdda` recibe escrituras entre el volcado y la comparación —gateway con usuarios, más adelante el motor— aparecen diferencias legítimas; hacerlo con la base en reposo o justo después de `make backup`); la restauración en **otro** clúster o con otra versión de PostgreSQL; Redis ni el mundo del motor; el rendimiento de una restauración grande.
+**Escrituras concurrentes**: como volcado y manifiesto salen de la misma instantánea, `make backup` y `make restore-test` dan `RESTORE OK` aunque el gateway o el motor escriban durante la copia y entre la copia y la prueba. `test-backup` lo comprueba con un escritor que inserta en `audit_log` cada 20 ms durante las dos operaciones. Con la comparación antigua contra la base viva, esa misma prueba fallaría: la prueba demuestra que la base viva ya no coincide con el manifiesto.
+
+**Secuencias y la instantánea**: las secuencias **no son transaccionales**: `pg_dump` lee su valor actual, no el de la instantánea. Por eso `make backup` las lee **antes** y **después** de `pg_dump` y el manifiesto guarda ese intervalo. Con la base en reposo, los dos extremos son iguales y la comparación es exacta.
+
+Qué **no** prueba: la restauración en **otro** clúster o con otra versión de PostgreSQL; Redis ni el mundo del motor; el rendimiento de una restauración grande; que el manifiesto no se haya **fabricado** a la vez que el volcado (el manifiesto no va firmado: protege contra errores y truncados, no contra alguien con acceso de escritura al directorio de copias).
+
+#### Formato del manifiesto
+
+Texto, una clave por línea (LF), modo 600:
+
+```
+# cdda-backup-manifest v1
+dump cdda-20261125T101500Z.dump
+database cdda
+created 2026-11-25T10:15:00Z
+snapshot 00000004-0000005F-1
+tables accounts audit_log characters schema_migrations sessions world_clock worlds
+table accounts <filas> <md5>
+…                                   (una línea "table" por tabla de public)
+migrations 4/false
+constraints <num. CHECK> <md5>
+indexes <num.> <md5>
+columns <md5>
+roles 2
+acl <md5>                           (solo si existen cdda_gateway y cdda_engine)
+privs true,false,true,false,false
+seqs audit_log_id_seq
+seq public.audit_log_id_seq <last_value antes> <is_called antes> <last_value después> <is_called después>
+dump_sha256 <sha256 del volcado>
+end
+```
+
+La línea final `end` marca un manifiesto completo. `restore-test` ignora las líneas informativas (`created`, `snapshot`).
 
 **Restaurar en otro clúster (roles y ACL)**: el volcado contiene `GRANT … TO cdda_gateway / cdda_engine`. En el mismo clúster (lo que hace `restore-test`) los roles existen y todo va bien. En un clúster nuevo esos `GRANT` fallan si los roles no existen: crear antes los roles (`make roles`, con las contraseñas de `infra/.env`) o restaurar sin permisos y aplicarlos después:
 
@@ -286,7 +340,7 @@ make -C infra roles     # vuelve a conceder los permisos de roles.sql
 
 ### Guarda de `migrate-down` y volcados reales
 
-Un volcado de `make backup` cumple lo que exige la guarda de `make migrate-down … FORCE_WITH_BACKUP=yes`: nombre `cdda-*.dump`, cabecera `PGDMP`, no vacío y menos de 1 hora. `test-backup` lo comprueba con un volcado real contra una base de usar y tirar `cdda_scratch_<hex>` con un personaje (nunca un `migrate-down` real): la guarda lo acepta recién hecho y lo rechaza cuando su fecha se pone 2 h atrás. La guarda solo mira la cabecera y la fecha: **no** comprueba que el volcado se pueda restaurar; antes de forzar un `migrate-down`, hacer `make backup` **y** `make restore-test`.
+Solo un volcado de `make backup` **seguido de un `make restore-test` con `RESTORE OK`** cumple lo que exige la guarda de `make migrate-down … FORCE_WITH_BACKUP=yes`: nombre `cdda-*.dump`, cabecera `PGDMP`, no vacío, menos de 1 hora, su manifiesto y su `.verified` con los sha256 que la guarda recalcula. `test-backup` lo comprueba con un volcado real contra una base de usar y tirar `cdda_scratch_<hex>` con un personaje (nunca un `migrate-down` real). La guarda acepta el volcado verificado. Lo rechaza, con el motivo, sin `.verified`, con el `.verified` de otro volcado o con un contenido falso, con el volcado truncado después de verificarlo, sin manifiesto, con el manifiesto cambiado y cuando la fecha del volcado se pone 2 h atrás. El volcado truncado después de verificarlo es justo el caso que antes abría la guarda: `pg_restore -l` no lo detectaría, porque el formato personalizado escrito a stdout pone el índice primero y sin desplazamientos.
 
 ### Mundo del motor (pendiente de I4)
 
@@ -301,14 +355,16 @@ docker run --rm -v <volumen>:/data:ro -v <dir>:/out alpine tar czf /out/world-<A
 
 `infra/db/tests/backup_test.sh` (o `make test-backup`, que antes hace `migrate-test`) corre contra `cdda_test`: crea como propietario una cuenta, un mundo (`bt-<hex>-w`), su reloj, un personaje y una línea de auditoría de usar y tirar, y usa un directorio propio `infra/.test-backups-<hex>/` (git-ignorado, borrado en el `trap` también con Ctrl+C). **Nunca escribe en `infra/backups/`** (al final comprueba que su contenido no cambió). Comprueba:
 
-1. `backup`: un solo archivo con el nombre exacto, no vacío, cabecera `PGDMP`, sin temporales, sin la contraseña del propietario en la salida, permisos `600` (o la sonda de arriba en Git Bash);
-2. `restore-test`: `RESTORE OK`, las 7 tablas comparadas, el número de personajes restaurados igual al del origen (incluye el de la prueba), migraciones, restricciones e índices, permisos; ninguna base `cdda_restore_check_*` queda; también con `BACKUP_FILE`;
-3. una **copia truncada** del volcado (la mitad) falla con «pg_restore falló» y su base temporal (anunciada en la salida) ya no existe; un archivo sin cabecera se niega sin crear la base;
-4. una fila del origen **cambiada después** del volcado (mismo número de filas) da «DIFERENCIA tabla characters … (filas iguales, contenido distinto)»; deshecho el cambio vuelve a dar `RESTORE OK`;
-5. rotación: 9 volcados con nombre exacto + archivos ajenos (`notes.txt`, `cdda-keep.dump.bak`, `cdda-old.dump`, `cdda-20250101T000000Z-x.dump`, `aaa.dump`, un temporal) → quedan los 7 más nuevos y todos los ajenos; un `backup` en ese directorio también rota;
-6. argumentos no válidos (base `x;drop` o con mayúsculas, `BACKUP_DIR` con `..`, absoluto o con espacios, `BACKUP_KEEP` 0, texto o 366, `BACKUP_FILE` con `..` o absoluto, modo desconocido): código 2, mensaje concreto y nada escrito;
-7. `pg_dump` falla (base inexistente): código ≠ 0, «pg_dump falló», ni archivo final ni temporal;
-8. la guarda acepta el volcado real reciente y lo rechaza con «no hay ningún archivo …» cuando se envejece 2 h (base de usar y tirar).
+1. `backup`: un volcado y un manifiesto con nombre exacto y la misma marca, cabecera `PGDMP`, sin temporales, sin `.verified` todavía, sin la contraseña del propietario en la salida (y el script nunca usa `POSTGRES_PASSWORD`), permisos `600` (o la sonda en Git Bash), `umask 077` antes de `mkdir`. Contenido del manifiesto, con la base en reposo: cabecera, `end`, `dump`, `database`, `snapshot`, `dump_sha256` igual al sha256 del anfitrión. Recuento **y hash** de las 7 tablas iguales a los de la base viva (misma fórmula), migraciones, catálogo, `roles 2`, y el valor de `audit_log_id_seq` igual al vivo en los dos extremos;
+2. `restore-test`: `RESTORE OK` «comparado con su manifiesto», las 7 tablas, el personaje de la prueba, migraciones, restricciones e índices, permisos, secuencia; ninguna base `cdda_restore_check_*` queda; `.verified` escrito con el sha256 exacto del volcado y del manifiesto (modo 600); también con `BACKUP_FILE`;
+3. **escrituras concurrentes**: un escritor inserta en `audit_log` cada 20 ms (una sola sesión con `COMMIT` en cada vuelta, `application_name` propio, parado con `pg_terminate_backend`). Se comprueba que hubo escrituras durante el `backup` y durante el `restore-test`, y que `restore-test` da `RESTORE OK` y escribe `.verified`. El manifiesto es un **prefijo coherente** de `audit_log`: las primeras `n` filas por id dan exactamente su recuento y su hash. Control negativo: la base viva **ya no** coincide con el manifiesto, así que la comparación antigua habría fallado. Además, max(id) de la instantánea ≤ valor «antes» ≤ valor «después» de la secuencia;
+4. volcado truncado: con su manifiesto se niega por sha256 **sin crear la base**; con el sha ajustado, `pg_restore` falla y la base temporal se borra; en ningún caso hay `.verified`. Un archivo sin cabecera, un volcado sin manifiesto («falta el manifiesto»), un manifiesto sin `end`, de otro volcado o de otra base: se niegan con su mensaje;
+5. manifiesto **alterado** (recuento, hash con el mismo recuento, intervalo de la secuencia): `DIFERENCIA` concreta, sin `RESTORE OK`, sin `.verified`, base temporal borrada. Un fallo **anula** el `.verified` de un `RESTORE OK` anterior del mismo volcado;
+6. **pérdida de secuencias**: un volcado hecho con `--exclude-table-data=public.audit_log_id_seq` (comprobado: sin `SEQUENCE SET`), con su sha en el manifiesto, restaura las mismas filas pero da «DIFERENCIA secuencia public.audit_log_id_seq» y no escribe `.verified`; el volcado auténtico de la misma copia da `RESTORE OK`;
+7. rotación: 9 volcados con sus compañeros + archivos ajenos + compañeros huérfanos (uno viejo, uno reciente) → quedan los 7 más nuevos con sus compañeros, los de los borrados desaparecen, el huérfano viejo se borra y el reciente se avisa, y los ajenos no se tocan. Un `backup` en ese directorio también rota. **Reloj atrasado**: 3 copias con marca de 2099 y `BACKUP_KEEP=3` → la copia nueva y su manifiesto se conservan y sale la más vieja con el suyo;
+8. argumentos no válidos (base `x;drop` o con mayúsculas, `BACKUP_DIR` con `..`, absoluto o con espacios, `BACKUP_KEEP` 0, texto o 366, `BACKUP_FILE` con `..` o absoluto, modo desconocido): código 2, mensaje concreto y nada escrito;
+9. fallos: base inexistente; **`docker` falso** delante en el `PATH` que deja pasar todo salvo `pg_dump`, para el que imprime una cabecera `PGDMP` válida y sale con 1 → «pg_dump falló (código 1)» y nada en el directorio. Copia **matada** a medias con `TERM` (sin archivos finales, temporales borrados por el `trap`) y con `KILL` (sin archivos finales; la siguiente copia avisa de sus temporales). Temporales huérfanos: los exactos de más de 60 min se borran con aviso, los recientes se avisan y los parecidos no se tocan;
+10. guarda (base de usar y tirar con un personaje): acepta el volcado verificado; niega sin `.verified`, con el de otro volcado, con contenido falso, truncado después de verificar, sin manifiesto, con el manifiesto cambiado, con la fecha 2 h atrás y sin `FORCE_WITH_BACKUP`; cada negativa con su motivo.
 
 Al empezar informa (`INFO`, sin borrar) de bases `cdda_restore_check_%` y `cdda_scratch_%` y de directorios `.test-backups-*` de ejecuciones anteriores (un `SIGKILL` no pasa por el `trap`; se borran a mano). Cada negativa exige el código de salida y el mensaje concretos y tiene su control positivo. `make test-backup BACKUP_TEST_SELFCHECK=1` (en la línea de comandos de make: bajo el `make` de MSYS2 la variable de entorno no llega al script) exige además que el comprobador rechace un mensaje falso y el código de salida invertido en cada caso, y que los comprobadores de cabecera, nombre, restos y rotación rechacen entradas malas.
 

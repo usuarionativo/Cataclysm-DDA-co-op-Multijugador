@@ -441,7 +441,8 @@ else
   out="$(bash "$GUARD" "$SCR" "" "$TB" 2>&1)"
   case "$out" in *"1 personaje"*) echo "OK guard_message_counts_characters";; *) echo "FAIL guard_message_counts_characters: $(printf '%s' "$out" | head -2 | tr '\r\n' '  ')"; FAILS=$((FAILS+1));; esac
   # Volcados falsos (solo en $TB). Un volcado valido = cabecera "PGDMP" (pg_dump -Fc), no vacio,
-  # nombre cdda-*.dump y < 1 h. Cada caso negativo se anade ANTES del valido.
+  # nombre cdda-*.dump, < 1 h, manifiesto y .verified que coinciden (Task 4b). Cada caso negativo
+  # se anade ANTES del valido.
   pgdmp() { printf 'PGDMP\001\016\000\004\010' > "$1"; }   # cabecera de pg_dump -Fc + unos bytes
   guard_case guard_refuses_force_no_backups      1 "$SCR" yes   "$TB"
   guard_case guard_refuses_force_missing_dir     1 "$SCR" yes   "$TB/no-existe"
@@ -464,7 +465,13 @@ else
   guard_case guard_refuses_backup_dir_dotdot     1 "$SCR" yes   "../infra/$TB"
   guard_case guard_refuses_backup_dir_dotdot_mid 1 "$SCR" yes   "$TB/../$TB"
   guard_case guard_refuses_backup_dir_bad_chars  1 "$SCR" yes   "$TB x"
+  # Task 4b: ademas de la cabecera y la fecha, la guarda exige el manifiesto y un .verified con el
+  # sha256 del volcado y del manifiesto (lo escribe restore-test con RESTORE OK; aqui, a mano)
   pgdmp "$TMPB/cdda-x.dump"
+  guard_case guard_refuses_force_pgdmp_without_manifest 1 "$SCR" yes "$TB"
+  printf '# cdda-backup-manifest v1\ndump cdda-x.dump\nend\n' > "$TMPB/cdda-x.manifest"
+  guard_case guard_refuses_force_pgdmp_without_verified 1 "$SCR" yes "$TB"
+  printf '%s  %s\n%s  %s\n' "$(sha256sum < "$TMPB/cdda-x.dump" | cut -c1-64)" cdda-x.dump "$(sha256sum < "$TMPB/cdda-x.manifest" | cut -c1-64)" cdda-x.manifest > "$TMPB/cdda-x.dump.verified"
   guard_case guard_force_fresh_pgdmp_proceeds    0 "$SCR" yes   "$TB"
   guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TB"
   guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TB"

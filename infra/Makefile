@@ -73,15 +73,16 @@ test-roles: migrate-test ## Prueba de permisos de los roles contra cdda_test (SQ
 # la LINEA DE COMANDOS de make; $(origin CONFIRM) descarta un CONFIRM exportado en el entorno.
 # migrate-down ademas pasa por db/guard_migrate_down.sh: si characters tiene filas se niega aunque
 # venga CONFIRM=yes, salvo FORCE_WITH_BACKUP=yes con un infra/backups/cdda-*.dump (cabecera PGDMP de
-# pg_dump -Fc) de menos de 1 h. Guarda y "down 1" van en UNA linea unidas por && para que
+# pg_dump -Fc) de menos de 1 h CON su .manifest y su .dump.verified (sha256 que solo escribe un
+# restore-test con RESTORE OK; la guarda lo recalcula). Guarda y "down 1" van en UNA linea unidas por && para que
 # make -i / -k (o "i" en MAKEFLAGS) no puedan ignorar el fallo de la guarda.
-migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); CONFIRM=yes y sin personajes (o FORCE_WITH_BACKUP=yes + volcado pg_dump -Fc < 1 h)
+migrate-down: ## Revierte UNA migracion (BORRA tablas y datos); CONFIRM=yes y sin personajes (o FORCE_WITH_BACKUP=yes + volcado < 1 h verificado por restore-test)
 ifeq ($(origin CONFIRM)|$(CONFIRM),command line|yes)
 	bash db/guard_migrate_down.sh "$(MIGRATE_DB_ARG)" "$(FORCE_ARG)" "$(BACKUP_DIR_ARG)" && $(COMPOSE) run --rm --entrypoint sh migrator -c '$(MIGRATE_SH) down 1' _ "$(MIGRATE_DB_ARG)"
 else
 	@echo "ERROR: 'make migrate-down' revertiria una migracion: hoy eso BORRA las tablas del esquema y TODOS sus datos (cuentas, mundos, personajes, sesiones)."
 	@echo "No se ha tocado nada. Para confirmar: make migrate-down CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
-	@echo "Si hay personajes se niega igualmente, salvo FORCE_WITH_BACKUP=yes con un volcado infra/backups/cdda-*.dump de menos de 1 hora."
+	@echo "Si hay personajes se niega igualmente, salvo FORCE_WITH_BACKUP=yes con un volcado infra/backups/cdda-*.dump de menos de 1 hora verificado por make restore-test (.dump.verified)."
 	@exit 1
 endif
 
@@ -94,16 +95,16 @@ TEST_DB_ARG = $(if $(filter command line,$(origin TEST_DB)),$(TEST_DB))
 test-schema: migrate-test ## Prueba del esquema contra cdda_test (TEST_DB=base para otra); make test-schema SCHEMA_TEST_SELFCHECK=1 para la autoverificacion
 	bash db/tests/schema_test.sh $(if $(SCHEMA_TEST_SELFCHECK),--selfcheck) $(if $(TEST_DB_ARG),--db "$(TEST_DB_ARG)")
 
-# Copias de seguridad (I3, Task 4): db/backup.sh. pg_dump/pg_restore corren dentro del contenedor
+# Copias de seguridad (I3, Tasks 4 y 4b): db/backup.sh (manifiesto de instantanea; restore-test compara con el). pg_dump/pg_restore corren dentro del contenedor
 # como el propietario (socket local: ninguna contrasena en la linea de comandos). BACKUP_DIR,
 # BACKUP_KEEP y BACKUP_FILE solo en la LINEA DE COMANDOS de make (exportados se ignoran); el script
 # los valida (ruta relativa a infra/ sin '..'; entero 1-365; *.dump).
 BACKUP_KEEP_ARG = $(if $(filter command line,$(origin BACKUP_KEEP)),$(BACKUP_KEEP))
 BACKUP_FILE_ARG = $(if $(filter command line,$(origin BACKUP_FILE)),$(BACKUP_FILE))
-backup: env-passwords ## Volcado pg_dump -Fc de cdda a infra/backups/cdda-<UTC>.dump (600) y rotacion (BACKUP_KEEP=7, BACKUP_DIR=backups)
+backup: env-passwords ## Volcado pg_dump -Fc --snapshot de cdda + manifiesto de la misma instantanea (infra/backups/cdda-<UTC>.dump/.manifest, 600) y rotacion (BACKUP_KEEP=7, BACKUP_DIR=backups)
 	bash db/backup.sh backup "" "$(BACKUP_DIR_ARG)" "$(BACKUP_KEEP_ARG)"
 
-restore-test: env-passwords ## Restaura el volcado mas reciente (o BACKUP_FILE=) en una base temporal, la compara con cdda y la borra: RESTORE OK
+restore-test: env-passwords ## Restaura el volcado mas reciente (o BACKUP_FILE=) en una base temporal, la compara con su MANIFIESTO y la borra: RESTORE OK escribe .dump.verified
 	bash db/backup.sh restore-test "" "$(BACKUP_DIR_ARG)" "$(BACKUP_FILE_ARG)"
 
 # BACKUP_TEST_SELFCHECK=1 en la linea de comandos (bajo el make de MSYS2 la variable de entorno no llega).

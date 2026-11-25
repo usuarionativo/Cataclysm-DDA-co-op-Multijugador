@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
-# Prueba de las copias de seguridad (I3, Task 4): infra/db/backup.sh (backup, rotate, restore-test)
-# y su relacion con la guarda de migrate-down. Requiere la pila arriba y cdda_test migrada
-# (make -C infra test-backup hace antes migrate-test).
+# Prueba de las copias de seguridad (I3, Tasks 4 y 4b): infra/db/backup.sh (backup + manifiesto de
+# instantanea, rotate, restore-test contra el manifiesto + .verified) y la guarda de migrate-down.
+# Requiere la pila arriba y cdda_test migrada (make -C infra test-backup hace antes migrate-test).
 # Uso: bash infra/db/tests/backup_test.sh [--selfcheck]   (o: make -C infra test-backup [BACKUP_TEST_SELFCHECK=1])
 # Cada comprobacion imprime "OK <nombre>" o "FAIL <nombre>"; sale con 1 si hay algun FAIL.
 #
 # Seguridad de la prueba:
-#   - corre contra cdda_test (fixtures bt_<sfx>_ / bt-<sfx>- creadas y borradas por el propietario);
-#     nunca toca la base de desarrollo;
+#   - corre contra cdda_test (fixtures bt_<sfx>_ / bt-<sfx>- creadas y borradas por el propietario;
+#     el escritor concurrente inserta en audit_log con actor bt_<sfx>_w); nunca toca la base de
+#     desarrollo;
 #   - los volcados van SOLO a un directorio propio infra/.test-backups-<sfx>/ (git-ignorado, borrado
 #     en el trap tambien con INT/TERM); NUNCA escribe en el infra/backups/ real (se comprueba al final
-#     que su contenido no cambio): un volcado olvidado alli abriria la guarda de migrate-down 1 h;
+#     que su contenido no cambio);
 #   - la guarda se prueba SOLO contra una base de usar y tirar cdda_scratch_<sfx> (nunca un
 #     migrate-down real);
-#   - las bases temporales cdda_restore_check_<hex> que crea restore-test deben desaparecer siempre:
-#     se comprueba tras cada ejecucion (exito y fallo).
+#   - las bases temporales cdda_restore_check_<hex> que crea restore-test deben desaparecer siempre.
 # Cada negativa exige el codigo de salida y el mensaje concretos, con un control positivo.
 # --selfcheck: para cada negativa exige ademas que el comprobador RECHACE un mensaje falso y el codigo
-# de salida invertido, y que los comprobadores de archivo (cabecera, nombre, restos) rechacen
-# entradas malas.
+# de salida invertido, y que los comprobadores de archivo rechacen entradas malas.
 export MSYS_NO_PATHCONV=1
 SELFCHECK=""
 for a in "$@"; do
@@ -40,7 +39,9 @@ TB=".test-backups-${SFX}"     # relativo a infra/ (lo que reciben backup.sh y la
 TMPB=""                       # ruta absoluta una vez creado
 SCR="cdda_scratch_${SFX}"
 P="bt_${SFX}_"; PW="bt-${SFX}-"
+WRITER_APP="bt_writer_${SFX}"; WRITER_PID=""
 NAME_RE='^cdda-[0-9]{8}T[0-9]{6}Z\.dump$'
+MAN_RE='^cdda-[0-9]{8}T[0-9]{6}Z\.manifest$'
 FAILS=0
 ok()   { echo "OK $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
@@ -85,7 +86,7 @@ matches() {  # matches <0|nz> <patron>: 0 si $RC y $OUT cumplen
   case "$OUT" in *"$2"*) return 0 ;; esac
   return 1
 }
-short_out() { printf '%s' "$OUT" | grep -v '^INFO' | tail -3 | tr '\r\n' '  '; }
+short_out() { printf '%s' "$OUT" | grep -v '^INFO' | grep -v '^OK tabla' | tail -4 | tr '\r\n' '  '; }
 # check_last <nombre> <0|nz> <patron>: comprueba la ultima ejecucion (con selfcheck)
 check_last() {
   local n="$1" w="$2" p="$3" inv
@@ -98,14 +99,18 @@ check_last() {
 }
 # expect_run <nombre> <0|nz> <patron> <cmd...>
 expect_run() { local n="$1" w="$2" p="$3"; shift 3; run "$@"; check_last "$n" "$w" "$p"; }
+out_has()     { case "$OUT" in *"$2"*) ok "$1" ;; *) fail "$1 (falta '$2'): $(short_out)" ;; esac; }
+out_lacks()   { case "$OUT" in *"$2"*) fail "$1 (aparece '$2')" ;; *) ok "$1" ;; esac; }
 
 # --- comprobadores de archivo y de restos ----------------------------------------------------------
 has_pgdmp() { [ -f "$1" ] && [ -s "$1" ] && [ "$(head -c 5 "$1" 2>/dev/null)" = "PGDMP" ]; }
 name_ok()   { [[ "$1" =~ $NAME_RE ]]; }
-pattern_files() {  # <dir absoluto>: archivos con el nombre exacto, ordenados
+sha_of()    { sha256sum < "$1" | cut -c1-64; }
+pattern_files() {  # <dir absoluto>: archivos con el nombre exacto de volcado, ordenados
   local f
   for f in "$1"/cdda-*.dump; do [ -f "$f" ] && name_ok "${f##*/}" && printf '%s\n' "${f##*/}"; done | LC_ALL=C sort
 }
+all_files() { ( cd "$1" 2>/dev/null && ls -A | LC_ALL=C sort ); }
 listing() { ( cd "$1" 2>/dev/null && find . -mindepth 1 | LC_ALL=C sort ); }
 # leftover_restore_dbs <lista inicial>: bases cdda_restore_check_% que no estaban al empezar
 leftover_restore_dbs() {
@@ -114,24 +119,53 @@ leftover_restore_dbs() {
   for d in $now; do case " $1 " in *" $d "*) ;; *) out="$out $d" ;; esac; done
   printf '%s' "${out# }"
 }
+man_get() { grep -E "^$2( |\$)" "$1" | head -1 | tr -d '\r'; }   # <manifiesto> <clave>: linea
+# hash por filas con la MISMA formula que backup.sh (md5 de cada fila, md5 de la lista ordenada)
+live_table_line() {  # <tabla> [where]: "<filas> <md5>" en la base viva
+  oval "$DB" "select count(*)||' '||coalesce(md5(string_agg(x.h, ',' order by x.h collate \"C\")), '-') from (select md5((t.*)::text) as h from public.$1 t ${2-}) x" | tr -d '\n'
+}
+
+# --- escritor concurrente (audit_log en cdda_test) -------------------------------------------------
+WSQL="do \$w\$ begin for i in 1..6000 loop insert into audit_log(actor, event_type, payload) values ('${P}w', 'bt_writer', '{}'); commit; perform pg_sleep(0.02); end loop; end \$w\$"
+writer_rows() { oval "$DB" "select count(*) from audit_log where actor = '${P}w'" | tr -d '\n'; }
+start_writer() {
+  "${COMPOSE[@]}" exec -T postgres sh -c 'PGAPPNAME="$3" exec psql -X -q -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$DB" "$WSQL" "$WRITER_APP" >/dev/null 2>&1 &
+  WRITER_PID=$!
+}
+stop_writer() {
+  [ -n "$WRITER_PID" ] || return 0
+  osql postgres "select pg_terminate_backend(pid) from pg_stat_activity where application_name = '$WRITER_APP'"
+  wait "$WRITER_PID" 2>/dev/null
+  WRITER_PID=""
+}
+wait_quiet() {  # espera (max 30 s) a que no quede ninguna sesion de backup/pg_dump en cdda_test
+  local i=0 n
+  while [ "$i" -lt 100 ]; do
+    n="$(oval postgres "select count(*) from pg_stat_activity where datname = '$DB' and application_name in ('cdda_backup','pg_dump')" | tr -d '\n')"
+    [ "$n" = "0" ] && return 0
+    sleep 0.3; i=$((i + 1))
+  done
+  return 1
+}
 
 # --- limpieza --------------------------------------------------------------------------------------
 CLEANED=0
 cleanup() {
   CLEANED=1
   local okc=1 left d
+  stop_writer
   if ! osql "$DB" "delete from characters where starts_with(name, '$P'); delete from audit_log where starts_with(actor, '$P'); delete from accounts where starts_with(username, '$P'); delete from worlds where starts_with(slug, '$PW');"; then
     echo "FAIL cleanup_rows: $(short_err)"; okc=0
   fi
   left="$(oval "$DB" "select (select count(*) from characters where starts_with(name, '$P')) + (select count(*) from accounts where starts_with(username, '$P')) + (select count(*) from worlds where starts_with(slug, '$PW')) + (select count(*) from audit_log where starts_with(actor, '$P'))" | tr -d '\n')"
   [ "$left" = "0" ] || { echo "FAIL cleanup_rows_left ('$left')"; okc=0; }
-  # base de usar y tirar de la guarda y, por si acaso, las temporales que anuncio restore-test
   for d in "$SCR" $RDBS; do
     osql postgres "drop database if exists $d with (force)" || { echo "FAIL cleanup_drop_$d: $(short_err)"; okc=0; }
   done
   left="$(oval postgres "select count(*) from pg_database where datname in ('$SCR'$(for d in $RDBS; do printf ",'%s'" "$d"; done))" | tr -d '\n')"
   [ "$left" = "0" ] || { echo "FAIL cleanup_dbs_left ('$left')"; okc=0; }
   if [ -n "$TMPB" ]; then
+    wait_quiet
     rm -rf "$TMPB"
     [ -e "$TMPB" ] && { echo "FAIL cleanup_test_backups_left ($TB)"; okc=0; }
   fi
@@ -166,29 +200,63 @@ fi
 ok "fixtures"
 mkdir "$INFRA/$TB" || { fail "test_backups_dir_create ($TB)"; exit 1; }
 TMPB="$(cd "$INFRA/$TB" && pwd)"
+# sonda de modos: en un FS que aplica modos POSIX se exige 600; en Git Bash (montaje noacl) chmod no
+# tiene efecto y solo se comprueba que el script lo pide
+probe="$TMPB/.mode-probe"; : > "$probe"; chmod 600 "$probe" 2>/dev/null; PMODE="$(stat -c %a "$probe" 2>/dev/null)"; rm -f "$probe"
+mode_600() {  # <nombre> <archivo>
+  local m; m="$(stat -c %a "$2" 2>/dev/null)"
+  if [ "$PMODE" = 600 ]; then
+    if [ "$m" = 600 ]; then ok "$1"; else fail "$1 (modo $m)"; fi
+  else echo "INFO ${1}_not_enforceable: este sistema de archivos no aplica chmod (sonda -> $PMODE; archivo $m)"; fi
+}
 
 # ==================================================================================================
-# 1. backup: archivo con nombre exacto, no vacio, cabecera PGDMP, permisos 600 (si el FS los aplica)
+# 1. backup: volcado + manifiesto con nombres exactos, cabecera, modo 600, contenido del manifiesto
 # ==================================================================================================
 expect_run backup_ok 0 "OK volcado" bash "$BK" backup "$DB" "$TB" ""
+out_has backup_announces_manifest "OK manifiesto"
 no_secret_in backup_output_has_no_password "$OUT"
 DUMPS="$(pattern_files "$TMPB")"
 NDUMPS="$(printf '%s' "$DUMPS" | grep -c . )"
 if [ "$NDUMPS" = 1 ]; then ok "backup_one_file_with_exact_name ($DUMPS)"; else fail "backup_one_file_with_exact_name (encontrados $NDUMPS: $(ls -A "$TMPB" | tr '\n' ' '))"; fi
 DUMP="$TMPB/$(printf '%s\n' "$DUMPS" | head -1)"
+MAN="${DUMP%.dump}.manifest"
+VER="$DUMP.verified"
+if [ -f "$MAN" ] && [[ "${MAN##*/}" =~ $MAN_RE ]]; then ok "backup_manifest_same_timestamp (${MAN##*/})"; else fail "backup_manifest_same_timestamp ($(ls -A "$TMPB" | tr '\n' ' '))"; fi
 if has_pgdmp "$DUMP"; then ok "backup_nonempty_pgdmp_header ($(wc -c < "$DUMP" | tr -d ' ') bytes)"; else fail "backup_nonempty_pgdmp_header"; fi
-extra="$(ls -A "$TMPB" | grep -v -E "$NAME_RE")"
+extra="$(ls -A "$TMPB" | grep -v -E "$NAME_RE" | grep -v -E "$MAN_RE")"
 if [ -z "$extra" ]; then ok "backup_no_temp_files_left"; else fail "backup_no_temp_files_left ($extra)"; fi
-# permisos: en un FS que aplica modos POSIX se exige 600; en Git Bash (montaje noacl) chmod no
-# tiene efecto: se detecta con una sonda y se informa (la proteccion es la ACL heredada del directorio)
-probe="$TMPB/.mode-probe"; : > "$probe"; chmod 600 "$probe" 2>/dev/null; pmode="$(stat -c %a "$probe" 2>/dev/null)"; rm -f "$probe"
-dmode="$(stat -c %a "$DUMP" 2>/dev/null)"
-if [ "$pmode" = 600 ]; then
-  if [ "$dmode" = 600 ]; then ok "backup_mode_600"; else fail "backup_mode_600 (modo $dmode)"; fi
-else
-  echo "INFO backup_mode_600_not_enforceable: este sistema de archivos no aplica chmod (sonda chmod 600 -> $pmode; volcado $dmode); se comprueba que el script lo pide"
-fi
+[ -e "$VER" ] && fail "backup_no_verified_before_restore_test" || ok "backup_no_verified_before_restore_test"
+mode_600 backup_dump_mode_600 "$DUMP"
+mode_600 backup_manifest_mode_600 "$MAN"
 if grep -q '^ *umask 077' "$BK" && grep -q 'chmod 600' "$BK"; then ok "backup_script_requests_mode_600 (umask 077 + chmod 600; estatico)"; else fail "backup_script_requests_mode_600"; fi
+# umask ANTES de crear el directorio (minor 3): la linea umask precede a mkdir -p en do_backup
+um="$(grep -n '^ *umask 077' "$BK" | head -1 | cut -d: -f1)"; mk="$(grep -n 'mkdir -p -- "\$dir"' "$BK" | head -1 | cut -d: -f1)"
+if [ -n "$um" ] && [ -n "$mk" ] && [ "$um" -lt "$mk" ]; then ok "backup_umask_before_mkdir (lineas $um < $mk)"; else fail "backup_umask_before_mkdir (umask '$um', mkdir '$mk')"; fi
+if grep -q 'POSTGRES_PASSWORD' "$BK"; then fail "backup_script_never_uses_owner_password"; else ok "backup_script_never_uses_owner_password (socket local; nada en argv)"; fi
+# contenido del manifiesto
+[ "$(head -1 "$MAN" 2>/dev/null)" = "# cdda-backup-manifest v1" ] && ok manifest_header || fail "manifest_header ($(head -1 "$MAN" 2>/dev/null))"
+[ "$(tail -n 1 "$MAN" 2>/dev/null)" = "end" ] && ok manifest_end_line || fail manifest_end_line
+[ "$(man_get "$MAN" dump)" = "dump ${DUMP##*/}" ] && ok manifest_dump_line || fail "manifest_dump_line ($(man_get "$MAN" dump))"
+[ "$(man_get "$MAN" database)" = "database $DB" ] && ok manifest_database_line || fail "manifest_database_line ($(man_get "$MAN" database))"
+[[ "$(man_get "$MAN" snapshot)" =~ ^snapshot\ [0-9A-F]+-[0-9A-F]+-[0-9]+$ ]] && ok "manifest_snapshot_line ($(man_get "$MAN" snapshot))" || fail "manifest_snapshot_line ($(man_get "$MAN" snapshot))"
+[ "$(man_get "$MAN" dump_sha256)" = "dump_sha256 $(sha_of "$DUMP")" ] && ok manifest_dump_sha256_matches_host || fail "manifest_dump_sha256_matches_host"
+for t in accounts sessions worlds world_clock characters audit_log schema_migrations; do
+  ml="$(man_get "$MAN" "table $t")"
+  live="$(live_table_line "$t")"
+  if [ -n "$ml" ] && [ "$ml" = "table $t $live" ]; then ok "manifest_table_${t}_count_and_hash_match_live (${live:0:20})"
+  else fail "manifest_table_${t}_count_and_hash_match_live (manifiesto '$ml' / viva '$live')"; fi
+done
+live_ver="$(oval "$DB" "select string_agg(version||'/'||dirty, ',') from schema_migrations" | tr -d '\n')"
+[ "$(man_get "$MAN" migrations)" = "migrations $live_ver" ] && ok "manifest_migrations ($live_ver)" || fail "manifest_migrations ($(man_get "$MAN" migrations) / $live_ver)"
+for k in constraints indexes columns acl privs; do
+  [ -n "$(man_get "$MAN" "$k")" ] && ok "manifest_has_$k" || fail "manifest_has_$k"
+done
+[ "$(man_get "$MAN" roles)" = "roles 2" ] && ok manifest_roles_2 || fail "manifest_roles_2 ($(man_get "$MAN" roles))"
+[ "$(man_get "$MAN" seqs)" = "seqs audit_log_id_seq" ] && ok manifest_seqs_list || fail "manifest_seqs_list ($(man_get "$MAN" seqs))"
+seq_live="$(oval "$DB" "select last_value||' '||is_called from public.audit_log_id_seq" | tr -d '\n')"
+sl="$(man_get "$MAN" "seq public.audit_log_id_seq")"
+if [ "$sl" = "seq public.audit_log_id_seq $seq_live $seq_live" ]; then ok "manifest_sequence_value_at_rest ($seq_live = antes = despues)"; else fail "manifest_sequence_value_at_rest (manifiesto '$sl' / viva '$seq_live')"; fi
 if [ -n "$SELFCHECK" ]; then
   printf 'PGDMQ1234' > "$TMPB/sc-bad-header"; : > "$TMPB/sc-empty"
   if has_pgdmp "$TMPB/sc-bad-header"; then fail selfcheck_header_checker_bad_header; else ok selfcheck_header_checker_bad_header; fi
@@ -197,45 +265,100 @@ if [ -n "$SELFCHECK" ]; then
   for bad in cdda-2026.dump cdda-20261122T101010Z.dump.tmp xcdda-20261122T101010Z.dump cdda-20261122T101010.dump; do
     if name_ok "$bad"; then fail "selfcheck_name_checker_$bad"; else ok "selfcheck_name_checker_$bad"; fi
   done
+  # el comprobador de "coincide con la viva" debe rechazar una linea con una fila de mas
+  ml="$(man_get "$MAN" "table characters")"; live="$(live_table_line characters)"
+  set -- $live; if [ "$ml" = "table characters $(( $1 + 1 )) $2" ]; then fail selfcheck_live_compare_rejects_wrong_count; else ok selfcheck_live_compare_rejects_wrong_count; fi
 fi
 
 # ==================================================================================================
-# 2. restore-test sobre ese volcado: RESTORE OK, filas y hashes iguales (fixtures incluidas)
+# 2. restore-test sobre ese volcado: RESTORE OK contra el manifiesto y .verified escrito
 # ==================================================================================================
 expect_run restore_ok 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" ""
 no_secret_in restore_output_has_no_password "$OUT"
+out_has restore_compares_against_manifest "comparado con su manifiesto"
 for t in accounts sessions worlds world_clock characters audit_log schema_migrations; do
   case "$OUT" in *"OK tabla $t "*) ok "restore_compared_table_$t" ;; *) fail "restore_compared_table_$t (no aparece en la comparacion)" ;; esac
 done
 src_chars="$(oval "$DB" "select count(*) from characters" | tr -d '\n')"
 got_chars="$(printf '%s\n' "$OUT" | sed -n 's/^OK tabla characters filas=\([0-9]*\) .*/\1/p' | head -1)"
 if [ -n "$got_chars" ] && [ "$got_chars" = "$src_chars" ] && [ "$got_chars" -ge 1 ]; then ok "restore_characters_rows_include_fixture ($got_chars)"; else fail "restore_characters_rows_include_fixture (origen $src_chars, restaurada '$got_chars')"; fi
-# la version de la base de origen (4 desde 000004), no un numero fijo: la siguiente migracion no
-# rompe esta comprobacion; se exige ademas que no este dirty
 src_ver="$(oval "$DB" "select version||'/'||dirty from schema_migrations" | tr -d '\n')"
 case "$src_ver" in *"/false") ;; *) src_ver="(origen no valido: '$src_ver')" ;; esac
 case "$OUT" in *"OK migraciones "*"$src_ver"*) ok "restore_schema_migrations_version ($src_ver)" ;; *) fail "restore_schema_migrations_version (origen $src_ver)" ;; esac
-case "$OUT" in *"OK restricciones e indices"*) ok "restore_constraints_indexes" ;; *) fail "restore_constraints_indexes" ;; esac
-case "$OUT" in *"OK permisos de los roles"*) ok "restore_role_grants" ;; *) fail "restore_role_grants" ;; esac
+out_has restore_constraints_indexes "OK restricciones e indices"
+out_has restore_role_grants "OK permisos de los roles"
+out_has restore_sequence_compared "OK secuencia public.audit_log_id_seq"
 r1="$(printf '%s\n' "$OUT" | grep -o 'cdda_restore_check_[0-9a-f]*' | head -1)"
 left="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
 if [ -n "$r1" ] && [ -z "$left" ]; then ok "restore_ok_temp_db_dropped ($r1)"; else fail "restore_ok_temp_db_dropped (anunciada '$r1', quedan '$left')"; fi
-# con BACKUP_FILE explicito (ruta relativa a infra/)
+want_ver="$(printf '%s  %s\n%s  %s' "$(sha_of "$DUMP")" "${DUMP##*/}" "$(sha_of "$MAN")" "${MAN##*/}")"
+if [ -f "$VER" ] && [ "$(cat "$VER")" = "$want_ver" ]; then ok "restore_writes_verified_with_sha256 (${VER##*/})"; else fail "restore_writes_verified_with_sha256 ('$(cat "$VER" 2>/dev/null | head -1)')"; fi
+mode_600 restore_verified_mode_600 "$VER"
+extra="$(ls -A "$TMPB" | grep -E '^\.cdda-')"
+[ -z "$extra" ] && ok "restore_no_temp_files_left" || fail "restore_no_temp_files_left ($extra)"
 expect_run restore_ok_explicit_file 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" "$TB/${DUMP##*/}"
+cp "$DUMP" "$TMPB/keep-dump.bin"; cp "$MAN" "$TMPB/keep-man.bin"; cp "$VER" "$TMPB/keep-ver.bin"
 
 # ==================================================================================================
-# 3. volcado truncado (copia) y archivo sin cabecera: falla, y no queda la base temporal
+# 3. instantanea con escrituras CONCURRENTES: un escritor inserta en audit_log durante el backup y
+#    durante el restore-test; el manifiesto es un estado coherente y restore-test da RESTORE OK
 # ==================================================================================================
+CT="$TB/c"; mkdir "$INFRA/$CT"
+start_writer
+i=0; while [ "$i" -lt 50 ] && [ "$(writer_rows)" -lt 5 ] 2>/dev/null; do sleep 0.3; i=$((i + 1)); done
+w0="$(writer_rows)"
+if [ "${w0:-0}" -ge 5 ]; then ok "concurrent_writer_running ($w0 filas)"; else fail "concurrent_writer_running ('$w0')"; fi
+expect_run concurrent_backup_ok 0 "OK manifiesto" bash "$BK" backup "$DB" "$CT" ""
+w1="$(writer_rows)"
+if [ "${w1:-0}" -gt "${w0:-0}" ]; then ok "concurrent_writes_during_backup ($w0 -> $w1)"; else fail "concurrent_writes_during_backup ($w0 -> $w1)"; fi
+CDUMP="$INFRA/$CT/$(pattern_files "$INFRA/$CT" | head -1)"; CMAN="${CDUMP%.dump}.manifest"
+expect_run restore_ok_with_concurrent_writes 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$CT" ""
+w2="$(writer_rows)"
+stop_writer
+if [ "${w2:-0}" -gt "${w1:-0}" ]; then ok "concurrent_writes_during_restore_test ($w1 -> $w2)"; else fail "concurrent_writes_during_restore_test ($w1 -> $w2)"; fi
+[ -f "$CDUMP.verified" ] && ok concurrent_verified_written || fail concurrent_verified_written
+# el manifiesto es un PREFIJO coherente de audit_log (un unico escritor: ids en orden de commit):
+# las c primeras filas por id dan exactamente el recuento y el hash del manifiesto
+read -r _ _ mc mh <<< "$(man_get "$CMAN" "table audit_log")"
+live_all="$(live_table_line audit_log)"
+if [[ "$mc" =~ ^[0-9]+$ ]] && [ "$mc" -ge 1 ]; then
+  K="$(oval "$DB" "select id from audit_log order by id offset $((mc - 1)) limit 1" | tr -d '\n')"
+  pref="$(live_table_line audit_log "where id <= $K")"
+  if [ "$pref" = "$mc $mh" ]; then ok "manifest_audit_log_is_consistent_snapshot_prefix ($mc filas, id <= $K)"; else fail "manifest_audit_log_is_consistent_snapshot_prefix (manifiesto '$mc $mh' / prefijo vivo '$pref')"; fi
+  # control negativo: la base VIVA ya no coincide con el manifiesto (la comparacion antigua contra la
+  # base viva habria dado DIFERENCIA tabla audit_log)
+  if [ "${live_all%% *}" -gt "$mc" ] && [ "$live_all" != "$mc $mh" ]; then ok "negative_control_live_db_differs_from_manifest (viva ${live_all%% *} filas / manifiesto $mc)"
+  else fail "negative_control_live_db_differs_from_manifest (viva '$live_all' / manifiesto '$mc $mh')"; fi
+  read -r _ _ lo lc hi hc <<< "$(man_get "$CMAN" "seq public.audit_log_id_seq")"
+  if [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] && [ "$K" -le "$lo" ] && [ "$lo" -le "$hi" ]; then ok "manifest_sequence_interval (max id instantanea $K <= antes $lo <= despues $hi)"
+  else fail "manifest_sequence_interval (K=$K lo=$lo hi=$hi)"; fi
+else fail "manifest_audit_log_is_consistent_snapshot_prefix (recuento '$mc')"; fi
+
+# ==================================================================================================
+# 4. volcado truncado, sin cabecera, sin manifiesto, manifiesto incompleto / de otro volcado / otra base
+# ==================================================================================================
+man_for() {  # <manifiesto origen> <nombre volcado> <destino>: copia con la linea dump ajustada
+  sed "s/^dump .*/dump $2/" "$1" > "$3"
+}
+no_verified() {  # <nombre> <volcado>
+  [ -e "$2.verified" ] && fail "$1 (se escribio ${2##*/}.verified)" || ok "$1"
+}
 size="$(wc -c < "$DUMP" | tr -d ' ')"
 head -c $((size / 2)) "$DUMP" > "$TMPB/truncated-copy.dump"
+man_for "$MAN" truncated-copy.dump "$TMPB/truncated-copy.manifest"
+expect_run restore_truncated_refused_by_manifest_sha nz "no coincide con el de su manifiesto" bash "$BK" restore-test "$DB" "$TB" "$TB/truncated-copy.dump"
+out_lacks restore_truncated_sha_no_temp_db cdda_restore_check_
+no_verified restore_truncated_sha_no_verified "$TMPB/truncated-copy.dump"
+# con el sha del manifiesto ajustado al truncado: pg_restore de verdad, falla, la base se borra
+sed -i "s/^dump_sha256 .*/dump_sha256 $(sha_of "$TMPB/truncated-copy.dump")/" "$TMPB/truncated-copy.manifest"
 expect_run restore_truncated_fails nz "pg_restore fallo" bash "$BK" restore-test "$DB" "$TB" "$TB/truncated-copy.dump"
-case "$OUT" in *"RESTORE OK"*) fail "restore_truncated_no_restore_ok" ;; *) ok "restore_truncated_no_restore_ok" ;; esac
+out_lacks restore_truncated_no_restore_ok "RESTORE OK"
+no_verified restore_truncated_no_verified "$TMPB/truncated-copy.dump"
 rt="$(printf '%s\n' "$OUT" | grep -o 'cdda_restore_check_[0-9a-f]*' | head -1)"
 left="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
 if [ -n "$rt" ] && [ -z "$left" ]; then ok "restore_failed_temp_db_dropped ($rt creada y borrada)"; else fail "restore_failed_temp_db_dropped (anunciada '$rt', quedan '$left')"; fi
 if [ -n "$SELFCHECK" ]; then
   if [ -z "$(leftover_restore_dbs "")" ] && [ -z "$INIT_RESTORE_DBS" ]; then
-    # el comprobador de restos debe detectar una base que no estaba en la lista inicial
     if osql postgres "create database cdda_restore_check_sc${SFX}"; then
       if [ "$(leftover_restore_dbs "$INIT_RESTORE_DBS")" = "cdda_restore_check_sc${SFX}" ]; then ok selfcheck_leftover_checker_detects; else fail selfcheck_leftover_checker_detects; fi
       osql postgres "drop database if exists cdda_restore_check_sc${SFX}"
@@ -244,49 +367,116 @@ if [ -n "$SELFCHECK" ]; then
 fi
 printf 'esto no es un volcado\n' > "$TMPB/junk.dump"
 expect_run restore_junk_refused nz "no empieza por la cabecera PGDMP" bash "$BK" restore-test "$DB" "$TB" "$TB/junk.dump"
-case "$OUT" in *cdda_restore_check_*) fail "restore_junk_no_temp_db (se llego a crear la base)" ;; *) ok "restore_junk_no_temp_db" ;; esac
+out_lacks restore_junk_no_temp_db cdda_restore_check_
+cp "$DUMP" "$TMPB/nomanifest.dump"
+expect_run restore_without_manifest_fails_clearly nz "falta el manifiesto" bash "$BK" restore-test "$DB" "$TB" "$TB/nomanifest.dump"
+out_lacks restore_without_manifest_no_temp_db cdda_restore_check_
+no_verified restore_without_manifest_no_verified "$TMPB/nomanifest.dump"
+cp "$DUMP" "$TMPB/noend.dump"; man_for "$MAN" noend.dump "$TMPB/noend.manifest.full"; sed '$d' "$TMPB/noend.manifest.full" > "$TMPB/noend.manifest"; rm -f "$TMPB/noend.manifest.full"
+expect_run restore_incomplete_manifest_refused nz "esta incompleto" bash "$BK" restore-test "$DB" "$TB" "$TB/noend.dump"
+cp "$DUMP" "$TMPB/other.dump"; cp "$MAN" "$TMPB/other.manifest"
+expect_run restore_manifest_of_other_dump_refused nz "es del volcado" bash "$BK" restore-test "$DB" "$TB" "$TB/other.dump"
+cp "$DUMP" "$TMPB/otherdb.dump"; man_for "$MAN" otherdb.dump "$TMPB/otherdb.manifest"
+expect_run restore_manifest_of_other_database_refused nz "es de la base" bash "$BK" restore-test "cdda" "$TB" "$TB/otherdb.dump"
 
 # ==================================================================================================
-# 4. fila alterada en el origen DESPUES del volcado: mismas filas, hash distinto -> se detecta
+# 5. manifiesto ALTERADO (recuento, hash, secuencia): restore-test falla y NO escribe .verified;
+#    un fallo anula ademas una verificacion anterior del mismo volcado
 # ==================================================================================================
-if osql "$DB" "update characters set data = '{\"hp\":8}' where name = '${P}c'"; then
-  expect_run restore_detects_tampered_row nz "DIFERENCIA tabla characters" bash "$BK" restore-test "$DB" "$TB" ""
-  case "$OUT" in *"RESTORE OK"*) fail "restore_tampered_no_restore_ok" ;; *) ok "restore_tampered_no_restore_ok" ;; esac
-  case "$OUT" in *"DIFERENCIA tabla characters filas="*" (filas iguales, contenido distinto)"*) ok "restore_tampered_same_rows_hash_differs" ;; *) fail "restore_tampered_same_rows_hash_differs: $(short_out)" ;; esac
+tamper_case() {  # <nombre> <sed> <patron esperado>
+  local n="$1" b="t-$1"
+  cp "$DUMP" "$TMPB/$b.dump"; man_for "$MAN" "$b.dump" "$TMPB/$b.manifest"
+  sed -i "$2" "$TMPB/$b.manifest"
+  if cmp -s <(sed "s/^dump .*/dump x/" "$TMPB/$b.manifest") <(sed "s/^dump .*/dump x/" "$MAN"); then fail "${n}_fixture_changed (el sed no cambio nada)"; return; fi
+  expect_run "$n" nz "$3" bash "$BK" restore-test "$DB" "$TB" "$TB/$b.dump"
+  out_lacks "${n}_no_restore_ok" "RESTORE OK"
+  no_verified "${n}_no_verified" "$TMPB/$b.dump"
   left="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
-  [ -z "$left" ] && ok "restore_tampered_temp_db_dropped" || fail "restore_tampered_temp_db_dropped ($left)"
-  # control: deshecho el cambio, vuelve a coincidir
-  osql "$DB" "update characters set data = '{\"hp\":7}' where name = '${P}c'" || fail "tamper_revert: $(short_err)"
-  expect_run restore_ok_after_revert 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" ""
-else fail "tamper_update: $(short_err)"; fi
+  [ -z "$left" ] && ok "${n}_temp_db_dropped" || fail "${n}_temp_db_dropped ($left)"
+}
+read -r _ _ cc ch <<< "$(man_get "$MAN" "table characters")"
+tamper_case manifest_count_tampered "s/^table characters $cc /table characters $((cc + 1)) /" "DIFERENCIA tabla characters filas="
+tamper_case manifest_hash_tampered "s/^table characters $cc $ch/table characters $cc 00000000000000000000000000000000/" "(filas iguales, contenido distinto)"
+read -r _ _ slo slc shi shc <<< "$(man_get "$MAN" "seq public.audit_log_id_seq")"
+tamper_case manifest_sequence_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq $((slo + 5)) true $((shi + 9)) true/" "DIFERENCIA secuencia public.audit_log_id_seq"
+# verificacion anterior anulada por un fallo posterior
+cp "$DUMP" "$TMPB/rv.dump"; man_for "$MAN" rv.dump "$TMPB/rv.manifest"
+expect_run restore_rv_ok 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" "$TB/rv.dump"
+[ -f "$TMPB/rv.dump.verified" ] && ok restore_rv_verified_written || fail restore_rv_verified_written
+sed -i "s/^table characters $cc /table characters $((cc + 7)) /" "$TMPB/rv.manifest"
+expect_run restore_rv_tampered_fails nz "DIFERENCIA tabla characters" bash "$BK" restore-test "$DB" "$TB" "$TB/rv.dump"
+no_verified restore_failure_invalidates_previous_verified "$TMPB/rv.dump"
 
 # ==================================================================================================
-# 5. rotacion: conserva los N mas nuevos con el nombre EXACTO y no toca nada mas
+# 6. perdida de valores de secuencia: un volcado SIN "SEQUENCE SET" (con su sha en el manifiesto)
+#    restaura las mismas filas pero la secuencia vuelve al principio -> DIFERENCIA secuencia
+# ==================================================================================================
+ST="$TB/s"; mkdir "$INFRA/$ST"
+expect_run seqloss_backup_ok 0 "OK manifiesto" bash "$BK" backup "$DB" "$ST" ""
+SDUMP="$INFRA/$ST/$(pattern_files "$INFRA/$ST" | head -1)"; SMAN="${SDUMP%.dump}.manifest"
+"${COMPOSE[@]}" exec -T postgres sh -c 'exec pg_dump -Fc --exclude-table-data=public.audit_log_id_seq -U "$POSTGRES_USER" -d "$1"' _ "$DB" > "$INFRA/$ST/noseq.dump"
+nss="$("${COMPOSE[@]}" exec -T postgres sh -c 'pg_restore -l | grep -c "SEQUENCE SET"' < "$INFRA/$ST/noseq.dump" | tr -d '\r\n')"
+if has_pgdmp "$INFRA/$ST/noseq.dump" && [ "$nss" = "0" ]; then ok "seqloss_fixture_dump_has_no_sequence_set"; else fail "seqloss_fixture_dump_has_no_sequence_set ('$nss')"; fi
+man_for "$SMAN" noseq.dump "$INFRA/$ST/noseq.manifest"
+sed -i "s/^dump_sha256 .*/dump_sha256 $(sha_of "$INFRA/$ST/noseq.dump")/" "$INFRA/$ST/noseq.manifest"
+expect_run restore_detects_sequence_loss nz "DIFERENCIA secuencia public.audit_log_id_seq" bash "$BK" restore-test "$DB" "$ST" "$ST/noseq.dump"
+out_has restore_sequence_loss_tables_still_equal "OK tabla audit_log"
+no_verified restore_sequence_loss_no_verified "$INFRA/$ST/noseq.dump"
+expect_run seqloss_control_genuine_dump_ok 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$ST" "$ST/${SDUMP##*/}"
+
+# ==================================================================================================
+# 7. rotacion: N mas nuevos con sus companeros; companeros de los borrados y huerfanos fuera; la copia
+#    recien creada nunca se borra (reloj atrasado)
 # ==================================================================================================
 ROT="$TB/rot"; mkdir "$INFRA/$ROT"
-for d in 01 02 03 04 05 06 07 08 09; do printf 'PGDMPx' > "$INFRA/$ROT/cdda-202611${d}T000000Z.dump"; done
-UNREL="notes.txt cdda-keep.dump.bak cdda-old.dump cdda-20250101T000000Z-x.dump aaa.dump cdda-20250101T000000Z.dump.tmp"
+for d in 01 02 03 04 05 06 07 08 09; do
+  b="cdda-202611${d}T000000Z"
+  printf 'PGDMPx' > "$INFRA/$ROT/$b.dump"; printf 'm' > "$INFRA/$ROT/$b.manifest"; printf 'v' > "$INFRA/$ROT/$b.dump.verified"
+done
+UNREL="notes.txt cdda-keep.dump.bak cdda-old.dump cdda-20250101T000000Z-x.dump aaa.dump cdda-20250101T000000Z.dump.tmp cdda-old.manifest x.dump.verified"
 for u in $UNREL; do printf 'x' > "$INFRA/$ROT/$u"; done
+# companeros huerfanos: uno viejo (se borra) y uno reciente (se avisa y se conserva)
+printf 'm' > "$INFRA/$ROT/cdda-20240101T000000Z.manifest"; printf 'v' > "$INFRA/$ROT/cdda-20240101T000000Z.dump.verified"
+touch -d '2 hours ago' "$INFRA/$ROT/cdda-20240101T000000Z.manifest" "$INFRA/$ROT/cdda-20240101T000000Z.dump.verified"
+printf 'm' > "$INFRA/$ROT/cdda-20240202T000000Z.manifest"
 expect_run rotate_ok 0 "borrado" bash "$BK" rotate "$ROT" 7
 want="$(printf 'cdda-202611%sT000000Z.dump\n' 03 04 05 06 07 08 09)"
 got="$(pattern_files "$INFRA/$ROT")"
 if [ "$got" = "$want" ]; then ok "rotate_keeps_7_newest"; else fail "rotate_keeps_7_newest (quedan: $(printf '%s' "$got" | tr '\n' ' '))"; fi
+miss=""; for d in 03 04 05 06 07 08 09; do for s in manifest dump.verified; do [ -f "$INFRA/$ROT/cdda-202611${d}T000000Z.$s" ] || miss="$miss $d.$s"; done; done
+[ -z "$miss" ] && ok "rotate_keeps_companions_of_kept" || fail "rotate_keeps_companions_of_kept (faltan:$miss)"
+gone=""; for d in 01 02; do for s in manifest dump.verified; do [ -e "$INFRA/$ROT/cdda-202611${d}T000000Z.$s" ] && gone="$gone $d.$s"; done; done
+[ -z "$gone" ] && ok "rotate_removes_companions_of_deleted" || fail "rotate_removes_companions_of_deleted (quedan:$gone)"
+[ ! -e "$INFRA/$ROT/cdda-20240101T000000Z.manifest" ] && [ ! -e "$INFRA/$ROT/cdda-20240101T000000Z.dump.verified" ] && ok "rotate_removes_old_orphan_companions" || fail "rotate_removes_old_orphan_companions"
+[ -f "$INFRA/$ROT/cdda-20240202T000000Z.manifest" ] && ok "rotate_keeps_recent_orphan_companion" || fail "rotate_keeps_recent_orphan_companion"
+out_has rotate_warns_recent_orphan "no tiene volcado cdda-20240202T000000Z.dump"
 miss=""; for u in $UNREL; do [ -f "$INFRA/$ROT/$u" ] || miss="$miss $u"; done
 if [ -z "$miss" ]; then ok "rotate_unrelated_files_untouched"; else fail "rotate_unrelated_files_untouched (borrados:$miss)"; fi
+rm -f "$INFRA/$ROT/cdda-20240202T000000Z.manifest"
 if [ -n "$SELFCHECK" ]; then
   wrong="$(printf 'cdda-202611%sT000000Z.dump\n' 01 02 03 04 05 06 07)"
   if [ "$got" = "$wrong" ]; then fail selfcheck_rotate_checker_wrong_set; else ok selfcheck_rotate_checker_wrong_set; fi
 fi
-# backup tambien rota: el nuevo (fecha de hoy) entra y sale el mas viejo
+# backup tambien rota: el nuevo (fecha de hoy) entra con su manifiesto y sale el mas viejo con los suyos
 expect_run backup_rotates 0 "OK volcado" bash "$BK" backup "$DB" "$ROT" 7
 got="$(pattern_files "$INFRA/$ROT")"
 n="$(printf '%s\n' "$got" | grep -c .)"
 if [ "$n" = 7 ] && ! printf '%s\n' "$got" | grep -q 'cdda-20261103T000000Z.dump' && printf '%s\n' "$got" | grep -q 'cdda-20261109T000000Z.dump'; then ok "backup_rotates_keep_7"; else fail "backup_rotates_keep_7 ($n: $(printf '%s' "$got" | tr '\n' ' '))"; fi
+[ ! -e "$INFRA/$ROT/cdda-20261103T000000Z.manifest" ] && [ ! -e "$INFRA/$ROT/cdda-20261103T000000Z.dump.verified" ] && ok "backup_rotate_removes_companions" || fail "backup_rotate_removes_companions"
 miss=""; for u in $UNREL; do [ -f "$INFRA/$ROT/$u" ] || miss="$miss $u"; done
 [ -z "$miss" ] && ok "backup_rotate_unrelated_untouched" || fail "backup_rotate_unrelated_untouched (borrados:$miss)"
+# reloj atrasado: 3 copias con marcas FUTURAS y BACKUP_KEEP=3: la nueva se conserva (y su manifiesto)
+CLK="$TB/clk"; mkdir "$INFRA/$CLK"
+for d in 01 02 03; do printf 'PGDMPx' > "$INFRA/$CLK/cdda-209901${d}T000000Z.dump"; printf 'm' > "$INFRA/$CLK/cdda-209901${d}T000000Z.manifest"; done
+expect_run backup_clock_back_ok 0 "OK volcado" bash "$BK" backup "$DB" "$CLK" 3
+newd="$(printf '%s\n' "$OUT" | sed -n 's/^OK volcado .*\/\(cdda-[0-9TZ]*\.dump\) .*/\1/p' | head -1)"
+if [ -n "$newd" ] && [ -f "$INFRA/$CLK/$newd" ] && [ -f "$INFRA/$CLK/${newd%.dump}.manifest" ]; then ok "rotate_never_deletes_new_copy ($newd)"; else fail "rotate_never_deletes_new_copy ('$newd'; quedan $(all_files "$INFRA/$CLK" | tr '\n' ' '))"; fi
+got="$(pattern_files "$INFRA/$CLK")"
+if [ "$(printf '%s\n' "$got" | grep -c .)" = 3 ] && ! printf '%s\n' "$got" | grep -q 20990101 && [ ! -e "$INFRA/$CLK/cdda-20990101T000000Z.manifest" ]; then ok "rotate_clock_back_keeps_3_and_drops_oldest_with_manifest"
+else fail "rotate_clock_back_keeps_3_and_drops_oldest_with_manifest ($(printf '%s' "$got" | tr '\n' ' '))"; fi
 
 # ==================================================================================================
-# 6. argumentos no validos: se rechazan (codigo 2, mensaje) y no se escribe nada
+# 8. argumentos no validos: se rechazan (codigo 2, mensaje) y no se escribe nada
 # ==================================================================================================
 L0="$(listing "$TMPB")"; R0="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
 expect_run args_db_injection_refused      nz "nombre de base no valido" bash "$BK" backup "x;drop" "$TB" ""
@@ -310,27 +500,112 @@ L1="$(listing "$TMPB")"; R1="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
 if [ "$L0" = "$L1" ] && [ "$R0" = "$R1" ]; then ok "args_refused_nothing_written"; else fail "args_refused_nothing_written"; fi
 
 # ==================================================================================================
-# 7. pg_dump falla (base inexistente): sin archivo final, sin temporal, codigo != 0
+# 9. fallos del backup: base inexistente; pg_dump que escribe una cabecera valida y sale con 1
+#    (docker falso); copia matada a medias (TERM y KILL); temporales huerfanos
 # ==================================================================================================
-L0="$(listing "$TMPB")"
-expect_run backup_pg_dump_failure nz "pg_dump fallo" bash "$BK" backup "cdda_nope_${SFX}" "$TB" ""
-L1="$(listing "$TMPB")"
+FT="$TB/f"; mkdir "$INFRA/$FT"
+L0="$(listing "$INFRA/$FT")"
+expect_run backup_missing_db_fails nz "no se ha creado ningun volcado" bash "$BK" backup "cdda_nope_${SFX}" "$FT" ""
+L1="$(listing "$INFRA/$FT")"
 if [ "$L0" = "$L1" ]; then ok "backup_failure_no_final_no_temp_file"; else fail "backup_failure_no_final_no_temp_file (nuevos: $(comm -13 <(printf '%s\n' "$L0") <(printf '%s\n' "$L1") | tr '\n' ' '))"; fi
+# docker falso delante en el PATH: pasa todo al docker real salvo pg_dump, que imprime una cabecera
+# PGDMP valida y sale con 1
+FAKE="$TMPB/fakebin"; mkdir "$FAKE"
+REAL_DOCKER="$(command -v docker)"; REAL_DC="$(command -v docker-compose)"
+for pair in "docker|$REAL_DOCKER" "docker-compose|$REAL_DC"; do
+  nm="${pair%%|*}"; real="${pair#*|}"
+  [ -n "$real" ] || continue
+  printf '#!/usr/bin/env bash\ncase "$*" in *pg_dump*) printf '"'"'PGDMP\\001\\016\\000\\004\\010falso'"'"'; exit 1 ;; esac\nexec "%s" "$@"\n' "$real" > "$FAKE/$nm"
+  chmod +x "$FAKE/$nm"
+done
+L0="$(listing "$INFRA/$FT")"
+OLDPATH="$PATH"; PATH="$FAKE:$PATH"
+expect_run backup_fake_pg_dump_header_then_exit1_fails nz "pg_dump fallo (codigo 1)" bash "$BK" backup "$DB" "$FT" ""
+PATH="$OLDPATH"
+L1="$(listing "$INFRA/$FT")"
+if [ "$L0" = "$L1" ]; then ok "backup_fake_pg_dump_leaves_nothing"; else fail "backup_fake_pg_dump_leaves_nothing (nuevos: $(comm -13 <(printf '%s\n' "$L0") <(printf '%s\n' "$L1") | tr '\n' ' '))"; fi
+if [ -n "$SELFCHECK" ]; then
+  printf 'x' > "$INFRA/$FT/sc"; L2="$(listing "$INFRA/$FT")"; rm -f "$INFRA/$FT/sc"
+  [ "$L0" = "$L2" ] && fail selfcheck_listing_detects_new_file || ok selfcheck_listing_detects_new_file
+fi
+# matar la copia a medias: en cuanto aparece su temporal (sesion abierta / pg_dump en curso)
+kill_case() {  # <nombre> <senal>
+  local n="$1" sig="$2" dir="$TB/k$2" bp i=0 fin
+  mkdir "$INFRA/$dir"
+  bash "$BK" backup "$DB" "$dir" "" > "$TMPB/k$sig.log" 2>&1 &
+  bp=$!
+  while [ "$i" -lt 400 ]; do
+    compgen -G "$INFRA/$dir/.cdda-*.dump.tmp-*" >/dev/null && break
+    sleep 0.05; i=$((i + 1))
+  done
+  kill -s "$sig" "$bp" 2>/dev/null
+  wait "$bp" 2>/dev/null
+  wait_quiet || echo "INFO $n: quedan sesiones de backup en marcha"
+  fin="$(all_files "$INFRA/$dir" | grep -E '^cdda-')"
+  if [ "$i" -lt 400 ] && [ -z "$fin" ]; then ok "${n}_no_final_named_files"; else fail "${n}_no_final_named_files (i=$i; '$fin'; $(tail -2 "$TMPB/k$sig.log" | tr '\n' ' '))"; fi
+}
+kill_case backup_killed_term TERM
+left="$(all_files "$INFRA/$TB/kTERM")"
+[ -z "$left" ] && ok "backup_killed_term_temps_removed_by_trap" || fail "backup_killed_term_temps_removed_by_trap ($left)"
+kill_case backup_killed_kill KILL
+# temporales huerfanos: los exactos de > 60 min se borran con aviso; los recientes se avisan; los
+# parecidos nunca se tocan
+OT="$TB/o"; mkdir "$INFRA/$OT"
+for f in .cdda-20260101T000000Z.dump.tmp-111 .cdda-20260101T000000Z.manifest.tmp-111 .cdda-x.dump.tmp-1 .cdda-20260101T000000Z.dump.tmp-abc; do
+  printf 'x' > "$INFRA/$OT/$f"; touch -d '2 hours ago' "$INFRA/$OT/$f"
+done
+printf 'x' > "$INFRA/$OT/.cdda-20260101T000001Z.dump.tmp-222"
+expect_run backup_with_orphan_temps_ok 0 "OK volcado" bash "$BK" backup "$DB" "$OT" ""
+out_has orphan_temp_old_deleted_warned "borrado temporal huerfano de una copia anterior (mas de 60 min): $OT/.cdda-20260101T000000Z.dump.tmp-111"
+out_has orphan_temp_young_warned "temporal $OT/.cdda-20260101T000001Z.dump.tmp-222 de hace"
+[ ! -e "$INFRA/$OT/.cdda-20260101T000000Z.dump.tmp-111" ] && [ ! -e "$INFRA/$OT/.cdda-20260101T000000Z.manifest.tmp-111" ] && ok "orphan_temp_old_exact_removed" || fail "orphan_temp_old_exact_removed"
+[ -f "$INFRA/$OT/.cdda-20260101T000001Z.dump.tmp-222" ] && ok "orphan_temp_young_kept" || fail "orphan_temp_young_kept"
+[ -f "$INFRA/$OT/.cdda-x.dump.tmp-1" ] && [ -f "$INFRA/$OT/.cdda-20260101T000000Z.dump.tmp-abc" ] && ok "orphan_temp_lookalikes_untouched" || fail "orphan_temp_lookalikes_untouched"
+# los temporales que dejo la copia matada con KILL se avisan en la siguiente copia de ese directorio
+kt="$(all_files "$INFRA/$TB/kKILL" | grep -E '^\.cdda-' | head -1)"
+if [ -n "$kt" ]; then
+  expect_run backup_after_kill_warns_orphan 0 "AVISO: temporal $TB/kKILL/$kt" bash "$BK" backup "$DB" "$TB/kKILL" ""
+else echo "INFO backup_after_kill_warns_orphan: la copia matada con KILL no dejo temporales"; fi
 
 # ==================================================================================================
-# 8. la guarda de migrate-down acepta un volcado REAL reciente y lo rechaza si es viejo (> 1 h)
-#    (solo contra la base de usar y tirar $SCR: nunca un migrate-down real)
+# 10. guarda de migrate-down: solo un volcado reciente CON manifiesto y .verified que coinciden
+#     (solo contra la base de usar y tirar $SCR: nunca un migrate-down real)
 # ==================================================================================================
-if ! has_pgdmp "$DUMP"; then
-  fail "guard_section (no hay volcado real de la seccion 1: no se prueba la guarda)"
+G="$TB/g"; mkdir "$INFRA/$G"
+GD="$INFRA/$G/${DUMP##*/}"; GM="${GD%.dump}.manifest"; GV="$GD.verified"
+g_reset() { rm -f "$INFRA/$G"/*; cp "$TMPB/keep-dump.bin" "$GD"; cp "$TMPB/keep-man.bin" "$GM"; cp "$TMPB/keep-ver.bin" "$GV"; }
+guard_refuses() {  # <nombre> <motivo esperado>
+  expect_run "$1" nz "No se ha tocado nada" bash "$GUARD" "$SCR" yes "$G"
+  out_has "${1}_reason" "$2"
+}
+if ! has_pgdmp "$TMPB/keep-dump.bin" || [ ! -f "$TMPB/keep-ver.bin" ]; then
+  fail "guard_section (no hay volcado verificado de las secciones 1-2: no se prueba la guarda)"
 elif osql postgres "create database $SCR" && osql postgres "revoke all on database $SCR from public" \
    && osql "$SCR" "create table characters (id int); insert into characters values (1);"; then
   ok "scratch_db_with_character"
-  # en $TB solo el volcado real lleva el nombre cdda-*.dump (la copia truncada y junk.dump no)
-  expect_run guard_accepts_real_fresh_dump 0 "${DUMP##*/}" bash "$GUARD" "$SCR" yes "$TB"
-  touch -d '2 hours ago' "$DUMP"
-  expect_run guard_refuses_real_old_dump nz "No se ha tocado nada" bash "$GUARD" "$SCR" yes "$TB"
-  case "$OUT" in *"no hay ningun archivo"*) ok "guard_old_dump_reason" ;; *) fail "guard_old_dump_reason: $(short_out)" ;; esac
+  g_reset
+  expect_run guard_accepts_verified_fresh_dump 0 "${DUMP##*/}" bash "$GUARD" "$SCR" yes "$G"
+  g_reset; rm -f "$GV"
+  guard_refuses guard_refuses_missing_verified "falta ${GV##*/}"
+  g_reset; cp "$CDUMP.verified" "$GV"
+  guard_refuses guard_refuses_verified_of_other_dump "es de otro volcado"
+  g_reset; printf '%064d  %s\n%064d  %s\n' 0 "${GD##*/}" 0 "${GM##*/}" > "$GV"
+  guard_refuses guard_refuses_wrong_verified_content "cambio o se trunco despues"
+  g_reset; head -c $(( $(wc -c < "$GD") - 100 )) "$TMPB/keep-dump.bin" > "$GD"
+  guard_refuses guard_refuses_truncated_after_verify "cambio o se trunco despues"
+  g_reset; rm -f "$GM"
+  guard_refuses guard_refuses_missing_manifest "falta el manifiesto"
+  g_reset; sed -i 's/^created .*/created 2000-01-01T00:00:00Z/' "$GM"
+  guard_refuses guard_refuses_modified_manifest "el manifiesto cambio"
+  g_reset; touch -d '2 hours ago' "$GD"
+  guard_refuses guard_refuses_old_verified_dump "no hay ningun archivo"
+  g_reset
+  expect_run guard_refuses_verified_without_force nz "No se ha tocado nada" bash "$GUARD" "$SCR" "" "$G"
+  if [ -n "$SELFCHECK" ]; then
+    g_reset; rm -f "$GV"
+    run bash "$GUARD" "$SCR" yes "$G"
+    if matches nz "es de otro volcado"; then fail selfcheck_guard_reason_checker; else ok selfcheck_guard_reason_checker; fi
+  fi
 else fail "scratch_db_with_character: $(short_err)"; fi
 
 # ==================================================================================================
