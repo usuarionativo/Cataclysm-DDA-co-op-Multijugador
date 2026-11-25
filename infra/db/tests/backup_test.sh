@@ -401,8 +401,10 @@ tamper_case manifest_count_tampered "s/^table characters $cc /table characters $
 tamper_case manifest_hash_tampered "s/^table characters $cc $ch/table characters $cc 00000000000000000000000000000000/" "(filas iguales, contenido distinto)"
 read -r _ _ slo slc shi shc <<< "$(man_get "$MAN" "seq public.audit_log_id_seq")"
 tamper_case manifest_sequence_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq $((slo + 5)) true $((shi + 9)) true/" "DIFERENCIA secuencia public.audit_log_id_seq"
-# cota SUPERIOR: antes y despues por DEBAJO del valor restaurado
-tamper_case manifest_sequence_upper_bound_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq 1 true 2 true/" "DIFERENCIA secuencia public.audit_log_id_seq"
+# cota SUPERIOR: antes y despues por DEBAJO del valor restaurado. Una secuencia restaurada tiene
+# siempre last_value >= 1 (minvalue), asi que (0,true) queda por debajo en CUALQUIER base, tambien
+# en un cdda_test recien creado (con "1 true 2 true" el caso pasaba si la secuencia viva estaba en 2).
+tamper_case manifest_sequence_upper_bound_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq 0 true 0 true/" "DIFERENCIA secuencia public.audit_log_id_seq"
 Z32="00000000000000000000000000000000"
 tamper_case manifest_migrations_tampered  "s/^migrations .*/migrations 1\/false/" "DIFERENCIA migraciones"
 tamper_case manifest_constraints_tampered "s/^constraints \([0-9]*\) .*/constraints \1 $Z32/" "DIFERENCIA restricciones"

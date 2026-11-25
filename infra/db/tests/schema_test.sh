@@ -470,11 +470,17 @@ else
   guard_case guard_refuses_force_future_pgdmp    1 "$SCR" yes   "$TB"
   pgdmp "$TMPB/cdda-x.sql"; pgdmp "$TMPB/x-cdda.dump"; vset "$TMPB/x-cdda.dump"
   guard_case guard_refuses_force_wrong_name      1 "$SCR" yes   "$TB"
-  # directorio de volcados: solo rutas relativas dentro de infra/
-  guard_case guard_refuses_backup_dir_absolute   1 "$SCR" yes   "$TMPB"
-  guard_case guard_refuses_backup_dir_dotdot     1 "$SCR" yes   "../infra/$TB"
-  guard_case guard_refuses_backup_dir_dotdot_mid 1 "$SCR" yes   "$TB/../$TB"
-  guard_case guard_refuses_backup_dir_bad_chars  1 "$SCR" yes   "$TB x"
+  # manifiesto FIRMADO (su .verified coincide) pero con la forma mal: cabecera, linea final "end" o
+  # linea "dump <nombre>"; solo la regla de forma del manifiesto puede rechazar cada uno
+  pgdmp "$TMPB/cdda-mhdr.dump"; vmanifest "$TMPB/cdda-mhdr.dump"
+  sed -i '1s/.*/# cdda-backup-manifest v2/' "$TMPB/cdda-mhdr.manifest"; vsign "$TMPB/cdda-mhdr.dump"
+  guard_case guard_refuses_force_signed_manifest_bad_header 1 "$SCR" yes "$TB"
+  pgdmp "$TMPB/cdda-mend.dump"; vmanifest "$TMPB/cdda-mend.dump"
+  sed -i '$d' "$TMPB/cdda-mend.manifest"; vsign "$TMPB/cdda-mend.dump"
+  guard_case guard_refuses_force_signed_manifest_no_end 1 "$SCR" yes "$TB"
+  pgdmp "$TMPB/cdda-mdump.dump"; vmanifest "$TMPB/cdda-mdump.dump"
+  sed -i 's/^dump .*/dump cdda-otro.dump/' "$TMPB/cdda-mdump.manifest"; vsign "$TMPB/cdda-mdump.dump"
+  guard_case guard_refuses_force_signed_manifest_other_dump 1 "$SCR" yes "$TB"
   # Task 4b: ademas de la cabecera y la fecha, la guarda exige el manifiesto y un .verified con el
   # sha256 del volcado y del manifiesto (lo escribe restore-test con RESTORE OK; aqui, a mano)
   pgdmp "$TMPB/cdda-x.dump"
@@ -483,6 +489,13 @@ else
   guard_case guard_refuses_force_pgdmp_without_verified 1 "$SCR" yes "$TB"
   vsign "$TMPB/cdda-x.dump"
   guard_case guard_force_fresh_pgdmp_proceeds    0 "$SCR" yes   "$TB"
+  # directorio de volcados: solo rutas relativas dentro de infra/. Van DESPUES del conjunto valido:
+  # las tres primeras apuntan al MISMO directorio (que ahora tiene una copia valida), asi que solo
+  # la regla de la ruta puede rechazarlas (antes las enmascaraba "no hay copia valida")
+  guard_case guard_refuses_backup_dir_absolute   1 "$SCR" yes   "$TMPB"
+  guard_case guard_refuses_backup_dir_dotdot     1 "$SCR" yes   "../infra/$TB"
+  guard_case guard_refuses_backup_dir_dotdot_mid 1 "$SCR" yes   "$TB/../$TB"
+  guard_case guard_refuses_backup_dir_bad_chars  1 "$SCR" yes   "$TB x"
   guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TB"
   guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TB"
   guard_case guard_refuses_force_yes_space       1 "$SCR" "yes " "$TB"
