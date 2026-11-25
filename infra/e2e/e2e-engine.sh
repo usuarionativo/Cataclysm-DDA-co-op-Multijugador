@@ -46,7 +46,7 @@
 #
 # PRESUPUESTO DE PETICIONES AL GATEWAY (60/min compartidas por la IP de la pasarela de Docker; login
 # 5/min por (IP, usuario)): aceptacion = 1 healthz + 2 register + 2 login + 4 join = 9;
-# --faults suma 3 join = 12. Cada usuario hace UN login. Antes de empezar se lee el contador global
+# --faults suma 3 join (+1 si la primera admision tras volver postgres da unavailable) = 12-13. Cada usuario hace UN login. Antes de empezar se lee el contador global
 # en Redis (sin gastar peticiones) y si no cabe se espera UNA vez a la ventana siguiente.
 # La salud del gateway tras volver postgres se mira con docker inspect (no gasta peticiones).
 #
@@ -78,7 +78,7 @@ WORLD_NAME="E2EEngine"
 SAVE_INT=5
 PG_CONTAINER="cdda-infra-postgres-1"
 GW_CONTAINER="cdda-infra-gateway-1"
-if [ "$FAULTS" = "1" ]; then PLANNED=12; else PLANNED=9; fi
+if [ "$FAULTS" = "1" ]; then PLANNED=13; else PLANNED=9; fi
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 FAILS=0
@@ -589,13 +589,6 @@ T_EXPIRY=""
 if [ "$FAULTS" = "1" ]; then
   hb_turn() { last_match "$ENGINE_LOG" "$1" '^\[server\] turn=' | sed -n 's/^\[server\] turn=\([0-9]*\).*/\1/p'; }
 
-  # 3.0 ticket para la admision durante la caida: se pide ANTES (el gateway tambien necesita la BD)
-  sleep 1.2
-  join "$AT_A" || abort join_outage "join: $(show)"
-  T_OUT="$JT"
-  ok "join_outage (ticket pedido antes de tocar postgres; dura 60 s)"
-  R0="$(row "$ACC_A")"; V0="$(field "$R0" 3)"
-
   # 3.1 postgres CONGELADO (docker compose pause): sin RST/FIN, el par TCP del anfitrion es el
   #     proxy de puertos de Docker Desktop. Se mide si el escritor lo detecta (keepalive) y el tick.
   mark="$(lines_of "$ENGINE_LOG")"
@@ -619,7 +612,15 @@ if [ "$FAULTS" = "1" ]; then
   else fail pause_tick_continues "latidos durante el congelado=$hb_n, A2 vivo=$(hold_alive A2 && echo si || echo no)"; fi
   wait_for "$ENGINE_LOG" "$(lines_of "$ENGINE_LOG")" 'bd=ok' 40 >/dev/null; info "tras descongelar: $(last_match "$ENGINE_LOG" 0 '^\[persistence\] jugadores=' | sed 's/^\[persistence\] //')"
 
-  # 3.2 postgres PARADO (docker compose stop: SIGINT = parada rapida, cierra las conexiones)
+  # 3.2 ticket para la admision durante la caida: se pide JUSTO ANTES de parar (el gateway tambien
+  #     necesita la BD; el ticket dura 60 s)
+  sleep 1.2
+  join "$AT_A" || abort join_outage "join: $(show)"
+  T_OUT="$JT"
+  ok "join_outage (ticket pedido antes de parar postgres; dura 60 s)"
+  R0="$(row "$ACC_A")"; V0="$(field "$R0" 3)"
+
+  # 3.3 postgres PARADO (docker compose stop: SIGINT = parada rapida, cierra las conexiones)
   mark="$(lines_of "$ENGINE_LOG")"
   turn_before="$(hb_turn 0)"
   t0="$(now_ms)"
@@ -676,22 +677,45 @@ if [ "$FAULTS" = "1" ]; then
   wait_for "$ENGINE_LOG" "$(lines_of "$ENGINE_LOG")" 'bd=ok' 30 && ok "bd_ok_again ($(last_match "$ENGINE_LOG" 0 '^\[persistence\] jugadores=' | sed 's/^\[persistence\] //'))" \
     || fail bd_ok_again "sin latido bd=ok tras volver postgres"
 
-  # 3.3 kill -9 con el jugador conectado, cerrojo obsoleto, rearranque, reconexion
+  # 3.4 kill -9 con el jugador conectado, cerrojo obsoleto, rearranque, reconexion.
+  #     Reconexion tras la caida: la conexion del hilo de admision quedo rota durante la parada y
+  #     la PRIMERA admision despues puede fallar cerrada (unavailable) mientras se reconecta; el
+  #     contrato del cliente es pedir un ticket NUEVO y reintentar (>= 1 s entre join): se hace
+  #     como mucho una vez y se informa.
   sleep 1.2
   join "$AT_A" || abort join_a3 "join: $(show)"
   mark="$(lines_of "$ENGINE_LOG")"
   hold_start A3 "$JT"
-  wait_for "${HOLD_OUT[A3]}" 0 '^ADMITTED' 40 && ok "probe_a3_admitted (reconexion tras la caida con un ticket NUEVO)" || abort probe_a3_admitted "$(head -c 300 "${HOLD_OUT[A3]}")"
+  wait_for "${HOLD_OUT[A3]}" 0 '^(ADMITTED|REJECTED|ERROR)' 40
+  A3_NOTE="al primer intento"
+  if grep -aq '^REJECTED unavailable' "${HOLD_OUT[A3]}"; then
+    MEAS_FIRST_ADMIT="la primera admision tras volver postgres dio 'unavailable' ($(last_match "$ENGINE_LOG" "$mark" 'BD no disponible' | sed 's/^\[admission\] //' | cut -c1-120)); el reintento con ticket nuevo entro"
+    info "primera admision tras la vuelta: REJECTED unavailable (conexion de admision obsoleta); reintento con un ticket nuevo"
+    hold_stop A3 5 >/dev/null
+    sleep 1.2
+    join "$AT_A" || abort join_a3_retry "join: $(show)"
+    mark="$(lines_of "$ENGINE_LOG")"
+    hold_start A3 "$JT"
+    A3_NOTE="al segundo intento (el primero: unavailable)"
+  else
+    MEAS_FIRST_ADMIT="la primera admision tras volver postgres entro sin reintento"
+  fi
+  wait_for "${HOLD_OUT[A3]}" 0 '^ADMITTED' 40 && ok "probe_a3_admitted (reconexion tras la caida con un ticket NUEVO, $A3_NOTE)" || abort probe_a3_admitted "$(head -c 300 "${HOLD_OUT[A3]}")"
   wait_for "$ENGINE_LOG" "$mark" "avatar listo: .*personaje ${CHR_A:-x} .*origen (handoff|row)" 15 && ok "a3_same_character" || fail a3_same_character "sin 'avatar listo' del mismo personaje"
   sleep $(( SAVE_INT * 3 ))                 # al menos dos lotes periodicos
-  RK="$(row "$ACC_A")"; VK="$(field "$RK" 3)"; AGEK="$(field "$RK" 7)"
+  # La fila de referencia se lee DESPUES de la muerte: un guardado por lotes puede confirmarse
+  # justo en el instante del kill (es un UPDATE versionado completo, no una escritura a medias).
+  T_KILL="$(db_epoch)"
   kill -KILL "$ENGINE_PID" 2>/dev/null
-  if engine_wait_exit 15; then ok "kill9 (motor terminado con kill -9; ultimo guardado de la fila hace ${AGEK}s, intervalo ${SAVE_INT}s; version $VK)"
+  if engine_wait_exit 15; then ok "kill9 (motor terminado con kill -9 con A conectado)"
   else abort kill9 "el motor sigue vivo tras kill -9"; fi
+  sleep 3                                    # que termine (o se aborte) cualquier transaccion en vuelo
+  RK="$(row "$ACC_A")"; VK="$(field "$RK" 3)"; SK="$(field "$RK" 6)"
   wait_for "${HOLD_OUT[A3]}" 0 '^EVENT disconnected' 60 >/dev/null; hold_stop A3 5 >/dev/null
-  if [[ "$AGEK" =~ ^[0-9]+$ ]] && [ "$AGEK" -le $(( SAVE_INT + 5 )) ]; then ok "kill9_loss_bound (perdida maxima = ${AGEK}s <= intervalo $SAVE_INT s + 5 s)"
-  else fail kill9_loss_bound "saved_at hace '${AGEK}' s al matar (intervalo $SAVE_INT)"; fi
-  sleep 3
+  if [[ "$SK" =~ ^[0-9]+$ ]] && [[ "$T_KILL" =~ ^[0-9]+$ ]] && [ $(( T_KILL - SK )) -le $(( SAVE_INT + 5 )) ]; then
+    ok "kill9_loss_bound (ultimo guardado de la fila $(( T_KILL - SK ))s antes del kill (negativo = confirmado en el mismo instante) <= intervalo $SAVE_INT s + 5 s; version $VK)"
+  else fail kill9_loss_bound "fila tras el kill '${RK:0:200}', kill en $T_KILL (intervalo $SAVE_INT)"; fi
+  sleep 5
   R2="$(row "$ACC_A")"
   [ "$(field "$R2" 3)" = "$VK" ] && [ "$(field "$R2" 2)" = "alive" ] && [ "$(field "$R2" 1)" = "$CHR_A" ] \
     && ok "row_intact_after_kill (misma fila $CHR_A, version $VK, viva)" || fail row_intact_after_kill "antes '$RK' despues '$R2'"
@@ -711,6 +735,11 @@ if [ "$FAULTS" = "1" ]; then
     pos="$(printf '%s' "$ln" | sed -n 's/.* en \(-\{0,1\}[0-9]*,-\{0,1\}[0-9]*,-\{0,1\}[0-9]*\).*/\1/p')"
     if [ "$pos" = "$(field "$RB" 5)" ] && [ "$(field "$RB" 3)" = "$VK" ]; then
       ok "restored_from_row (personaje $CHR_A cargado de la fila: posicion $pos = fila, version $VK sin cambios por el reinicio)"
+    elif [ "$(field "$RB" 3)" = "$VK" ] && tail -n +"$((mark + 1))" "$ENGINE_LOG" | grep -aqF "AVISO: la posición guardada $(field "$RB" 5) está fuera de la burbuja"; then
+      # Camino documentado (una sola burbuja): tras el kill -9 el mundo vuelve a su ultimo guardado
+      # en disco y la burbuja puede quedar en otro sitio; la posicion de la fila queda fuera y el
+      # motor coloca al personaje junto al primario, con aviso.
+      ok "restored_from_row (personaje $CHR_A cargado de la fila, version $VK sin cambios; su posicion guardada $(field "$RB" 5) quedo FUERA de la burbuja del mundo recargado: colocado junto al primario en $pos, con el aviso documentado)"
     else
       fail restored_from_row "linea '${ln:0:200}' posicion '$pos' fila '$RB' version esperada $VK"
     fi
@@ -772,6 +801,6 @@ else ok "no_secrets_in_logs (${#ALL} bytes de registros: TICKET_SECRET, contrase
 ALL=""; SEC_TICKET=""; SEC_ENGPW=""
 
 if [ "$FAULTS" = "1" ]; then
-  echo "MEDIDAS: congelado -> ${MEAS_PAUSE}; parado -> bd=caida en el latido a los ${DET_STOP}s; admision con la BD parada -> unavailable en ${MEAS_ADMIT}; recuperacion -> guardado en cola escrito ${MEAS_RECOVER}"
+  echo "MEDIDAS: congelado -> ${MEAS_PAUSE}; parado -> bd=caida en el latido a los ${DET_STOP}s; admision con la BD parada -> unavailable en ${MEAS_ADMIT}; recuperacion -> guardado en cola escrito ${MEAS_RECOVER}; ${MEAS_FIRST_ADMIT:-}"
 fi
 exit 0
