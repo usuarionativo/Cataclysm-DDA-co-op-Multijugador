@@ -368,7 +368,19 @@ docker run --rm -v <volumen>:/data:ro -v <dir>:/out alpine tar czf /out/world-<A
 
 Al empezar informa (`INFO`, sin borrar) de bases `cdda_restore_check_%` y `cdda_scratch_%` y de directorios `.test-backups-*` de ejecuciones anteriores (un `SIGKILL` no pasa por el `trap`; se borran a mano). Cada negativa exige el código de salida y el mensaje concretos y tiene su control positivo. `make test-backup BACKUP_TEST_SELFCHECK=1` (en la línea de comandos de make: bajo el `make` de MSYS2 la variable de entorno no llega al script) exige además que el comprobador rechace un mensaje falso y el código de salida invertido en cada caso, y que los comprobadores de cabecera, nombre, restos y rotación rechacen entradas malas.
 
-Sabotajes comprobados (cada uno hace fallar la comprobación indicada): comparar solo el número de filas y no el hash → `restore_detects_tampered_row`; renombrar sin validar el código de salida y la cabecera → `backup_pg_dump_failure` y `backup_failure_no_final_no_temp_file`; rotar por `*.dump` en lugar del nombre exacto → `rotate_keeps_7_newest` y `rotate_unrelated_files_untouched`; quitar el `DROP` de la base temporal del `trap` → `restore_failed_temp_db_dropped`; excluir `characters` del volcado → `restore_ok` («DIFERENCIA tablas»).
+Sabotajes comprobados en la Task 4 (cada uno hacía fallar la comprobación indicada): comparar solo el número de filas y no el hash; renombrar sin validar el código de salida y la cabecera; rotar por `*.dump` en lugar del nombre exacto; quitar el `DROP` de la base temporal del `trap`; excluir `characters` del volcado.
+
+Sabotajes de la Task 4b (cada uno aplicado sobre una copia limpia y revertido con `cmp` y sha256 idénticos):
+
+| Sabotaje | Grupo que falla |
+|---|---|
+| `restore-test` compara otra vez con la base **viva** en lugar del manifiesto | `restore_ok_with_concurrent_writes`, `concurrent_verified_written` (y los de manifiesto alterado) |
+| `pg_dump` **sin** `--snapshot` (volcado y manifiesto de instantáneas distintas) | `restore_ok_with_concurrent_writes`, `concurrent_verified_written` |
+| `.verified` escrito aunque haya `DIFERENCIA` | `manifest_*_tampered_no_verified`, `restore_failure_invalidates_previous_verified`, `restore_sequence_loss_no_verified` |
+| la guarda ignora manifiesto y `.verified` | `guard_refuses_missing_verified`, `…_verified_of_other_dump`, `…_wrong_verified_content`, `…_truncated_after_verify`, `…_missing_manifest`, `…_modified_manifest` |
+| la rotación no protege la copia nueva | `rotate_never_deletes_new_copy`, `rotate_clock_back_keeps_3_and_drops_oldest_with_manifest` |
+
+**Riesgos conocidos**: (1) entre la publicación del manifiesto y la del volcado hay una ventana de microsegundos. Un `SIGKILL` justo ahí deja un manifiesto sin volcado: no abre nada (`restore-test` y la guarda parten del volcado) y la siguiente rotación lo borra pasados 2 min. (2) Los modos `600`/`700` no se aplican en Git Bash sobre NTFS (montaje `noacl`); allí protege la ACL heredada del directorio. (3) El intervalo de las secuencias supone secuencias **ascendentes** (las de `serial`/`bigserial`). (4) Un DDL concurrente durante la copia (cambio de secuencias) hace fallar `make backup` en lugar de producir un manifiesto dudoso; los hashes del catálogo usan funciones (`pg_get_constraintdef`) que leen el catálogo actual, no la instantánea. (5) Un `SIGKILL` deja temporales: se avisan y se borran pasados 60 min.
 
 ## El motor y PostgreSQL (I3)
 

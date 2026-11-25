@@ -587,7 +587,9 @@ elif osql postgres "create database $SCR" && osql postgres "revoke all on databa
   expect_run guard_accepts_verified_fresh_dump 0 "${DUMP##*/}" bash "$GUARD" "$SCR" yes "$G"
   g_reset; rm -f "$GV"
   guard_refuses guard_refuses_missing_verified "falta ${GV##*/}"
-  g_reset; cp "$CDUMP.verified" "$GV"
+  # .verified de OTRO volcado (nombres de otra copia, hashes de esta: solo cambia a quien se refiere);
+  # se construye aqui para no depender de la seccion 3
+  g_reset; printf '%s  %s\n%s  %s\n' "$(sha_of "$GD")" cdda-20000101T000000Z.dump "$(sha_of "$GM")" cdda-20000101T000000Z.manifest > "$GV"
   guard_refuses guard_refuses_verified_of_other_dump "es de otro volcado"
   g_reset; printf '%064d  %s\n%064d  %s\n' 0 "${GD##*/}" 0 "${GM##*/}" > "$GV"
   guard_refuses guard_refuses_wrong_verified_content "cambio o se trunco despues"
