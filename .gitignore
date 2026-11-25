@@ -283,3 +283,5 @@ infra/.test-backups-*/
 /.spike-user-*/
 # --user-dir de usar y tirar de infra/engine-persistence.sh (lo borra al salir)
 /.perstest-user-*/
+# --user-dir de usar y tirar de infra/e2e/e2e-engine.sh (lo borra al salir)
+/.e2e-engine-user-*/

@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e e2e-engine e2e-engine-faults vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -146,6 +146,17 @@ test: migrate-test ## Pruebas Go del gateway contra cdda_test (rol cdda_gateway 
 
 e2e: ## Recorrido de extremo a extremo con curl (pila arriba y migrada; 18 peticiones, usuario e2e_ nuevo)
 	bash e2e/e2e.sh
+
+# Recorrido de extremo a extremo del MOTOR (I3, Task 11): gateway (curl) -> ticket -> cataclysm-probe
+# -> motor --db sobre la base de desarrollo cdda (filas desechables e2eeng_*, borradas al salir con
+# comprobacion de instantanea identica). Necesita build-client/src/cataclysm-server.exe (DB=ON) y
+# build-client/src/cataclysm-probe.exe YA compilados. e2e-engine-faults anade las pruebas de fallo
+# reales (postgres congelado y parado, kill -9 del motor y reconexion).
+e2e-engine: env-passwords ## E2E del motor con BD: admision por ticket, rechazos, replaced, parada con senal (1 arranque del motor, ~5 min)
+	bash e2e/e2e-engine.sh
+
+e2e-engine-faults: env-passwords ## E2E del motor + fallos reales: postgres congelado/parado durante el juego, kill -9 y reconexion (2 arranques, ~12 min)
+	bash e2e/e2e-engine.sh --faults
 
 vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (determinista)
 # Sin bind mount (las rutas relativas no funcionan con docker-compose en Windows):
