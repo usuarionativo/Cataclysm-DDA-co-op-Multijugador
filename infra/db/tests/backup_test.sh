@@ -138,10 +138,11 @@ stop_writer() {
   wait "$WRITER_PID" 2>/dev/null
   WRITER_PID=""
 }
-wait_quiet() {  # espera (max 30 s) a que no quede ninguna sesion de backup/pg_dump en cdda_test
+wait_quiet() { wait_quiet_db "$DB"; }
+wait_quiet_db() {  # <base>: espera (max 30 s) a que no quede ninguna sesion de backup/pg_dump en ella
   local i=0 n
   while [ "$i" -lt 100 ]; do
-    n="$(oval postgres "select count(*) from pg_stat_activity where datname = '$DB' and application_name in ('cdda_backup','pg_dump')" | tr -d '\n')"
+    n="$(oval postgres "select count(*) from pg_stat_activity where datname = '$1' and application_name in ('cdda_backup','pg_dump')" | tr -d '\n')"
     [ "$n" = "0" ] && return 0
     sleep 0.3; i=$((i + 1))
   done
@@ -159,10 +160,11 @@ cleanup() {
   fi
   left="$(oval "$DB" "select (select count(*) from characters where starts_with(name, '$P')) + (select count(*) from accounts where starts_with(username, '$P')) + (select count(*) from worlds where starts_with(slug, '$PW')) + (select count(*) from audit_log where starts_with(actor, '$P'))" | tr -d '\n')"
   [ "$left" = "0" ] || { echo "FAIL cleanup_rows_left ('$left')"; okc=0; }
-  for d in "$SCR" $RDBS; do
+  osql postgres "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'bt_ddl_${SFX}'"
+  for d in "$SCR" "${SCR}_l" $RDBS; do
     osql postgres "drop database if exists $d with (force)" || { echo "FAIL cleanup_drop_$d: $(short_err)"; okc=0; }
   done
-  left="$(oval postgres "select count(*) from pg_database where datname in ('$SCR'$(for d in $RDBS; do printf ",'%s'" "$d"; done))" | tr -d '\n')"
+  left="$(oval postgres "select count(*) from pg_database where datname in ('$SCR','${SCR}_l'$(for d in $RDBS; do printf ",'%s'" "$d"; done))" | tr -d '\n')"
   [ "$left" = "0" ] || { echo "FAIL cleanup_dbs_left ('$left')"; okc=0; }
   if [ -n "$TMPB" ]; then
     wait_quiet
@@ -399,6 +401,25 @@ tamper_case manifest_count_tampered "s/^table characters $cc /table characters $
 tamper_case manifest_hash_tampered "s/^table characters $cc $ch/table characters $cc 00000000000000000000000000000000/" "(filas iguales, contenido distinto)"
 read -r _ _ slo slc shi shc <<< "$(man_get "$MAN" "seq public.audit_log_id_seq")"
 tamper_case manifest_sequence_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq $((slo + 5)) true $((shi + 9)) true/" "DIFERENCIA secuencia public.audit_log_id_seq"
+# cota SUPERIOR: antes y despues por DEBAJO del valor restaurado
+tamper_case manifest_sequence_upper_bound_tampered "s/^seq public.audit_log_id_seq .*/seq public.audit_log_id_seq 1 true 2 true/" "DIFERENCIA secuencia public.audit_log_id_seq"
+Z32="00000000000000000000000000000000"
+tamper_case manifest_migrations_tampered  "s/^migrations .*/migrations 1\/false/" "DIFERENCIA migraciones"
+tamper_case manifest_constraints_tampered "s/^constraints \([0-9]*\) .*/constraints \1 $Z32/" "DIFERENCIA restricciones"
+tamper_case manifest_indexes_tampered     "s/^indexes \([0-9]*\) .*/indexes \1 $Z32/" "DIFERENCIA indices"
+tamper_case manifest_columns_tampered     "s/^columns .*/columns $Z32/" "DIFERENCIA columnas"
+tamper_case manifest_acl_tampered         "s/^acl .*/acl $Z32/" "DIFERENCIA permisos"
+tamper_case manifest_privs_tampered       "s/^privs .*/privs false,false,false,false,false/" "DIFERENCIA permisos"
+tamper_case manifest_table_set_tampered   "s/^tables \(.*\)$/tables \1 zz_extra/" "DIFERENCIA tablas"
+tamper_case manifest_sequence_set_tampered "s/^seqs .*/seqs audit_log_id_seq zz_extra_seq/" "DIFERENCIA secuencias"
+# sin roles en el manifiesto no se pueden comprobar los permisos: falla (no basta un AVISO)
+tamper_case manifest_roles_missing        "s/^roles 2$/roles 0/" "no se pueden comprobar los permisos"
+# un manifiesto invalido tambien anula una verificacion anterior (se borra al EMPEZAR el re-verify)
+cp "$DUMP" "$TMPB/rv0.dump"; man_for "$MAN" rv0.dump "$TMPB/rv0.manifest"
+expect_run restore_rv0_ok 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" "$TB/rv0.dump"
+sed -i '$d' "$TMPB/rv0.manifest"
+expect_run restore_rv0_invalid_manifest_fails nz "esta incompleto" bash "$BK" restore-test "$DB" "$TB" "$TB/rv0.dump"
+no_verified restore_invalid_manifest_invalidates_previous_verified "$TMPB/rv0.dump"
 # verificacion anterior anulada por un fallo posterior
 cp "$DUMP" "$TMPB/rv.dump"; man_for "$MAN" rv.dump "$TMPB/rv.manifest"
 expect_run restore_rv_ok 0 "RESTORE OK" bash "$BK" restore-test "$DB" "$TB" "$TB/rv.dump"
@@ -474,6 +495,18 @@ if [ -n "$newd" ] && [ -f "$INFRA/$CLK/$newd" ] && [ -f "$INFRA/$CLK/${newd%.dum
 got="$(pattern_files "$INFRA/$CLK")"
 if [ "$(printf '%s\n' "$got" | grep -c .)" = 3 ] && ! printf '%s\n' "$got" | grep -q 20990101 && [ ! -e "$INFRA/$CLK/cdda-20990101T000000Z.manifest" ]; then ok "rotate_clock_back_keeps_3_and_drops_oldest_with_manifest"
 else fail "rotate_clock_back_keeps_3_and_drops_oldest_with_manifest ($(printf '%s' "$got" | tr '\n' ' '))"; fi
+# la copia VERIFICADA mas reciente nunca sale por rotacion (aunque quede fuera de BACKUP_KEEP)
+VK="$TB/vk"; mkdir "$INFRA/$VK"
+for d in 01 02 03; do printf 'PGDMPx' > "$INFRA/$VK/cdda-202610${d}T000000Z.dump"; printf 'm' > "$INFRA/$VK/cdda-202610${d}T000000Z.manifest"; done
+printf 'v' > "$INFRA/$VK/cdda-20261001T000000Z.dump.verified"
+expect_run rotate_keep1_ok 0 "OK rotacion" bash "$BK" rotate "$VK" 1
+got="$(pattern_files "$INFRA/$VK" | tr '\n' ' ')"
+if [ "$got" = "cdda-20261001T000000Z.dump cdda-20261003T000000Z.dump " ] && [ -f "$INFRA/$VK/cdda-20261001T000000Z.dump.verified" ] && [ -f "$INFRA/$VK/cdda-20261001T000000Z.manifest" ]; then ok "rotate_keeps_newest_verified_copy"
+else fail "rotate_keeps_newest_verified_copy (quedan $got)"; fi
+expect_run backup_keep1_ok 0 "OK volcado" bash "$BK" backup "$DB" "$VK" 1
+got="$(pattern_files "$INFRA/$VK")"
+if [ "$(printf '%s\n' "$got" | grep -c .)" = 2 ] && printf '%s\n' "$got" | grep -q cdda-20261001T000000Z.dump; then ok "backup_keep1_keeps_new_and_verified ($(printf '%s' "$got" | tr '\n' ' '))"
+else fail "backup_keep1_keeps_new_and_verified ($(printf '%s' "$got" | tr '\n' ' '))"; fi
 
 # ==================================================================================================
 # 8. argumentos no validos: se rechazan (codigo 2, mensaje) y no se escribe nada
@@ -496,6 +529,9 @@ expect_run args_restore_file_dotdot_refused  nz "BACKUP_FILE no valido" bash "$B
 expect_run args_restore_file_absolute_refused nz "BACKUP_FILE no valido" bash "$BK" restore-test "$DB" "$TB" "$DUMP"
 expect_run args_restore_db_refused        nz "nombre de base no valido" bash "$BK" restore-test "x;drop" "$TB" ""
 expect_run args_unknown_mode_refused      nz "uso:" bash "$BK" borrar-todo
+expect_run args_lock_wait_text_refused    nz "espera de bloqueos no valida" bash "$BK" backup "$DB" "$TB" "" abc
+[ "$RC" = 2 ] || fail "args_lock_wait_text_rc2 (rc=$RC)"
+expect_run args_lock_wait_too_small_refused nz "espera de bloqueos no valida" bash "$BK" backup "$DB" "$TB" "" 10
 L1="$(listing "$TMPB")"; R1="$(leftover_restore_dbs "$INIT_RESTORE_DBS")"
 if [ "$L0" = "$L1" ] && [ "$R0" = "$R1" ]; then ok "args_refused_nothing_written"; else fail "args_refused_nothing_written"; fi
 
@@ -540,7 +576,7 @@ kill_case() {  # <nombre> <senal>
   done
   kill -s "$sig" "$bp" 2>/dev/null
   wait "$bp" 2>/dev/null
-  wait_quiet || echo "INFO $n: quedan sesiones de backup en marcha"
+  if wait_quiet; then ok "${n}_no_backup_backend_left"; else fail "${n}_no_backup_backend_left (queda una sesion cdda_backup/pg_dump en $DB)"; fi
   fin="$(all_files "$INFRA/$dir" | grep -E '^cdda-')"
   if [ "$i" -lt 400 ] && [ -z "$fin" ]; then ok "${n}_no_final_named_files"; else fail "${n}_no_final_named_files (i=$i; '$fin'; $(tail -2 "$TMPB/k$sig.log" | tr '\n' ' '))"; fi
 }
@@ -568,12 +604,62 @@ if [ -n "$kt" ]; then
 else echo "INFO backup_after_kill_warns_orphan: la copia matada con KILL no dejo temporales"; fi
 
 # ==================================================================================================
+# 9b. espera de bloqueos ACOTADA: un DDL (LOCK ... ACCESS EXCLUSIVE) que llega cuando la sesion de la
+#     instantanea ya tiene sus ACCESS SHARE y antes que pg_dump: DDL espera a la sesion, pg_dump espera
+#     tras el DDL, la sesion espera a bash (PostgreSQL no ve el interbloqueo). Con --lock-wait-timeout
+#     el backup FALLA, libera la sesion y el DDL avanza. Base de usar y tirar $SCRL con el esquema de
+#     cdda_test (sin datos); espera de prueba corta (4.o argumento del script: 3000 ms).
+# ==================================================================================================
+SCRL="${SCR}_l"; LT="$TB/l"; mkdir "$INFRA/$LT"
+DDL_APP="bt_ddl_${SFX}"
+if osql postgres "create database $SCRL" && osql postgres "revoke all on database $SCRL from public" \
+   && "${COMPOSE[@]}" exec -T postgres sh -c 'pg_dump -s -U "$POSTGRES_USER" -d "$1" | psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$2" >/dev/null' _ "$DB" "$SCRL" 2>/dev/null; then
+  ok "lockwait_scratch_db_with_schema"
+  # sesion DDL: espera (max 30 s, cada 10 ms) a que la sesion cdda_backup tenga su ACCESS SHARE sobre
+  # characters en $SCRL y entonces pide ACCESS EXCLUSIVE (con su propio lock_timeout de 90 s)
+  DDLSQL="do \$d\$ declare i int := 0; begin while not exists (select 1 from pg_locks l join pg_stat_activity a on a.pid = l.pid where a.application_name = 'cdda_backup' and a.datname = '$SCRL' and l.relation = 'public.characters'::regclass and l.granted) and i < 3000 loop perform pg_sleep(0.01); perform pg_stat_clear_snapshot(); i := i + 1; end loop; if i >= 3000 then raise exception 'la sesion de backup no aparecio'; end if; set local lock_timeout = '90s'; lock table public.characters in access exclusive mode; end \$d\$"
+  ( "${COMPOSE[@]}" exec -T postgres sh -c 'PGAPPNAME="$3" exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -c "$2"' _ "$SCRL" "$DDLSQL" "$DDL_APP" > "$TMPB/ddl.log" 2>&1; echo "rc=$?" >> "$TMPB/ddl.log" ) &
+  DDLP=$!
+  sleep 1
+  t0="$(date +%s)"
+  bash "$BK" backup "$SCRL" "$LT" "" 3000 > "$TMPB/lock.log" 2>&1 &
+  LBP=$!
+  # espera ACOTADA: si el backup no termina en 45 s se considera colgado (el sabotaje sin timeout)
+  i=0; while kill -0 "$LBP" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.3; i=$((i + 1)); done
+  if kill -0 "$LBP" 2>/dev/null; then
+    fail "lockwait_backup_fails_instead_of_hanging (sigue esperando tras 45 s: se desbloquea terminando el DDL)"
+    osql postgres "select pg_terminate_backend(pid) from pg_stat_activity where application_name = '$DDL_APP'"
+    wait "$LBP" 2>/dev/null; LRC=0
+  else
+    wait "$LBP"; LRC=$?
+    el=$(( $(date +%s) - t0 ))
+    if [ "$LRC" -ne 0 ] && grep -q "pg_dump fallo" "$TMPB/lock.log" && grep -q "no se ha creado ningun volcado" "$TMPB/lock.log"; then ok "lockwait_backup_fails_instead_of_hanging (rc=$LRC en ${el} s)"
+    else fail "lockwait_backup_fails_instead_of_hanging (rc=$LRC: $(tail -2 "$TMPB/lock.log" | tr '\n' ' '))"; fi
+    grep -q "bloqueo" "$TMPB/lock.log" && ok "lockwait_message_mentions_lock" || fail "lockwait_message_mentions_lock ($(tail -1 "$TMPB/lock.log"))"
+  fi
+  wait "$DDLP" 2>/dev/null
+  if grep -q '^rc=0$' "$TMPB/ddl.log"; then ok "lockwait_ddl_proceeds_after_backup_fails"; else fail "lockwait_ddl_proceeds_after_backup_fails ($(tr '\n' ' ' < "$TMPB/ddl.log" | cut -c1-160))"; fi
+  if wait_quiet_db "$SCRL"; then ok "lockwait_no_backup_backend_left"; else fail "lockwait_no_backup_backend_left"; fi
+  fin="$(all_files "$INFRA/$LT" | grep -E '^(cdda-|\.cdda-)')"
+  [ -z "$fin" ] && ok "lockwait_no_files_left" || fail "lockwait_no_files_left ($fin)"
+else fail "lockwait_scratch_db_with_schema: $(short_err)"; fi
+
+# ==================================================================================================
 # 10. guarda de migrate-down: solo un volcado reciente CON manifiesto y .verified que coinciden
 #     (solo contra la base de usar y tirar $SCR: nunca un migrate-down real)
 # ==================================================================================================
 G="$TB/g"; mkdir "$INFRA/$G"
 GD="$INFRA/$G/${DUMP##*/}"; GM="${GD%.dump}.manifest"; GV="$GD.verified"
-g_reset() { rm -f "$INFRA/$G"/*; cp "$TMPB/keep-dump.bin" "$GD"; cp "$TMPB/keep-man.bin" "$GM"; cp "$TMPB/keep-ver.bin" "$GV"; }
+# conjunto VALIDO para la base de la guarda ($SCR): el volcado real de la seccion 1, su manifiesto con
+# "database $SCR" y "created" de ahora, y el .verified con el formato exacto de restore-test (seccion 2)
+# recalculado. Cada negativa parte de este conjunto y rompe UNA sola regla (las que cambian el volcado
+# o el manifiesto ANTES de firmar vuelven a firmar, para que solo la regla probada pueda rechazarlas).
+g_sign() { printf '%s  %s\n%s  %s\n' "$(sha_of "$GD")" "${GD##*/}" "$(sha_of "$GM")" "${GM##*/}" > "$GV"; }
+g_reset() {
+  rm -f "$INFRA/$G"/*; cp "$TMPB/keep-dump.bin" "$GD"
+  sed -e "s/^database .*/database $SCR/" -e "s/^created .*/created $(date -u +%Y-%m-%dT%H:%M:%SZ)/" "$TMPB/keep-man.bin" > "$GM"
+  g_sign
+}
 guard_refuses() {  # <nombre> <motivo esperado>
   expect_run "$1" nz "No se ha tocado nada" bash "$GUARD" "$SCR" yes "$G"
   out_has "${1}_reason" "$2"
@@ -597,10 +683,23 @@ elif osql postgres "create database $SCR" && osql postgres "revoke all on databa
   guard_refuses guard_refuses_truncated_after_verify "cambio o se trunco despues"
   g_reset; rm -f "$GM"
   guard_refuses guard_refuses_missing_manifest "falta el manifiesto"
-  g_reset; sed -i 's/^created .*/created 2000-01-01T00:00:00Z/' "$GM"
+  g_reset; sed -i 's/^table characters \([0-9]*\) /table characters 999\1 /' "$GM"
   guard_refuses guard_refuses_modified_manifest "el manifiesto cambio"
   g_reset; touch -d '2 hours ago' "$GD"
   guard_refuses guard_refuses_old_verified_dump "no hay ningun archivo"
+  g_reset; touch -d '2 hours' "$GD"
+  guard_refuses guard_refuses_future_verified_dump "no hay ningun archivo"
+  # contenido sin cabecera PGDMP pero con manifiesto y .verified que SI coinciden
+  g_reset; printf 'esto no es un volcado de pg_dump, pero esta firmado\n' > "$GD"; g_sign
+  guard_refuses guard_refuses_non_pgdmp_with_valid_set "no hay ningun archivo"
+  # manifiesto de otra base (firmado)
+  g_reset; sed -i "s/^database .*/database cdda_otra/" "$GM"; g_sign
+  guard_refuses guard_refuses_manifest_of_other_database "es de la base cdda_otra"
+  # manifiesto creado hace 2 h aunque el volcado tenga mtime reciente (firmado)
+  g_reset; sed -i "s/^created .*/created $(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)/" "$GM"; g_sign
+  guard_refuses guard_refuses_manifest_created_too_old "fecha de creacion"
+  g_reset; sed -i "s/^created .*/created $(date -u -d '2 hours' +%Y-%m-%dT%H:%M:%SZ)/" "$GM"; g_sign
+  guard_refuses guard_refuses_manifest_created_in_future "fecha de creacion"
   g_reset
   expect_run guard_refuses_verified_without_force nz "No se ha tocado nada" bash "$GUARD" "$SCR" "" "$G"
   if [ -n "$SELFCHECK" ]; then

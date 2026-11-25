@@ -14,7 +14,8 @@
 # "on delete restrict" no frena un DROP) y el de 000003 borra la columna saved_at. Solo se
 # permite con force_with_backup=yes Y un volcado <dir>/cdda-*.dump VERIFICADO:
 #   - de menos de 1 hora y que empiece por la cabecera "PGDMP" de pg_dump -Fc (el de make backup);
-#   - con su manifiesto <dir>/cdda-<ts>.manifest (cabecera, linea "dump <nombre>", linea final "end");
+#   - con su manifiesto <dir>/cdda-<ts>.manifest (cabecera, linea "dump <nombre>", linea final "end",
+#     "database" = la base que se revierte y "created" de la ultima hora);
 #   - con <dir>/cdda-<ts>.dump.verified, que SOLO escribe un "make restore-test" terminado en
 #     RESTORE OK, y cuyo contenido coincide con el sha256 del volcado y del manifiesto recalculados
 #     AQUI en el anfitrion (sha256sum u openssl; no hace falta Docker para esta parte): un volcado
@@ -77,6 +78,8 @@ sha256_of() {
   [[ "$h" =~ ^[0-9a-f]{64}$ ]] && printf '%s' "$h"
 }
 
+curdb="$(q "select current_database()")"
+[[ "$curdb" =~ ^[a-z][a-z0-9_]{0,62}$ ]] || deny "no se pudo leer el nombre de la base de $name."
 now="$(date +%s)"
 fresh=""
 reasons=""
@@ -99,6 +102,18 @@ for ((i = ${#cands[@]} - 1; i >= 0; i--)); do
   if [ "$(head -1 "$man" | tr -d '\r')" != "$MANIFEST_HDR" ] || [ "$(tail -n 1 "$man" | tr -d '\r')" != "end" ] \
      || ! tr -d '\r' < "$man" | grep -qxF "dump $b"; then
     reasons="$reasons [$b: el manifiesto ${man##*/} no es valido o es de otro volcado]"; continue
+  fi
+  # el manifiesto debe ser de ESTA base y haberse creado hace menos de 1 hora (la fecha de la copia,
+  # no solo el mtime del volcado, que un cp o un touch cambian)
+  mdb="$(tr -d '\r' < "$man" | sed -n 's/^database //p' | head -1)"
+  if [ "$mdb" != "$curdb" ]; then
+    reasons="$reasons [$b: el manifiesto es de la base ${mdb:-?}, no de $curdb]"; continue
+  fi
+  mcr="$(tr -d '\r' < "$man" | sed -n 's/^created //p' | head -1)"
+  mce="$(date -u -d "$mcr" +%s 2>/dev/null)"
+  if ! [[ "$mcr" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || [ -z "$mce" ] \
+     || [ $((now - mce)) -lt -60 ] || [ $((now - mce)) -ge "$MAX_AGE" ]; then
+    reasons="$reasons [$b: la fecha de creacion del manifiesto ('${mcr:-?}') no es de la ultima hora]"; continue
   fi
   if [ ! -f "$ver" ]; then
     reasons="$reasons [$b: falta ${ver##*/}: haga make restore-test (solo un RESTORE OK lo escribe)]"; continue

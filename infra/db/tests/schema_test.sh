@@ -444,21 +444,31 @@ else
   # nombre cdda-*.dump, < 1 h, manifiesto y .verified que coinciden (Task 4b). Cada caso negativo
   # se anade ANTES del valido.
   pgdmp() { printf 'PGDMP\001\016\000\004\010' > "$1"; }   # cabecera de pg_dump -Fc + unos bytes
+  # vmanifest/vsign <x.dump>: manifiesto VALIDO para la base de la guarda ($SCR, creado ahora) y
+  # .verified con el sha256 del volcado y del manifiesto (lo que escribe restore-test con RESTORE OK).
+  # Cada fixture negativa lleva un conjunto valido: solo la regla que nombra (cabecera, vacio, fecha,
+  # nombre) puede rechazarla.
+  vmanifest() { printf '%s\n' '# cdda-backup-manifest v1' "dump ${1##*/}" "database $SCR" "created $(date -u +%Y-%m-%dT%H:%M:%SZ)" end > "${1%.dump}.manifest"; }
+  vsign() {
+    local b="${1##*/}" m="${1%.dump}.manifest"
+    printf '%s  %s\n%s  %s\n' "$(sha256sum < "$1" | cut -c1-64)" "$b" "$(sha256sum < "$m" | cut -c1-64)" "${m##*/}" > "$1.verified"
+  }
+  vset() { vmanifest "$1"; vsign "$1"; }
   guard_case guard_refuses_force_no_backups      1 "$SCR" yes   "$TB"
   guard_case guard_refuses_force_missing_dir     1 "$SCR" yes   "$TB/no-existe"
-  printf 'x' > "$TMPB/cdda-onebyte.dump"
+  printf 'x' > "$TMPB/cdda-onebyte.dump"; vset "$TMPB/cdda-onebyte.dump"
   guard_case guard_refuses_force_one_byte_file   1 "$SCR" yes   "$TB"
-  printf 'hola, esto no es un volcado de pg_dump\n' > "$TMPB/cdda-junk.dump"
+  printf 'hola, esto no es un volcado de pg_dump\n' > "$TMPB/cdda-junk.dump"; vset "$TMPB/cdda-junk.dump"
   guard_case guard_refuses_force_arbitrary_bytes 1 "$SCR" yes   "$TB"
-  printf 'PGDM' > "$TMPB/cdda-short.dump"
+  printf 'PGDM' > "$TMPB/cdda-short.dump"; vset "$TMPB/cdda-short.dump"
   guard_case guard_refuses_force_truncated_header 1 "$SCR" yes  "$TB"
-  : > "$TMPB/cdda-empty.dump"
+  : > "$TMPB/cdda-empty.dump"; vset "$TMPB/cdda-empty.dump"
   guard_case guard_refuses_force_empty_backup    1 "$SCR" yes   "$TB"
-  pgdmp "$TMPB/cdda-old.dump"; touch -d '2 hours ago' "$TMPB/cdda-old.dump"
+  pgdmp "$TMPB/cdda-old.dump"; vset "$TMPB/cdda-old.dump"; touch -d '2 hours ago' "$TMPB/cdda-old.dump"
   guard_case guard_refuses_force_old_pgdmp       1 "$SCR" yes   "$TB"
-  pgdmp "$TMPB/cdda-future.dump"; touch -d '2 hours' "$TMPB/cdda-future.dump"
+  pgdmp "$TMPB/cdda-future.dump"; vset "$TMPB/cdda-future.dump"; touch -d '2 hours' "$TMPB/cdda-future.dump"
   guard_case guard_refuses_force_future_pgdmp    1 "$SCR" yes   "$TB"
-  pgdmp "$TMPB/cdda-x.sql"; pgdmp "$TMPB/x-cdda.dump"
+  pgdmp "$TMPB/cdda-x.sql"; pgdmp "$TMPB/x-cdda.dump"; vset "$TMPB/x-cdda.dump"
   guard_case guard_refuses_force_wrong_name      1 "$SCR" yes   "$TB"
   # directorio de volcados: solo rutas relativas dentro de infra/
   guard_case guard_refuses_backup_dir_absolute   1 "$SCR" yes   "$TMPB"
@@ -469,9 +479,9 @@ else
   # sha256 del volcado y del manifiesto (lo escribe restore-test con RESTORE OK; aqui, a mano)
   pgdmp "$TMPB/cdda-x.dump"
   guard_case guard_refuses_force_pgdmp_without_manifest 1 "$SCR" yes "$TB"
-  printf '# cdda-backup-manifest v1\ndump cdda-x.dump\nend\n' > "$TMPB/cdda-x.manifest"
+  vmanifest "$TMPB/cdda-x.dump"
   guard_case guard_refuses_force_pgdmp_without_verified 1 "$SCR" yes "$TB"
-  printf '%s  %s\n%s  %s\n' "$(sha256sum < "$TMPB/cdda-x.dump" | cut -c1-64)" cdda-x.dump "$(sha256sum < "$TMPB/cdda-x.manifest" | cut -c1-64)" cdda-x.manifest > "$TMPB/cdda-x.dump.verified"
+  vsign "$TMPB/cdda-x.dump"
   guard_case guard_force_fresh_pgdmp_proceeds    0 "$SCR" yes   "$TB"
   guard_case guard_refuses_backup_without_force  1 "$SCR" ""    "$TB"
   guard_case guard_refuses_force_YES             1 "$SCR" YES   "$TB"

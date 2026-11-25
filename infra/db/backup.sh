@@ -2,7 +2,11 @@
 # Copias de seguridad de PostgreSQL (I3, Tasks 4 y 4b). Lo llaman "make backup" y "make restore-test"
 # (el make de MSYS2 no pasa variables de entorno a las recetas: todo llega como argumento).
 #
-#   bash db/backup.sh backup       [base] [dir] [keep]   pg_dump -Fc + manifiesto + rotacion
+#   bash db/backup.sh backup       [base] [dir] [keep] [espera_bloqueos_ms]
+#                                                         pg_dump -Fc + manifiesto + rotacion; la espera
+#                                                         maxima de bloqueos (1000-600000, por defecto
+#                                                         60000) acota pg_dump y la sesion (las pruebas
+#                                                         usan una corta)
 #   bash db/backup.sh rotate       [dir] [keep]          solo la rotacion
 #   bash db/backup.sh restore-test [base] [dir] [archivo] restaura en una base temporal y compara
 #                                                         con el MANIFIESTO del volcado
@@ -61,7 +65,7 @@ ORPHAN_COMP_AGE=120      # companeros sin volcado: se borran con mas de 2 min
 ROLES_HINT="Si el volcado se restaura en OTRO cluster, los roles cdda_gateway y cdda_engine deben existir antes (make roles) o hay que restaurar con pg_restore --no-acl (sin permisos; luego make roles)."
 
 usage() {
-  echo "uso: backup.sh backup [base] [dir] [keep] | rotate [dir] [keep] | restore-test [base] [dir] [archivo]" >&2
+  echo "uso: backup.sh backup [base] [dir] [keep] [espera_bloqueos_ms] | rotate [dir] [keep] | restore-test [base] [dir] [archivo]" >&2
   exit 2
 }
 bad() { echo "ERROR: $1" >&2; echo "No se ha tocado nada." >&2; exit 2; }
@@ -111,7 +115,7 @@ list_dumps() {
 }
 
 # --- limpieza unica (trap EXIT; tambien en fallo e INT/TERM) ---------------------------------------
-TMP=""; TMPM=""; TMPV=""; FINALM_UNDO=""; RDB=""; QERRF=""; SW=""; SR=""; SESS_PID=""
+TMP=""; TMPM=""; TMPV=""; FINALM_UNDO=""; FINAL_DUMP=""; RDB=""; QERRF=""; SW=""; SR=""; SESS_PID=""
 on_exit() {
   local rc=$?
   trap - EXIT
@@ -119,8 +123,9 @@ on_exit() {
   [ -n "$TMP" ] && rm -f -- "$TMP"
   [ -n "$TMPM" ] && rm -f -- "$TMPM"
   [ -n "$TMPV" ] && rm -f -- "$TMPV"
-  # manifiesto publicado cuyo volcado no llego a publicarse: fuera (nunca un companero huerfano)
-  [ -n "$FINALM_UNDO" ] && rm -f -- "$FINALM_UNDO"
+  # manifiesto publicado cuyo volcado no llego a publicarse: fuera (nunca un companero huerfano). Si
+  # la senal llega justo despues de publicar el volcado, el manifiesto se queda (es de ese volcado)
+  if [ -n "$FINALM_UNDO" ] && [ ! -e "$FINAL_DUMP" ]; then rm -f -- "$FINALM_UNDO"; fi
   if [ -n "$RDB" ]; then
     qv postgres "drop database if exists $RDB with (force)"
     qv postgres "select count(*) from pg_database where datname = '$RDB'"
@@ -170,6 +175,11 @@ sess_run() {  # <sql>: resultado en $R (sin \r); codigo 1 si psql fallo, termino
   while IFS= read -r -t "$SESSION_TIMEOUT" l <&"$SR"; do
     l="${l%$'\r'}"
     if [ "$l" = "@@CDDA_FIN@@" ]; then R="${out%$'\n'}"; return 0; fi
+    # con exito, los avisos del servidor (stderr unido a stdout) no son datos: a stderr y fuera de R;
+    # un ERROR hace salir a psql (ON_ERROR_STOP) y no llega al centinela
+    case "$l" in
+      WARNING:*|NOTICE:*|INFO:*|DETAIL:*|HINT:*|CONTEXT:*) printf 'psql: %s\n' "$l" >&2; continue ;;
+    esac
     out+="$l"$'\n'
   done
   R="${out%$'\n'}"
@@ -262,7 +272,7 @@ warn_orphan_temps() {  # <dir>
 }
 
 do_rotate() {  # <dir> <keep> [volcado protegido: la copia recien creada]
-  local dir="$1" keep="$2" protect="${3-}" b i=0 del=0 total slots c f d age
+  local dir="$1" keep="$2" protect="${3-}" b i=0 del=0 total slots c f d age vprotect=""
   local -a files
   mapfile -t files < <(list_dumps "$dir")
   total=${#files[@]}
@@ -270,10 +280,16 @@ do_rotate() {  # <dir> <keep> [volcado protegido: la copia recien creada]
   # la copia recien creada ocupa una plaza y NUNCA se borra (aunque otras tengan marcas posteriores:
   # reloj atrasado o copias traidas de otro equipo)
   if [ -n "$protect" ] && [ -f "$dir/$protect" ]; then slots=$((keep - 1)); fi
+  # la copia VERIFICADA (con .dump.verified) mas reciente tampoco sale nunca: es la unica que abre la
+  # guarda de migrate-down. Dentro de las BACKUP_KEEP ocupa su plaza; fuera, se conserva de mas.
+  for b in "${files[@]}"; do
+    if [ -f "$dir/$b.verified" ] && [ ! -L "$dir/$b.verified" ]; then vprotect="$b"; break; fi
+  done
   for b in "${files[@]}"; do
     [ "$b" = "$protect" ] && continue
     i=$((i + 1))
     [ "$i" -le "$slots" ] && continue
+    if [ "$b" = "$vprotect" ]; then echo "rotacion: se conserva $dir/$b (la copia verificada mas reciente)"; continue; fi
     if rm -f -- "$dir/$b"; then echo "rotacion: borrado $dir/$b"; del=$((del + 1))
     else die "rotacion: no se pudo borrar $dir/$b"; fi
     for c in "$dir/${b%.dump}.manifest" "$dir/$b.verified"; do
@@ -299,8 +315,8 @@ do_rotate() {  # <dir> <keep> [volcado protegido: la copia recien creada]
   echo "OK rotacion: $((total - del)) de $total volcados cdda-AAAAMMDDTHHMMSSZ.dump conservados en $dir (BACKUP_KEEP=$keep; cada uno con su .manifest y .dump.verified); ningun otro archivo se toca"
 }
 
-do_backup() {  # <base> <dir> <keep>
-  local db="$1" dir="$2" keep="$3" ts final finalm rc size snap sha t lo hi s v1 c1 v2 c2 created nseq
+do_backup() {  # <base> <dir> <keep> <espera maxima de bloqueos, ms>
+  local db="$1" dir="$2" keep="$3" lockms="$4" ts final finalm rc size snap sha t lo hi s v1 c1 v2 c2 created nseq
   umask 077                                   # antes de crear el directorio (700) y los archivos
   mkdir -p -- "$dir" || die "no se pudo crear el directorio $dir"
   warn_orphan_temps "$dir"
@@ -316,6 +332,8 @@ do_backup() {  # <base> <dir> <keep>
   # 1. sesion abierta: instantanea exportada y manifiesto calculado DENTRO de ella
   open_session "$db"
   sess_run "begin isolation level repeatable read read only;" || bdie "no se pudo abrir la sesion psql con la base $db (${R%%$'\n'*})"
+  # espera de bloqueos ACOTADA tambien en la sesion: un DDL ya en curso no la deja colgada
+  sess_run "set local lock_timeout = '${lockms}ms';" || bdie "no se pudo fijar lock_timeout (${R%%$'\n'*})"
   sess_run "select pg_export_snapshot();" || bdie "no se pudo exportar la instantanea (${R%%$'\n'*})"
   snap="$R"
   [[ "$snap" =~ ^[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+$ ]] || bdie "identificador de instantanea inesperado"
@@ -327,10 +345,15 @@ do_backup() {  # <base> <dir> <keep>
   lo="$SEQS"
 
   # 2. pg_dump en formato personalizado con ESA instantanea, mientras la sesion sigue abierta; la
-  #    salida binaria llega por stdout al temporal del host (los descriptores de la sesion no se heredan)
-  "${COMPOSE[@]}" exec -T postgres sh -c 'exec pg_dump -Fc --snapshot="$2" -U "$POSTGRES_USER" -d "$1"' _ "$db" "$snap" > "$TMP" {SW}>&- {SR}<&-
+  #    salida binaria llega por stdout al temporal del host (los descriptores de la sesion no se heredan).
+  #    --lock-wait-timeout: la sesion de la instantanea conserva sus ACCESS SHARE hasta el COMMIT; un DDL
+  #    (ACCESS EXCLUSIVE) que llegue antes que pg_dump espera a la sesion, pg_dump espera tras el DDL y la
+  #    sesion espera a este script: PostgreSQL no lo ve como interbloqueo. Con la espera acotada pg_dump
+  #    falla, el trap cierra la sesion (ROLLBACK) y el DDL sigue; sin ella todo quedaria colgado (y las
+  #    consultas del gateway/motor, encoladas tras el DDL).
+  "${COMPOSE[@]}" exec -T postgres sh -c 'exec pg_dump -Fc --snapshot="$2" --lock-wait-timeout="$3" -U "$POSTGRES_USER" -d "$1"' _ "$db" "$snap" "$lockms" > "$TMP" {SW}>&- {SR}<&-
   rc=$?
-  [ "$rc" -eq 0 ] || bdie "pg_dump fallo (codigo $rc) con la base $db"
+  [ "$rc" -eq 0 ] || bdie "pg_dump fallo (codigo $rc) con la base $db (si un DDL esperaba un bloqueo, pg_dump se rinde a los $lockms ms; repita la copia)"
   is_pgdmp "$TMP" || bdie "el volcado de $db esta vacio o no empieza por la cabecera PGDMP de pg_dump -Fc"
 
   # 3. secuencias otra vez (cota superior: pg_dump las leyo entre las dos lecturas) y fin
@@ -362,7 +385,7 @@ do_backup() {  # <base> <dir> <keep>
   #    nada; si el temporal sigue ahi, otra copia simultanea publico ese nombre antes
   mv -n -- "$TMPM" "$finalm" 2>/dev/null
   [ ! -e "$TMPM" ] && [ -f "$finalm" ] || bdie "no se pudo publicar $finalm (otra copia en el mismo segundo?)"
-  TMPM=""; FINALM_UNDO="$finalm"
+  TMPM=""; FINAL_DUMP="$final"; FINALM_UNDO="$finalm"
   mv -n -- "$TMP" "$final" 2>/dev/null
   [ ! -e "$TMP" ] && [ -f "$final" ] || bdie "no se pudo publicar $final (otra copia en el mismo segundo?)"
   TMP=""; FINALM_UNDO=""
@@ -427,13 +450,16 @@ do_restore_test() {  # <base> <dir> <archivo|"">
     f="$dir/$f"
   fi
   [ -f "$f" ] || die "no existe el volcado $f"
-  is_pgdmp "$f" || die "$f esta vacio o no empieza por la cabecera PGDMP de pg_dump -Fc: no es un volcado restaurable."
   m="${f%.dump}.manifest"
   v="$f.verified"
-  [ -f "$m" ] || die "falta el manifiesto $m: restore-test compara contra el manifiesto que escribe make backup en la misma instantanea que el volcado (los volcados anteriores a la Task 4b no lo tienen: haga make backup de nuevo)."
-  load_manifest "$m" "${f##*/}" "$db"
-  # una verificacion anterior deja de valer: solo el resultado de ESTA ejecucion cuenta
+  # una verificacion anterior deja de valer NADA MAS EMPEZAR: solo el resultado de ESTA ejecucion
+  # cuenta (tambien si falla enseguida por cabecera o manifiesto)
   if [ -e "$v" ]; then rm -f -- "$v" || die "no se pudo borrar la verificacion anterior $v"; echo "INFO verificacion anterior $v anulada (se reescribe solo si esta termina en RESTORE OK)"; fi
+  is_pgdmp "$f" || die "$f esta vacio o no empieza por la cabecera PGDMP de pg_dump -Fc: no es un volcado restaurable."
+  [ -f "$m" ] || die "falta el manifiesto $m: restore-test compara contra el manifiesto que escribe make backup en la misma instantanea que el volcado (los volcados anteriores a la Task 4b no lo tienen: haga make backup de nuevo)."
+  # sha256 del manifiesto ANTES de cargarlo: el .verified final certifica exactamente lo comparado
+  shm="$(sha256_of "$m")" || die "no se pudo calcular el sha256 de $m (sha256sum u openssl en el anfitrion)."
+  load_manifest "$m" "${f##*/}" "$db"
   sha1="$(sha256_of "$f")" || die "no se pudo calcular el sha256 de $f (sha256sum u openssl en el anfitrion)."
   [ "$sha1" = "${EXP[dump_sha256]}" ] || die "el sha256 de $f no coincide con el de su manifiesto: el volcado cambio o se trunco despues de la copia (o el manifiesto es de otro volcado). No se restaura."
   qv postgres "select 1" && [ "$QV" = "1" ] || die "no se pudo conectar como propietario (pila parada?): ${QE:-sin detalle}"
@@ -504,7 +530,9 @@ do_restore_test() {  # <base> <dir> <archivo|"">
       echo "DIFERENCIA permisos: ACL o has_table_privilege distintos (manifiesto ${EXP[privs]-} / restaurada ${ACT[privs]-})"; diffs=$((diffs + 1))
     fi
   else
-    echo "AVISO: los roles cdda_gateway/cdda_engine no existen en el cluster de la copia o en este (manifiesto roles=${EXP[roles]}, aqui roles=${ACT[roles]-}): no se comprueban los permisos. $ROLES_HINT"
+    # sin los dos roles en ambos lados no se pueden comprobar los permisos: no se certifica la copia
+    echo "DIFERENCIA permisos: los roles cdda_gateway/cdda_engine no existen en el cluster de la copia o en este (manifiesto roles=${EXP[roles]}, aqui roles=${ACT[roles]-}): no se pueden comprobar los permisos. $ROLES_HINT"
+    diffs=$((diffs + 1))
   fi
 
   # --- secuencias: el valor restaurado dentro del intervalo [antes, despues] de pg_dump --------------
@@ -529,7 +557,7 @@ do_restore_test() {  # <base> <dir> <archivo|"">
   fi
   # --- verificacion para la guarda de migrate-down: sha256 del volcado y del manifiesto ---------------
   sha2="$(sha256_of "$f")" && [ "$sha2" = "$sha1" ] || die "$f cambio durante restore-test: no se escribe ${v##*/}."
-  shm="$(sha256_of "$m")" || die "no se pudo calcular el sha256 de $m"
+  sha2="$(sha256_of "$m")" && [ "$sha2" = "$shm" ] || die "$m cambio durante restore-test: no se escribe ${v##*/}."
   TMPV="$(dirname -- "$v")/.${v##*/}.tmp-$$"
   printf '%s  %s\n%s  %s\n' "$sha1" "${f##*/}" "$shm" "${m##*/}" > "$TMPV" && chmod 600 "$TMPV" && mv -f -- "$TMPV" "$v" \
     || die "no se pudo escribir $v"
@@ -541,9 +569,12 @@ do_restore_test() {  # <base> <dir> <archivo|"">
 mode="${1-}"; [ $# -gt 0 ] && shift
 case "$mode" in
   backup)
-    db="${1:-cdda}"; dir="${2:-backups}"; keep="${3:-7}"
+    db="${1:-cdda}"; dir="${2:-backups}"; keep="${3:-7}"; lockms="${4:-60000}"
     check_db "$db"; check_dir "$dir"; check_keep "$keep"
-    do_backup "$db" "$dir" "$keep" ;;
+    if ! [[ "$lockms" =~ ^[1-9][0-9]{3,5}$ ]] || [ "$lockms" -gt 600000 ]; then
+      bad "espera de bloqueos no valida: entero de 1000 a 600000 ms (por defecto 60000)."
+    fi
+    do_backup "$db" "$dir" "$keep" "$lockms" ;;
   rotate)
     dir="${1:-backups}"; keep="${2:-7}"
     check_dir "$dir"; check_keep "$keep"
