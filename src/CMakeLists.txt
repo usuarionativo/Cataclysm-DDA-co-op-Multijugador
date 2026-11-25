@@ -60,7 +60,11 @@ set(SERVER_DB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/server_persistence_selftest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/net_ticket_client.cpp)
 
-list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP})
+# Headless test client of the ticket handshake (I3, Task 11): its own target,
+# never part of the engine object library.
+set(PROBE_MAIN_CPP ${CMAKE_CURRENT_SOURCE_DIR}/probe_main.cpp)
+
+list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${MAIN_CPP} ${MESSAGES_CPP} ${SERVER_MAIN_CPP} ${PROBE_MAIN_CPP})
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${NET_SOURCES})
 list(REMOVE_ITEM CATACLYSM_DDA_SOURCES ${SERVER_DB_SOURCES})
 
@@ -426,7 +430,23 @@ if (NET)
         install(TARGETS cataclysm-server RUNTIME)
     endif ()
 
-    message(STATUS "Co-op networking: ENABLED — building cataclysm-server")
+    # cataclysm-probe (I3, Task 11): ticket-handshake test client. No engine
+    # objects, no SDL, no libpq/OpenSSL: only ENet, the ticket client and the
+    # wire headers (net_protocol*.h). Built with NET=ON whatever DB is.
+    add_executable(cataclysm-probe
+        ${PROBE_MAIN_CPP}
+        ${CMAKE_CURRENT_SOURCE_DIR}/net_ticket_client.cpp)
+    target_include_directories(cataclysm-probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(cataclysm-probe PRIVATE cxx_std_17)
+    target_link_libraries(cataclysm-probe PRIVATE enet)
+    if (CMAKE_THREAD_LIBS_INIT)
+        target_link_libraries(cataclysm-probe PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+    endif ()
+    if (WIN32)
+        target_link_libraries(cataclysm-probe PRIVATE ws2_32 winmm)
+    endif ()
+
+    message(STATUS "Co-op networking: ENABLED — building cataclysm-server and cataclysm-probe")
 endif ()
 
 if (MINGW AND NOT RELEASE)
