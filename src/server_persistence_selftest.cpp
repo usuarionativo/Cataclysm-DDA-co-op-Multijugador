@@ -740,8 +740,8 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
         return ps_fail( c, 0, "faltan DATABASE_URL, TICKET_SECRET (>= 32), PERSTEST_WORLD_ID, "
                         "PERSTEST_WORLD_SLUG o PERSTEST_TOKEN (usar infra/engine-persistence.sh)" );
     }
-    if( c.accounts.size() < 12 ) {
-        return ps_fail( c, 0, "PERSTEST_ACCOUNT_IDS debe traer 12 cuentas" );
+    if( c.accounts.size() < 13 ) {
+        return ps_fail( c, 0, "PERSTEST_ACCOUNT_IDS debe traer 13 cuentas" );
     }
     for( const std::string &a : c.accounts ) {
         if( !server_characters::is_canonical_uuid( a ) ) {
@@ -773,7 +773,7 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
 #endif
     std::error_code ec;
     std::filesystem::create_directories( c.user_dir, ec );
-    ps_ok( 0, "cdda_test como cdda_engine (no superusuario), 12 cuentas, mundo " + c.world_slug +
+    ps_ok( 0, "cdda_test como cdda_engine (no superusuario), 13 cuentas, mundo " + c.world_slug +
            ", puerto UDP " + std::to_string( c.port ) + ", user-dir " + c.user_dir );
 
     const std::string &acc_a = c.accounts[0];
@@ -1666,6 +1666,97 @@ int run_persistence_selftest( const std::string &user_dir, const std::string &se
                    dead.version ) + ", died_at puesto) sin escrituras posteriores; la siguiente admisión crea "
                "un personaje NUEVO (" + fresh.id + ")" );
         c.disconnect( c4 );
+    }
+
+    // ---- Step 17b: two admissions of one account applied in the SAME tick
+    // (the tick was busy): the replaced one builds nothing.
+    watchdog.arm( 17, 120 );
+    {
+        const std::string &acc_s = c.accounts[12];
+        c.pump_all( 3000 ); // step 17's last departure first: stable baseline
+        reply g0;
+        if( !c.command( cd, "gate_stats", g0 ) || !g0.ok ) {
+            return ps_fail( c, 17, "17b gate_stats: " + g0.raw );
+        }
+        const long long base_enqueued = g0.num( "enqueued" );
+        const long long base_avatars = g0.num( "avatars" );
+        reply h;
+        if( !c.command( cd, "hold_admissions 20", h ) || !h.ok ) {
+            return ps_fail( c, 17, "17b hold_admissions: " + h.raw );
+        }
+        client p1;
+        client p2;
+        client *const probes[2] = { &p1, &p2 };
+        for( int n = 0; n < 2; ++n ) {
+            client &p = *probes[n];
+            p.net = std::make_unique<NetTicketClient>();
+            p.account = acc_s;
+            if( !p.net->open( "127.0.0.1", c.port, 10000, err ) ||
+                !p.net->send_ticket( c.ticket_for( acc_s ) ) ) {
+                return ps_fail( c, 17, "17b sonda " + std::to_string( n + 1 ) + ": " + err );
+            }
+            c.live.push_back( &p );
+            // The worker finished this request before the next one is sent:
+            // both results wait, in order, for the same tick.
+            const long long end = ps_now_ms() + 10000;
+            for( ;; ) {
+                reply gs;
+                if( c.command( cd, "gate_stats", gs ) && gs.ok &&
+                    gs.num( "enqueued" ) >= base_enqueued + n + 1 && gs.num( "queued" ) == 0 &&
+                    gs.num( "in_flight" ) == 0 ) {
+                    break;
+                }
+                if( ps_now_ms() > end ) {
+                    return ps_fail( c, 17, "17b: el trabajador no terminó la sonda: " + gs.raw );
+                }
+                c.pump_all( 100 );
+            }
+        }
+        if( !c.command( cd, "hold_admissions 0", h ) || !h.ok ) {
+            return ps_fail( c, 17, "17b liberar: " + h.raw );
+        }
+        bool got = false;
+        // p1 may see its accepted ack first: wait_denied returns the refusal.
+        const NetReject old_code = c.wait_denied( p1, 15000, got );
+        if( !got || old_code != NetReject::replaced ) {
+            return ps_fail( c, 17, "17b: la sonda vieja no recibió 'replaced'" );
+        }
+        c.pump_all( 3000 );
+        const db_row row_s = c.alive_row( acc_s );
+        reply g1;
+        c.command( cd, "gate_stats", g1 );
+        reply st2;
+        if( !c.command( p2, "status", st2 ) || !st2.ok ) {
+            return ps_fail( c, 17, "17b: la conexión MÁS NUEVA no está jugando: " + st2.raw +
+                            " (avatares " + std::to_string( base_avatars ) + " -> " + g1.get( "avatars" ) + ")" );
+        }
+        if( !g1.ok || g1.num( "avatars" ) != base_avatars + 1 || st2.get( "uuid" ) != row_s.id ) {
+            return ps_fail( c, 17, "17b: se esperaba exactamente un avatar de la cuenta (" + std::to_string(
+                                base_avatars ) + " + 1): " + g1.raw + " " + st2.raw );
+        }
+        c.disconnect( p1 );
+        c.disconnect( p2 );
+        c.pump_all( 3000 );
+        client p3;
+        if( !c.connect( p3, acc_s, ack, err ) || ack.accepted != 1 ) {
+            return ps_fail( c, 17, "17b: reconexión: " + err );
+        }
+        c.pump_all( 2000 );
+        reply st3;
+        reply g2;
+        c.command( cd, "gate_stats", g2 );
+        if( !c.command( p3, "status", st3 ) || !st3.ok || st3.get( "uuid" ) != row_s.id ||
+            g2.num( "avatars" ) != base_avatars + 1 ||
+            c.child_logged_reason( row_s.id, "already_in_game" ) ) {
+            return ps_fail( c, 17, "17b: la reconexión posterior no quedó jugando: " + st3.raw + " " + g2.raw );
+        }
+        if( c.child->log_text().find( "admisión obsoleta" ) == std::string::npos ) {
+            return ps_fail( c, 17, "17b: las dos admisiones no llegaron en el mismo tick" );
+        }
+        ps_ok( 17, "(17b) dos admisiones de la misma cuenta en un solo tick: la reemplazada no construye "
+               "nada, queda exactamente un avatar (el de la conexión más nueva) y la reconexión posterior "
+               "entra" );
+        c.disconnect( p3 );
     }
 
     // ---- Step 18: graceful stop saves everyone and loses nothing.

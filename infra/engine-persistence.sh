@@ -15,7 +15,7 @@
 #
 # Como PROPIETARIO (psql dentro del contenedor cdda-infra-postgres-1 por su socket local; ninguna
 # credencial sale del contenedor):
-#   1. crea 12 cuentas desechables perstest_<hex>_<n> (hash invalido: no pueden iniciar sesion),
+#   1. crea 13 cuentas desechables perstest_<hex>_<n> (hash invalido: no pueden iniciar sesion),
 #   2. lee el id de valle-muerto en cdda_test y su world_clock.current_turn,
 #   3. genera un TICKET_SECRET de PRUEBA nuevo para esta ejecucion (64 hex de /dev/urandom; nunca el
 #      de infra/.env, nunca en la linea de comandos: solo en el entorno del hijo) y un --user-dir
@@ -37,7 +37,7 @@ DB=cdda_test
 WORLD_SLUG=valle-muerto
 SERVER="build-client/src/cataclysm-server.exe"
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-N_ACCOUNTS=12
+N_ACCOUNTS=13
 
 say() { echo "[engine-persistence] $*"; }
 die() { echo "[engine-persistence] ERROR: $*" >&2; exit 2; }

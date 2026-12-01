@@ -536,6 +536,9 @@ struct runtime::impl {
     std::set<std::string> to_forget;
     uint64_t saves_failed = 0;
     std::shared_ptr<std::atomic<bool>> db_down = std::make_shared<std::atomic<bool>>( false );
+    // TEST HOOK "hold_admissions": pump() leaves the gate's tick() alone until
+    // then (default: the past, i.e. inert; only handle_test() moves it).
+    steady::time_point hold_admissions_until{};
     int steps_since_batch = 0;
     steady::time_point last_purge = steady::now();
     bool started = false;
@@ -788,6 +791,16 @@ struct runtime::impl {
         const server_characters::stored_character &row = e.result.character;
         const uint32_t cid = e.client_id;
         const std::string &account = e.account;
+        // One tick() can hand over several results of an account: a later one
+        // replaced this connection in the same batch. It is already closing
+        // (no `disconnected` will follow), so nothing may be built for it: no
+        // avatar, session or writer entry, and its handoff stays for the
+        // newer connection.
+        if( !gate->is_admitted( cid ) ) {
+            plog( "admisión obsoleta ignorada: cliente " + std::to_string( cid ) + " personaje " + row.id +
+                  " ya no está admitido (reemplazado en el mismo tick)" );
+            return;
+        }
         if( deaths.count( row.id ) != 0 ) {
             deny( cid, account, row.id, "death_pending", "su muerte aún no está escrita" );
             return;
@@ -1199,6 +1212,19 @@ struct runtime::impl {
             purge( true );
             return "ok remaining_for=" + std::to_string( handoffs.size() );
         }
+        if( cmd == "hold_admissions" || cmd == "gate_stats" ) {
+            // Stalls the application of admission results (the network keeps
+            // being served), so several finished admissions reach one tick.
+            // Seconds, 0 releases; it expires by itself after at most 20 s.
+            if( cmd == "hold_admissions" ) {
+                hold_admissions_until = steady::now() + std::chrono::seconds(
+                                            std::clamp( std::atoi( arg.c_str() ), 0, 20 ) );
+            }
+            const server_admission::gate_stats gs = gate->stats();
+            return "ok enqueued=" + std::to_string( gs.enqueued ) + " queued=" + std::to_string( gs.queued ) +
+                   " in_flight=" + ( gs.in_flight ? "1" : "0" ) + " avatars=" + std::to_string(
+                       g->all_avatars().size() );
+        }
         if( cmd == "force_conflict" ) {
             // As if the writer had reported a version conflict for `arg`.
             on_conflict( arg, "save(test)" );
@@ -1490,7 +1516,9 @@ void runtime::pump()
         return;
     }
     try {
-        p.process_events( p.gate->tick() );
+        if( steady::now() >= p.hold_admissions_until ) {
+            p.process_events( p.gate->tick() );
+        }
         p.handle_writer_events();
         for( const row_reader::result &r : p.reader.poll() ) {
             p.on_read( r );
