@@ -654,8 +654,9 @@ bool db_writer::prepare_session( std::unique_ptr<server_db> &db, std::string &co
             return false;
         }
         db->set_reconnect_interval( opt_.retry_min );
-        // Not needed any more (PQreset reuses libpq's own copy). Best effort:
-        // other copies (the caller's, libpq's) are out of reach.
+        // Not needed any more (server_db keeps its own copy to reconnect).
+        // Best effort: other copies (the caller's, server_db's, libpq's) are
+        // out of reach.
         std::fill( conninfo.begin(), conninfo.end(), '\0' );
         conninfo.clear();
         conninfo.shrink_to_fit();

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Recorrido de extremo a extremo del MOTOR con base de datos (fase I3, Task 11):
 #   make -C infra e2e-engine          (aceptacion: 1 arranque del motor, ~5 min)
-#   make -C infra e2e-engine-faults   (aceptacion + pruebas de fallo reales: 2 arranques, ~12 min)
+#   make -C infra e2e-engine-faults   (aceptacion + pruebas de fallo reales: 3 arranques, ~16 min)
 #   bash infra/e2e/e2e-engine.sh [--faults] [--keep-logs]
 #
 # Requisitos: la pila cdda-infra arriba y migrada (make up; make migrate), curl y docker en el PATH,
@@ -25,7 +25,9 @@
 #     (latido bd=caida), al volver se escriben los guardados en cola (saved_at avanza); se MIDEN los
 #     tiempos reales; despues kill -9 del motor con un jugador conectado, retirada del cerrojo
 #     obsoleto, rearranque y reconexion: se restaura el estado (mismo personaje, posicion y version
-#     de la fila).
+#     de la fila). Con el plazo de consulta del cliente (I4) el congelado DEBE detectarse (aviso o
+#     bd=caida en <= intervalo + 8 + 10 + 5 s) y recuperarse al descongelar; al final, parada
+#     ordenada con postgres CONGELADO (debe salir en <= 60 s) y tercer arranque para la parada sana.
 #
 # NUNCA usa --persistence-test-hooks ni PERSTEST_ALLOW_HOOKS (ganchos de prueba de la Task 10).
 #
@@ -46,7 +48,7 @@
 #
 # PRESUPUESTO DE PETICIONES AL GATEWAY (60/min compartidas por la IP de la pasarela de Docker; login
 # 5/min por (IP, usuario)): aceptacion = 1 healthz + 2 register + 2 login + 4 join = 9;
-# --faults suma 3 join (+1 si la primera admision tras volver postgres da unavailable) = 12-13. Cada usuario hace UN login. Antes de empezar se lee el contador global
+# --faults suma 4 join (+1 por cada primera admision que de unavailable tras volver postgres o tras rearrancar) = 13-15. Cada usuario hace UN login. Antes de empezar se lee el contador global
 # en Redis (sin gastar peticiones) y si no cabe se espera UNA vez a la ventana siguiente.
 # La salud del gateway tras volver postgres se mira con docker inspect (no gasta peticiones).
 #
@@ -590,26 +592,43 @@ if [ "$FAULTS" = "1" ]; then
   hb_turn() { last_match "$ENGINE_LOG" "$1" '^\[server\] turn=' | sed -n 's/^\[server\] turn=\([0-9]*\).*/\1/p'; }
 
   # 3.1 postgres CONGELADO (docker compose pause): sin RST/FIN, el par TCP del anfitrion es el
-  #     proxy de puertos de Docker Desktop. Se mide si el escritor lo detecta (keepalive) y el tick.
+  #     proxy de puertos de Docker Desktop (en I3 el escritor NO lo detectaba). Con el plazo de
+  #     consulta del cliente (I4, Task 3: 8 s) el escritor DEBE detectarlo: su siguiente escritura
+  #     (reloj/lote cada $SAVE_INT turnos) vence a los 8 s -> aviso "base de datos no disponible" y
+  #     latido bd=caida (cada 10 s). Cota: $SAVE_INT + 8 + 10 s + holgura de 5 s. Al descongelar los
+  #     guardados en cola se escriben (la version de A avanza) y vuelve bd=ok.
+  RP="$(row "$ACC_A")"; VP="$(field "$RP" 3)"
   mark="$(lines_of "$ENGINE_LOG")"
   t0="$(now_ms)"
   "${COMPOSE[@]}" pause postgres >/dev/null 2>&1 && PG_PAUSED=1
   [ "$PG_PAUSED" = "1" ] && ok "pg_pause (docker compose pause postgres en $(( $(now_ms) - t0 )) ms)" || abort pg_pause "no se pudo congelar postgres"
-  det=""
+  det=""; det_bound=$(( SAVE_INT + 8 + 10 + 5 ))
   if wait_for "$ENGINE_LOG" "$mark" 'bd=caida|base de datos no disponible' 45; then det="$(( ($(now_ms) - t0) / 1000 ))"; fi
-  turn_a="$(hb_turn "$mark")"
-  sleep 1
+  det_line="$(last_match "$ENGINE_LOG" "$mark" 'plazo de consulta vencido' | cut -c1-160)"
+  # El congelado dura 45 s en total (como en I3) para ver varios latidos con la BD congelada.
+  while [ $(( $(now_ms) - t0 )) -lt 45000 ]; do sleep 0.5; done
+  t_thaw="$(now_ms)"
   "${COMPOSE[@]}" unpause postgres >/dev/null 2>&1 && PG_PAUSED=0
   [ "$PG_PAUSED" = "0" ] || abort pg_unpause "no se pudo descongelar postgres"
   turns="$(last_match "$ENGINE_LOG" "$mark" '^\[server\] turn=' | sed -n 's/^\[server\] turn=\([0-9]*\).*/\1/p')"
-  if [ -n "$det" ]; then
-    MEAS_PAUSE="congelado: el motor marco la BD caida a los ~${det}s"
+  if [ -n "$det" ] && [ "$det" -le "$det_bound" ]; then
+    MEAS_PAUSE="congelado: el motor marco la BD no disponible a los ~${det}s (cota ${det_bound}s)"
+    ok "pause_detected (aviso/bd=caida a los ${det}s <= ${det_bound}s; ${det_line:-sin linea 'plazo de consulta vencido'})"
   else
-    MEAS_PAUSE="congelado 45 s: el escritor NO lo detecto (sin bd=caida ni aviso): las conexiones TCP siguen 'vivas' contra el proxy de puertos; el keepalive no acota este caso en Windows+Docker Desktop"
+    MEAS_PAUSE="congelado 45 s: NO detectado en la cota (${det:-nunca}s, cota ${det_bound}s)"
+    fail pause_detected "sin aviso ni bd=caida en ${det_bound}s con postgres congelado (detectado: ${det:-nunca})"
   fi
   hb_n="$(tail -n +"$((mark + 1))" "$ENGINE_LOG" | grep -ac '^\[server\] turn=')"
   if [ "$hb_n" -ge 3 ] && hold_alive A2; then ok "pause_tick_continues ($hb_n latidos durante el congelado, ultimo turn=${turns:-?}; A2 conectado; $MEAS_PAUSE)"
   else fail pause_tick_continues "latidos durante el congelado=$hb_n, A2 vivo=$(hold_alive A2 && echo si || echo no)"; fi
+  end=$((SECONDS + 60)); thaw_landed=""
+  while [ $SECONDS -lt $end ]; do
+    RT="$(row "$ACC_A")"
+    if [[ "$(field "$RT" 3)" =~ ^[0-9]+$ ]] && [[ "$VP" =~ ^[0-9]+$ ]] && [ "$(field "$RT" 3)" -gt "$VP" ]; then thaw_landed=1; break; fi
+    sleep 1
+  done
+  if [ -n "$thaw_landed" ]; then ok "pause_recovers (tras descongelar la version de A avanza $VP -> $(field "$RT" 3) en $(( ($(now_ms) - t_thaw) / 1000 ))s)"
+  else fail pause_recovers "la version de A no avanzo en 60 s tras descongelar ('${RT:0:120}', antes $VP)"; fi
   wait_for "$ENGINE_LOG" "$(lines_of "$ENGINE_LOG")" 'bd=ok' 40 >/dev/null; info "tras descongelar: $(last_match "$ENGINE_LOG" 0 '^\[persistence\] jugadores=' | sed 's/^\[persistence\] //')"
 
   # 3.2 ticket para la admision durante la caida: se pide JUSTO ANTES de parar (el gateway tambien
@@ -746,7 +765,66 @@ if [ "$FAULTS" = "1" ]; then
   else
     fail restored_from_row "sin 'avatar listo ... origen row' del personaje $CHR_A"
   fi
-  HOLD_FINAL=A4
+
+  # 3.5 parada ordenada con postgres CONGELADO (I4, Task 3). Antes no tenia cota; ahora la acota el
+  #     plazo de consulta del cliente: puerta y lector ociosos (0 s) + escritor T=10 s + <= 8 s del
+  #     trabajo en curso (+ guardado del mundo). Se exige salir en <= 60 s (cota documentada en
+  #     docs/infra.md: <= 49 s + guardado del mundo). Lo encolado al apagar se pierde (lost>=0) y la
+  #     fila conserva su ultimo guardado confirmado.
+  sleep $(( SAVE_INT + 2 ))                 # un lote confirmado antes de congelar
+  RZ="$(row "$ACC_A")"; VZ="$(field "$RZ" 3)"
+  mark="$(lines_of "$ENGINE_LOG")"
+  "${COMPOSE[@]}" pause postgres >/dev/null 2>&1 && PG_PAUSED=1
+  [ "$PG_PAUSED" = "1" ] || abort pg_pause_stop "no se pudo congelar postgres"
+  sleep 2
+  t0="$(now_ms)"
+  kill -INT "$ENGINE_PID" 2>/dev/null
+  if engine_wait_exit 90; then
+    MEAS_FROZEN_STOP="$(( ($(now_ms) - t0) / 1000 ))s"
+    lostl="$(last_match "$ENGINE_LOG" "$mark" 'escritor detenido' | sed 's/^\[persistence\] //')"
+    if [ "$(( ($(now_ms) - t0) / 1000 ))" -le 60 ] && [ -n "$lostl" ] && \
+       grep -aq '^\[server\] exit code 0' <(tail -n +"$((mark + 1))" "$ENGINE_LOG"); then
+      ok "frozen_graceful_stop (salio en $MEAS_FROZEN_STOP con postgres congelado, <= 60 s; $lostl)"
+    else
+      fail frozen_graceful_stop "salio en $MEAS_FROZEN_STOP; '${lostl:-sin escritor detenido}'; $(tail -n 3 "$ENGINE_LOG" | tr '\n' ';')"
+    fi
+  else
+    MEAS_FROZEN_STOP="no salio en 90 s"
+    fail frozen_graceful_stop "el motor no salio en 90 s con postgres congelado"
+    kill -KILL "$ENGINE_PID" 2>/dev/null; engine_wait_exit 15
+  fi
+  "${COMPOSE[@]}" unpause postgres >/dev/null 2>&1 && PG_PAUSED=0
+  [ "$PG_PAUSED" = "0" ] || abort pg_unpause_stop "no se pudo descongelar postgres"
+  pg_restore_service || abort pg_health_after_frozen_stop "postgres/redis/gateway no volvieron a estar sanos"
+  wait_for "${HOLD_OUT[A4]}" 0 '^EVENT disconnected' 30 >/dev/null; hold_stop A4 5 >/dev/null
+  sleep 3                                    # una sentencia abandonada puede aplicarse al descongelar
+  R5="$(row "$ACC_A")"
+  if [ "$(field "$R5" 1)" = "$CHR_A" ] && [ "$(field "$R5" 2)" = "alive" ] && [[ "$(field "$R5" 3)" =~ ^[0-9]+$ ]] && \
+     [ "$(field "$R5" 3)" -ge "$VZ" ]; then
+    ok "row_intact_after_frozen_stop (fila $CHR_A viva, version $VZ -> $(field "$R5" 3): ultimo guardado confirmado o la sentencia abandonada aplicada al descongelar)"
+  else
+    fail row_intact_after_frozen_stop "antes '$RZ' despues '$R5'"
+  fi
+  [ -e "$LOCK" ] && { rm -f -- "$LOCK"; info "server.lock presente tras la parada congelada: retirado"; }
+  # Tercer arranque: la parada ordenada SANA de la seccion 4 se hace sobre este motor.
+  engine_start load
+  engine_wait_ready; r=$?
+  [ $r -eq 0 ] && ok "engine_restart_2 (mismo mundo en ${READY_S}s, tras la parada congelada)" || { engine_tail; abort engine_restart_2 "codigo $r"; }
+  sleep 1.2
+  join "$AT_A" || abort join_a5 "join: $(show)"
+  mark="$(lines_of "$ENGINE_LOG")"
+  hold_start A5 "$JT"
+  wait_for "${HOLD_OUT[A5]}" 0 '^(ADMITTED|REJECTED|ERROR)' 40
+  if grep -aq '^REJECTED unavailable' "${HOLD_OUT[A5]}"; then
+    info "primera admision del tercer motor: REJECTED unavailable; reintento con un ticket nuevo"
+    hold_stop A5 5 >/dev/null
+    sleep 1.2
+    join "$AT_A" || abort join_a5_retry "join: $(show)"
+    hold_start A5 "$JT"
+  fi
+  wait_for "${HOLD_OUT[A5]}" 0 '^ADMITTED' 40 && ok "probe_a5_admitted" || abort probe_a5_admitted "$(head -c 300 "${HOLD_OUT[A5]}")"
+  wait_for "$ENGINE_LOG" "$mark" "avatar listo: .*personaje ${CHR_A:-x} .*origen row" 20 && ok "a5_same_character" || fail a5_same_character "sin 'avatar listo ... origen row' del personaje $CHR_A"
+  HOLD_FINAL=A5
 else
   HOLD_FINAL=A2
 fi
@@ -764,7 +842,7 @@ kill -INT "$ENGINE_PID" 2>/dev/null
 if wait_for "$ENGINE_LOG" "$mark" '^\[server\] shutdown requested \(SIGINT' 15; then ok "signal_delivered (el motor recibio la senal: 'shutdown requested (SIGINT / Ctrl+C)')"
 else fail signal_delivered "el motor no registro la senal en 15 s"; fi
 if engine_wait_exit 120; then
-  ok "graceful_exit (salio en $(( ($(now_ms) - t0) / 1000 ))s; presupuesto de apagado ~42 s + guardado del mundo)"
+  ok "graceful_exit (salio en $(( ($(now_ms) - t0) / 1000 ))s; presupuesto de apagado <= 52 s + guardado del mundo con la base sana (docs/infra.md))"
 else
   fail graceful_exit "el motor no salio en 120 s"
 fi
@@ -801,6 +879,6 @@ else ok "no_secrets_in_logs (${#ALL} bytes de registros: TICKET_SECRET, contrase
 ALL=""; SEC_TICKET=""; SEC_ENGPW=""
 
 if [ "$FAULTS" = "1" ]; then
-  echo "MEDIDAS: congelado -> ${MEAS_PAUSE}; parado -> bd=caida en el latido a los ${DET_STOP}s; admision con la BD parada -> unavailable en ${MEAS_ADMIT}; recuperacion -> guardado en cola escrito ${MEAS_RECOVER}; ${MEAS_FIRST_ADMIT:-}"
+  echo "MEDIDAS: congelado -> ${MEAS_PAUSE}; parado -> bd=caida en el latido a los ${DET_STOP}s; admision con la BD parada -> unavailable en ${MEAS_ADMIT}; recuperacion -> guardado en cola escrito ${MEAS_RECOVER}; parada con la BD congelada -> ${MEAS_FROZEN_STOP:-?}; ${MEAS_FIRST_ADMIT:-}"
 fi
 exit 0

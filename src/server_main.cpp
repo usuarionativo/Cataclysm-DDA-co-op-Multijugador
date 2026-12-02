@@ -7,6 +7,7 @@
 #if defined(CATA_SERVER_DB)
 #include "server_admission.h"
 #include "server_characters.h"
+#include "server_db.h"
 #include "server_persistence.h"
 #include "server_ticket.h"
 #include <memory>
@@ -168,6 +169,10 @@ static void print_usage( const char *prog ) {
     printf( "  --db-selftest       PostgreSQL gate (DB=ON build; does not boot the engine): reads\n"
             "                      DATABASE_URL from the environment (never printed), checks the\n"
             "                      engine role's access, timeouts and reconnection, and exits\n" );
+    printf( "  --db-deadline-selftest\n"
+            "                      Client-side database deadlines (DB=ON build; no database, no\n"
+            "                      DATABASE_URL, no engine boot): queries, connect and reconnection\n"
+            "                      against toy servers on 127.0.0.1 that freeze, and exits\n" );
     printf( "  --ticket-selftest [--vectors PATH]\n"
             "                      Join-ticket gate (DB=ON build; no engine boot, no database,\n"
             "                      no network): runs every case of the gateway's vectors file\n"
@@ -272,6 +277,7 @@ int main( int argc, char *argv[] ) {
     bool avatars_selftest = false;
 #if defined(CATA_SERVER_DB)
     bool db_selftest = false;
+    bool db_deadline_selftest = false;
     bool ticket_selftest = false;
     std::string vectors_path = "infra/gateway/testdata/ticket_vectors.json";
     bool jsonb_spike = false;
@@ -335,6 +341,8 @@ int main( int argc, char *argv[] ) {
 #if defined(CATA_SERVER_DB)
         } else if( std::strcmp( argv[i], "--db-selftest" ) == 0 ) {
             db_selftest = true;
+        } else if( std::strcmp( argv[i], "--db-deadline-selftest" ) == 0 ) {
+            db_deadline_selftest = true;
         } else if( std::strcmp( argv[i], "--ticket-selftest" ) == 0 ) {
             ticket_selftest = true;
         } else if( std::strcmp( argv[i], "--vectors" ) == 0 && i + 1 < argc ) {
@@ -414,6 +422,12 @@ int main( int argc, char *argv[] ) {
     if( db_selftest ) {
         // No engine boot: only libpq. Same exit path as the other selftests.
         const int rc = server_headless::run_db_selftest( user_dir );
+        std::fflush( nullptr );
+        std::_Exit( rc );
+    }
+    if( db_deadline_selftest ) {
+        // No engine boot, no database: libpq against toy servers.
+        const int rc = run_db_deadline_selftest();
         std::fflush( nullptr );
         std::_Exit( rc );
     }

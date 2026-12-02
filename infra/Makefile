@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e e2e-engine e2e-engine-faults vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence engine-linux-selftests
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e e2e-engine e2e-engine-faults vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence engine-linux-selftests engine-deadline-freeze
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -155,7 +155,7 @@ e2e: ## Recorrido de extremo a extremo con curl (pila arriba y migrada; 18 petic
 e2e-engine: env-passwords ## E2E del motor con BD: admision por ticket, rechazos, replaced, parada con senal (1 arranque del motor, ~5 min)
 	bash e2e/e2e-engine.sh
 
-e2e-engine-faults: env-passwords ## E2E del motor + fallos reales: postgres congelado/parado durante el juego, kill -9 y reconexion (2 arranques, ~12 min)
+e2e-engine-faults: env-passwords ## E2E del motor + fallos reales: postgres congelado/parado durante el juego, kill -9, reconexion y parada con postgres congelado (3 arranques, ~16 min)
 	bash e2e/e2e-engine.sh --faults
 
 vectors: ## Regenera gateway/testdata/ticket_vectors.json desde el codigo (determinista)
@@ -182,5 +182,10 @@ endif
 
 # Autotests del motor sin BD en un contenedor Linux (I4, Task 2): imagen cdda-engine:selftest
 # (docker/engine.Dockerfile, stage selftest). Sin red ni secretos. Llama al script (el make de MSYS2 pierde el entorno).
-engine-linux-selftests: ## Autotests del motor sin BD (headless, world, avatars, zones, headless-mode, ticket) en contenedor Linux
+engine-linux-selftests: ## Autotests del motor sin BD (headless, world, avatars, zones, headless-mode, ticket, deadline) en contenedor Linux
 	bash engine-linux-selftests.sh
+
+# Plazo de consulta del cliente contra el postgres REAL congelado (docker pause; el trap descongela).
+# Solo lectura en cdda_test. VIA=red|anfitrion|windows (por defecto red).
+engine-deadline-freeze: ## PostgreSQL congelado (docker pause) contra el plazo de consulta del motor (cdda_test, solo lectura)
+	bash engine-deadline-freeze.sh --via $(or $(VIA),red)

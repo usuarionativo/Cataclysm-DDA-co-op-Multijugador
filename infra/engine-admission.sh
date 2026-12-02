@@ -144,7 +144,17 @@ if [ "$sweep_only" = "1" ]; then
   sweep_stale
   exit 0
 fi
-[ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+# ENGINE_LINUX_IMAGE=<imagen> (opcional, I4): el autotest corre en esa imagen Linux (stage selftest)
+# en la red de compose (postgres:5432); DATABASE_URL, TICKET_SECRET y ADMTEST_* solo por entorno.
+ENGINE_LINUX_IMAGE="${ENGINE_LINUX_IMAGE:-}"
+if [ -n "$ENGINE_LINUX_IMAGE" ]; then
+  docker image inspect "$ENGINE_LINUX_IMAGE" >/dev/null 2>&1 || die "no existe la imagen $ENGINE_LINUX_IMAGE"
+  # shellcheck disable=SC2016
+  RUNNER=( sh -c 'DATABASE_URL=$(printf %s "$DATABASE_URL" | sed "s#@127\.0\.0\.1:[0-9]*/#@postgres:5432/#"); export DATABASE_URL; exec docker run --rm --network cdda-infra_default -e DATABASE_URL -e TICKET_SECRET -e ADMTEST_ACCOUNT_IDS -e ADMTEST_BANNED_ACCOUNT_ID -e ADMTEST_MISSING_ACCOUNT_ID -e ADMTEST_WORLD_ID -e ADMTEST_TOKEN "$0" cataclysm-server "$@"' "$ENGINE_LINUX_IMAGE" )
+else
+  [ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+  RUNNER=( "./$SERVER" )
+fi
 sweep_stale
 
 WLD="$(psql_owner "select id from worlds where slug = :'s';" "s=$WORLD_SLUG")"
@@ -173,7 +183,7 @@ ADMTEST_ACCOUNT_IDS="$IDS" ADMTEST_BANNED_ACCOUNT_ID="$BANNED" ADMTEST_MISSING_A
 ADMTEST_WORLD_ID="$WLD" ADMTEST_TOKEN="$TOKEN" ADMTEST_TICKET_SECRET="$TEST_TICKET_SECRET" \
   bash "$HERE/engine-env.sh" --db "$DB" -- \
   bash -c 'TICKET_SECRET="$ADMTEST_TICKET_SECRET"; export TICKET_SECRET; unset ADMTEST_TICKET_SECRET; exec "$0" "$@"' \
-  "./$SERVER" --admission-selftest | tee "$LOG"
+  "${RUNNER[@]}" --admission-selftest | tee "$LOG"
 rc=${PIPESTATUS[0]}
 say "el servidor termino con codigo $rc"
 

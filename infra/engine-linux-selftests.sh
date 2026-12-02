@@ -27,7 +27,8 @@ world:--world-selftest:900
 avatars:--avatars-selftest:900
 zones:--zones-selftest:1200
 headless-mode:--headless-mode-selftest:900
-ticket:--ticket-selftest:300"
+ticket:--ticket-selftest:300
+deadline:--db-deadline-selftest:300"
 
 rows=""; fail=0
 for t in $TESTS; do

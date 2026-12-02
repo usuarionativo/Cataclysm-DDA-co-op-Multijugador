@@ -26,6 +26,10 @@
 #   5. al salir (trap EXIT, INT, TERM) borra los personajes, las filas de auditoria y las cuentas,
 #      restaura world_clock y COMPRUEBA que no queda nada (si queda algo: mensaje y codigo 1).
 # No imprime ninguna contrasena ni cadena de conexion.
+#
+# ENGINE_LINUX_IMAGE=<imagen> (opcional, I4): en lugar del .exe ejecuta el autotest en esa imagen
+# Linux (stage selftest de docker/engine.Dockerfile) dentro de la red de compose (postgres:5432); la
+# cadena de conexion y los CHARTEST_* pasan solo por el entorno (docker run -e NOMBRE).
 set -u
 export MSYS_NO_PATHCONV=1
 
@@ -134,7 +138,12 @@ if [ "$sweep_only" = "1" ]; then
   sweep_stale
   exit 0
 fi
-[ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+ENGINE_LINUX_IMAGE="${ENGINE_LINUX_IMAGE:-}"
+if [ -n "$ENGINE_LINUX_IMAGE" ]; then
+  docker image inspect "$ENGINE_LINUX_IMAGE" >/dev/null 2>&1 || die "no existe la imagen $ENGINE_LINUX_IMAGE"
+else
+  [ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+fi
 sweep_stale
 
 WLD="$(psql_owner "select id from worlds where slug = :'s';" "s=$WORLD_SLUG")"
@@ -155,10 +164,18 @@ say "cuentas desechables ${PREFIX}1..4 + ${PREFIX}b (baneada), mundo $WORLD_SLUG
 
 LOG="$(mktemp)" || die "mktemp"
 cd "$ROOT" || die "no se puede entrar en la raiz del repo"
-CHARTEST_ACCOUNT_IDS="$IDS" CHARTEST_BANNED_ACCOUNT_ID="$BANNED" CHARTEST_WORLD_ID="$WLD" \
-CHARTEST_TOKEN="$TOKEN" \
-  bash "$HERE/engine-env.sh" --db "$DB" -- "./$SERVER" --characters-selftest | tee "$LOG"
-rc=${PIPESTATUS[0]}
+if [ -n "$ENGINE_LINUX_IMAGE" ]; then
+  # shellcheck disable=SC2016
+  CHARTEST_ACCOUNT_IDS="$IDS" CHARTEST_BANNED_ACCOUNT_ID="$BANNED" CHARTEST_WORLD_ID="$WLD" \
+  CHARTEST_TOKEN="$TOKEN" \
+    bash "$HERE/engine-env.sh" --db "$DB" -- sh -c 'DATABASE_URL=$(printf %s "$DATABASE_URL" | sed "s#@127\.0\.0\.1:[0-9]*/#@postgres:5432/#"); export DATABASE_URL; exec docker run --rm --network cdda-infra_default -e DATABASE_URL -e CHARTEST_ACCOUNT_IDS -e CHARTEST_BANNED_ACCOUNT_ID -e CHARTEST_WORLD_ID -e CHARTEST_TOKEN "$0" cataclysm-server --characters-selftest' "$ENGINE_LINUX_IMAGE" | tee "$LOG"
+  rc=${PIPESTATUS[0]}
+else
+  CHARTEST_ACCOUNT_IDS="$IDS" CHARTEST_BANNED_ACCOUNT_ID="$BANNED" CHARTEST_WORLD_ID="$WLD" \
+  CHARTEST_TOKEN="$TOKEN" \
+    bash "$HERE/engine-env.sh" --db "$DB" -- "./$SERVER" --characters-selftest | tee "$LOG"
+  rc=${PIPESTATUS[0]}
+fi
 say "el servidor termino con codigo $rc"
 
 if [ "$rc" = "0" ]; then

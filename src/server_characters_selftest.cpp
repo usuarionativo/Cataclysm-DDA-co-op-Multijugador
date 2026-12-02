@@ -1756,12 +1756,93 @@ int run_impl( int &step )
            "niega (paso 8); sanitize_text repara UTF-8 inválido y controles; mark_dead con causa con UTF-8 inválido "
            "-> se escribe 'mordisco ?" "?' (no 22021)" );
 
+    // ---------------------------------------------------------------- 17
+    // Client-side deadline (I4): a save whose answer is lost to the deadline
+    // is applied LATER by the server (the statement was completely sent);
+    // the retry meets a conflict and save_was_applied resolves it, as the
+    // writer does. The row is locked by a second session so the UPDATE waits
+    // past a 1 s deadline and runs when the lock is released.
+    step = 17;
+    watchdog.arm( step, 60 );
+    {
+        stored_character kd;
+        bool kd_created = false;
+        rr = create_character( *db, accs[3], world, "Chartest Plazo", "{}", 0, 0, 0, ct_sgv, kd, kd_created );
+        if( !rr.ok() || !kd_created || kd.version != 0 ) {
+            return ct_fail( step, "create_character de kd: " + describe( rr ) );
+        }
+        std::unique_ptr<server_db> holder = server_db::connect( url, err );
+        std::unique_ptr<server_db> shortdb = server_db::connect( url, err );
+        if( !holder || !shortdb ) {
+            return ct_fail( step, "conexiones auxiliares: " + err );
+        }
+        db_result h = holder->query( "begin" );
+        if( h.ok ) {
+            h = holder->query( "select 1 from characters where id = $1::uuid for update", { kd.id } );
+        }
+        if( !h.ok || h.rows.size() != 1 ) {
+            return ct_fail( step, "bloqueo de la fila de kd: " + describe( h ) );
+        }
+        shortdb->set_query_deadline( std::chrono::milliseconds( 1000 ) );
+        const std::string data_lost = "{\"seq\":\"plazo\",\"n\":17}";
+        int nv = 0;
+        long long t0 = ct_now_ms();
+        rr = save_character( *shortdb, kd.id, 0, data_lost, 1, 2, 3, ct_sgv, nv );
+        const long long lost_ms = ct_now_ms() - t0;
+        if( rr.status != repo_status::transient_error || !rr.sqlstate.empty() || shortdb->connected() ||
+            shortdb->deadline_expirations() != 1 || lost_ms < 900 || lost_ms > 3000 ) {
+            holder->query( "rollback" );
+            return ct_fail( step, "el save bloqueado debía vencer el plazo de 1 s (transitorio, sin SQLSTATE, "
+                            "conexión cerrada): " + describe( rr ) + " en " + std::to_string( lost_ms ) + " ms" );
+        }
+        const ct_row before = read_row( *db, kd.id );
+        h = holder->query( "commit" );
+        if( !h.ok || before.version != 0 ) {
+            return ct_fail( step, "commit del bloqueo: " + describe( h ) + "; versión antes del commit " +
+                            std::to_string( before.version ) );
+        }
+        // The abandoned statement runs now on the server.
+        ct_row after;
+        t0 = ct_now_ms();
+        while( ct_now_ms() - t0 < 5000 ) {
+            after = read_row( *db, kd.id );
+            if( after.version == 1 ) {
+                break;
+            }
+            ct_sleep_ms( 50 );
+        }
+        if( after.version != 1 || !data_is( *db, kd.id, data_lost ) ) {
+            return ct_fail( step, "el save abandonado no se aplicó al liberar el bloqueo (versión " +
+                            std::to_string( after.version ) + "): este caso debía reproducir la escritura tardía" );
+        }
+        // The writer's retry: same expected version -> conflict -> was it
+        // applied? (shortdb reconnects through ensure_connected).
+        rr = save_character( *shortdb, kd.id, 0, data_lost, 1, 2, 3, ct_sgv, nv );
+        if( rr.status != repo_status::conflict || shortdb->reconnect_count() != 1 ) {
+            return ct_fail( step, "el reintento debía reconectar y dar conflict: " + describe( rr ) +
+                            " reconexiones=" + std::to_string( shortdb->reconnect_count() ) );
+        }
+        bool applied = false;
+        rr = save_was_applied( *shortdb, kd.id, 0, data_lost, applied );
+        bool other_applied = true;
+        const repo_result rr2 = save_was_applied( *shortdb, kd.id, 0, "{\"seq\":\"otro\"}", other_applied );
+        if( !rr.ok() || !applied || !rr2.ok() || other_applied ) {
+            return ct_fail( step, "save_was_applied: " + describe( rr ) + " applied=" +
+                            ( applied ? "true" : "false" ) + "; con otros datos " + describe( rr2 ) + " applied=" +
+                            ( other_applied ? "true" : "false" ) );
+        }
+        ct_ok( step, "plazo de 1 s con la fila bloqueada por otra sesión -> save transitorio sin SQLSTATE a los " +
+               std::to_string( lost_ms ) + " ms y conexión cerrada; al liberar el bloqueo el servidor APLICA el "
+               "save abandonado (versión 0 -> 1); el reintento reconecta, da conflict y save_was_applied lo "
+               "resuelve como aplicado (con otros datos: no aplicado)" );
+    }
+
     watchdog.disarm();
     std::string expect;
     for( const std::string &e : audit_expect ) {
         expect += ( expect.empty() ? "" : "," ) + e;
     }
-    ct_line( "step 17: la limpieza (personajes, cuentas, auditoría, reloj) y la verificación de las filas de "
+    ct_line( "step 18: la limpieza (personajes, cuentas, auditoría, reloj) y la verificación de las filas de "
              "audit_log las hace infra/engine-characters.sh" );
     ct_line( "AUDIT-EXPECT actor=" + actor + " events=" + expect );
     std::printf( "RESULT: PASS\n" );

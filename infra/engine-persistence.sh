@@ -148,7 +148,19 @@ if [ "$sweep_only" = "1" ]; then
   sweep_stale
   exit 0
 fi
-[ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+# ENGINE_LINUX_IMAGE=<imagen> (opcional, I4): el autotest (y sus hijos) corren en esa imagen Linux
+# (stage selftest) en la red de compose (postgres:5432); el --user-dir queda DENTRO del contenedor
+# (se borra con --rm); DATABASE_URL, TICKET_SECRET y PERSTEST_* solo por entorno. Ruta absoluta del
+# binario: el autotest relanza su argv[0] con execv (sin búsqueda en el PATH).
+ENGINE_LINUX_IMAGE="${ENGINE_LINUX_IMAGE:-}"
+if [ -n "$ENGINE_LINUX_IMAGE" ]; then
+  docker image inspect "$ENGINE_LINUX_IMAGE" >/dev/null 2>&1 || die "no existe la imagen $ENGINE_LINUX_IMAGE"
+  # shellcheck disable=SC2016
+  RUNNER=( sh -c 'DATABASE_URL=$(printf %s "$DATABASE_URL" | sed "s#@127\.0\.0\.1:[0-9]*/#@postgres:5432/#"); export DATABASE_URL; exec docker run --rm --network cdda-infra_default -e DATABASE_URL -e TICKET_SECRET -e PERSTEST_ACCOUNT_IDS -e PERSTEST_WORLD_ID -e PERSTEST_WORLD_SLUG -e PERSTEST_TOKEN "$0" /usr/local/bin/cataclysm-server "$@"' "$ENGINE_LINUX_IMAGE" )
+else
+  [ -x "$ROOT/$SERVER" ] || die "no existe $SERVER (compila con cmake --build build-client --target cataclysm-server -j1)"
+  RUNNER=( "./$SERVER" )
+fi
 sweep_stale
 
 WLD="$(psql_owner "select id from worlds where slug = :'s';" "s=$WORLD_SLUG")"
@@ -177,7 +189,7 @@ PERSTEST_ACCOUNT_IDS="$IDS" PERSTEST_WORLD_ID="$WLD" PERSTEST_WORLD_SLUG="$WORLD
 PERSTEST_TOKEN="$TOKEN" PERSTEST_TICKET_SECRET="$PERSTEST_SECRET" \
   bash "$HERE/engine-env.sh" --db "$DB" -- \
   bash -c 'TICKET_SECRET="$PERSTEST_TICKET_SECRET"; export TICKET_SECRET; unset PERSTEST_TICKET_SECRET; exec "$0" "$@"' \
-  "./$SERVER" --persistence-selftest --user-dir "$USER_DIR" | tee "$LOG"
+  "${RUNNER[@]}" --persistence-selftest --user-dir "$USER_DIR" | tee "$LOG"
 rc=${PIPESTATUS[0]}
 unset PERSTEST_SECRET
 say "el servidor termino con codigo $rc"

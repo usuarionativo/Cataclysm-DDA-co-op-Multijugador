@@ -6,16 +6,29 @@
 // cataclysm-server, and only with -DDB=ON (src/CMakeLists.txt); no engine
 // header includes it. libpq types stay out of this header.
 //
-// Rules: only parameterized queries (PQexecParams); no globals; no exception
+// Rules: only parameterized queries (PQsendQueryParams); no globals; no exception
 // escapes (bool/err or db_result); the connection string and the password are
 // never logged nor returned inside an error message.
 //
 // THREADING AND BLOCKING RULE: a server_db is NOT thread-safe; use one
-// instance per thread. Every call blocks: connect() and ensure_connected()
-// up to connect_timeout_s per host, query()/ping() up to the server's
-// statement_timeout plus the TCP keepalive window if the server goes silent
-// (keepalives_idle_s + keepalives_interval_s * keepalives_count, ~11 s with
-// these values). NEVER call them from the tick thread.
+// instance per thread. Every call blocks, but with a CLIENT-SIDE bound that
+// holds even if the server freezes (docker pause, suspended VM, network
+// hole: the TCP peer keeps answering, nothing else does):
+//   - connect() and ensure_connected(): at most connect_timeout_s in total
+//     (all hosts together; name resolution, done by the OS resolver, is the
+//     only part outside the bound);
+//   - query()/ping(): at most query_deadline() (default 8 s, longer than the
+//     server's statement_timeout so a slow statement still ends with 57014).
+//     When the deadline passes the query fails WITHOUT SQLSTATE (transient
+//     for server_characters::classify) and the connection is CLOSED (never
+//     reused: the next ensure_connected() opens a new one).
+// NEVER call them from the tick thread.
+//
+// A statement abandoned by the deadline after it was completely sent may
+// still run when the server wakes up (its outcome is unknown, as with a lost
+// connection): the versioned UPDATEs and save_was_applied/death_was_applied
+// resolve it; a statement cut while being sent never runs (no Sync, the
+// implicit transaction is rolled back when the server sees the close).
 
 #include <chrono>
 #include <memory>
@@ -64,9 +77,13 @@ class server_db
         static constexpr const char *application_name = "cataclysm-server";
         // Default minimum time between two reconnection attempts.
         static constexpr std::chrono::milliseconds default_reconnect_interval{ 2000 };
+        // Default client-side deadline of one query (query_deadline_ms).
+        static constexpr int default_query_deadline_ms = 8000;
+        static_assert( default_query_deadline_ms >= statement_timeout_ms + 2000,
+                       "the client deadline must leave room for the server's 57014" );
 
         // Connects with `conninfo` (a postgresql:// URI or "key=value"
-        // string). Blocks for at most connect_timeout_s per host. On failure
+        // string). Blocks for at most connect_timeout_s in total. On failure
         // returns nullptr and fills `err` (without the connection string or
         // its password; an unparsable string gets a generic message).
         static std::unique_ptr<server_db> connect( const std::string &conninfo, std::string &err );
@@ -79,19 +96,21 @@ class server_db
         // answer exactly 1 or the connection is gone.
         bool ping( std::string &err );
 
-        // Runs `sql` with PQexecParams. `params` are bound as $1..$n in text
-        // format (nullopt = SQL NULL); never concatenate values into `sql`.
-        // A single statement. Fails without a round trip when the connection
-        // is known to be broken (use ensure_connected() first).
+        // Runs `sql` (PQsendQueryParams + waits on the socket bounded by
+        // query_deadline()). `params` are bound as $1..$n in text format
+        // (nullopt = SQL NULL); never concatenate values into `sql`. A single
+        // statement. Fails without a round trip when the connection is known
+        // to be broken (use ensure_connected() first). Any client-side
+        // failure (deadline, lost connection) closes the connection.
         db_result query( const std::string &sql,
                          const std::vector<std::optional<std::string>> &params = {} );
 
         // Cheap when the connection is up (no round trip). Otherwise tries
-        // ONE reconnection (PQreset, same parameters and timeouts) unless the
-        // previous attempt was less than reconnect_interval() ago, in which
-        // case it fails at once ("throttled"), so a dead database is not
-        // hammered every tick. Note: a dead server is only noticed once a
-        // query fails (libpq status changes then).
+        // ONE reconnection (a new libpq connection with the same parameters,
+        // bounded by connect_timeout_s) unless the previous attempt was less
+        // than reconnect_interval() ago, in which case it fails at once
+        // ("throttled"), so a dead database is not hammered every tick. Note:
+        // a dead server is only noticed once a query fails.
         bool ensure_connected( std::string &err );
 
         // Whether libpq considers the connection usable (no round trip).
@@ -104,6 +123,13 @@ class server_db
         std::chrono::milliseconds reconnect_interval() const;
         void set_reconnect_interval( std::chrono::milliseconds interval );
 
+        // Client-side deadline of each query() (option query_deadline_ms;
+        // default default_query_deadline_ms; values below 1 ms become 1 ms).
+        std::chrono::milliseconds query_deadline() const;
+        void set_query_deadline( std::chrono::milliseconds deadline );
+        // Queries abandoned because their deadline passed.
+        int deadline_expirations() const;
+
         // libpq version as "MAJOR.MINOR" (PQlibVersion).
         static std::string libpq_version();
 
@@ -115,18 +141,31 @@ class server_db
         std::string effective_option( const std::string &key ) const;
 
     private:
-        server_db( pg_conn *conn, std::string secret );
+        server_db( pg_conn *conn, std::string conninfo, std::string secret );
         // Removes the password (if any) from a libpq message and keeps its
         // first line.
         std::string clean_error( const char *msg ) const;
+        // Closes the connection (PQfinish in non-blocking mode: never waits
+        // on the socket). connected() is false afterwards.
+        void drop_connection();
 
         pg_conn *conn_ = nullptr;
+        // The connection string, kept to reconnect after the connection was
+        // closed (libpq would keep its own copy too); never printed, zeroed
+        // in the destructor.
+        std::string conninfo_;
         // Only used to scrub error messages; never printed.
         std::string secret_;
         std::chrono::milliseconds reconnect_interval_ = default_reconnect_interval;
+        std::chrono::milliseconds query_deadline_{ default_query_deadline_ms };
         bool attempted_reconnect_ = false;
         std::chrono::steady_clock::time_point last_reconnect_attempt_;
         int reconnects_ = 0;
+        int deadline_expirations_ = 0;
 };
+
+// --db-deadline-selftest (DB=ON build; no database, no DATABASE_URL): the
+// client-side deadlines of server_db against toy servers on 127.0.0.1.
+int run_db_deadline_selftest();
 
 #endif // CATA_SRC_SERVER_DB_H
