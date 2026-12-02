@@ -1,5 +1,13 @@
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third-party)
 
+# third-party adds two Windows SDK libraries (for snmalloc) on every platform;
+# elsewhere the linker cannot find them, so drop them outside Windows.
+if (NOT WIN32)
+    get_target_property(_third_party_libs third-party INTERFACE_LINK_LIBRARIES)
+    list(REMOVE_ITEM _third_party_libs Synchronization.lib WindowsApp.lib)
+    set_property(TARGET third-party PROPERTY INTERFACE_LINK_LIBRARIES ${_third_party_libs})
+endif ()
+
 set(MAIN_CPP ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp)
 set(MESSAGES_CPP ${CMAKE_CURRENT_SOURCE_DIR}/messages.cpp)
 set(RESOURCE_RC ${CMAKE_CURRENT_SOURCE_DIR}/resource.rc)
@@ -23,6 +31,19 @@ if (MSVC)
         PROPERTIES COMPILE_OPTIONS "/bigobj"
     )
 endif()
+
+# game.h forward-declares server_world::step() (engine header) and
+# server_world_step.h declares it again; -Wredundant-decls (enabled outside
+# Windows) flags that. Keep the warning visible but do not fail the build.
+if (NOT WIN32)
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/server_headless.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/server_main.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/server_world_step.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/server_zone.cpp
+        PROPERTIES COMPILE_OPTIONS "-Wno-error=redundant-decls"
+    )
+endif ()
 
 if (NOT WARN_STALE_DATA)
     set_source_files_properties(

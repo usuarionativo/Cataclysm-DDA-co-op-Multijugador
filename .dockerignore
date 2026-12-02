@@ -1,0 +1,29 @@
+# Contexto de docker/engine.Dockerfile (raiz del repositorio). Lista de permitidos:
+# todo queda fuera salvo lo que se reincluye con "!".
+# El gateway no se ve afectado: su contexto es infra/gateway.
+*
+!CMakeLists.txt
+!cmake_uninstall.cmake.in
+!CMakeModules/
+!src/
+!data/
+!lang/CMakeLists.txt
+
+# Generados en la maquina anfitriona (el Dockerfile crea los suyos).
+src/version.h
+src/prefix.h
+data/cache/
+
+# Nunca en el contexto, aunque cambie la lista de arriba.
+.git
+.claude
+.superpowers
+build*
+infra/.env
+**/.git
+**/.claude
+**/.env
+**/*.o
+**/*.obj
+**/*.exe
+**/*.dll
