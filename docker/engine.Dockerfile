@@ -7,7 +7,7 @@
 FROM debian:13.8-slim AS toolchain
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates ccache cmake g++ libncurses-dev ninja-build pkg-config zlib1g-dev \
+        ca-certificates ccache cmake g++ libncurses-dev libpq-dev libssl-dev ninja-build pkg-config zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # --- source: solo lo que necesita la configuracion y la compilacion.
@@ -33,8 +33,21 @@ RUN --mount=type=cache,id=cdda-engine-ccache,target=/ccache \
     cmake -S /src -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_FLAGS=-Wno-maybe-uninitialized \
-        -DCURSES=ON -DTILES=OFF -DSOUND=OFF -DNET=ON -DDB=OFF \
+        -DCURSES=ON -DTILES=OFF -DSOUND=OFF -DNET=ON -DDB=ON \
         -DDYNAMIC_LINKING=ON -DTESTS=OFF -DLOCALIZE=OFF -DBACKTRACE=OFF \
     && cmake --build /build --target cataclysm-server cataclysm-probe -j1 -- -k 20 \
     && mkdir -p /out \
     && cp /build/src/cataclysm-server /build/src/cataclysm-probe /out/
+
+# --- selftest: autotests del motor sin base de datos (infra/engine-linux-selftests.sh).
+# Solo bibliotecas de ejecucion; data/ se copia aqui. Sin secretos, sin red.
+FROM debian:13.8-slim AS selftest
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libncursesw6 libpq5 libssl3t64 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /usr/local/bin/
+# Los autotests piden ejecutarse "desde la raiz del repo": data/ y el fuente que
+# --ticket-selftest inspecciona (src/server_ticket.cpp) en /repo.
+WORKDIR /repo
+COPY data ./data
+COPY src/server_ticket.cpp ./src/server_ticket.cpp

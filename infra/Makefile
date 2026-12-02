@@ -5,7 +5,7 @@ export MSYS_NO_PATHCONV=1
 # independiente docker-compose (mismo Compose v2), que si esta en el PATH.
 COMPOSE := $(if $(shell docker compose version 2>/dev/null),docker compose,docker-compose)
 
-.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e e2e-engine e2e-engine-faults vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence
+.PHONY: help env-passwords up down ps logs psql migrate migrate-down test-db migrate-test roles test-roles test-schema test e2e e2e-engine e2e-engine-faults vectors seed clean backup restore-test test-backup engine-spike engine-characters engine-admission engine-persistence engine-linux-selftests
 
 # Base de PRUEBAS (I3): la usan make test (pruebas Go), test-schema y test-roles; misma estructura
 # que la de desarrollo por las mismas migraciones; su propietario es POSTGRES_USER.
@@ -179,3 +179,8 @@ else
 	@echo "No se ha tocado nada. Para confirmar: make clean CONFIRM=yes (exacto, en la linea de comandos; un CONFIRM exportado en el entorno NO vale)"
 	@exit 1
 endif
+
+# Autotests del motor sin BD en un contenedor Linux (I4, Task 2): imagen cdda-engine:selftest
+# (docker/engine.Dockerfile, stage selftest). Sin red ni secretos. Llama al script (el make de MSYS2 pierde el entorno).
+engine-linux-selftests: ## Autotests del motor sin BD (headless, world, avatars, zones, headless-mode, ticket) en contenedor Linux
+	bash engine-linux-selftests.sh
